@@ -5,7 +5,7 @@ import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 
-from evr.train import EVRModel
+from evr.train import EVRModel, rms_norm
 
 
 class TrainingModelTests(unittest.TestCase):
@@ -29,6 +29,12 @@ class TrainingModelTests(unittest.TestCase):
         optimizer.update(model, gradients)
         mx.eval(loss, model.parameters(), optimizer.state)
         self.assertTrue(np.isfinite(np.asarray(loss)).all())
+
+    def test_rms_norm_returns_unit_root_mean_square(self):
+        values = mx.array([1.0, 2.0, 3.0], dtype=mx.float32)
+        normalized = rms_norm(values)
+        mx.eval(normalized)
+        self.assertAlmostEqual(float(np.mean(np.asarray(normalized) ** 2)), 1.0, places=4)
 
 
 if __name__ == "__main__":

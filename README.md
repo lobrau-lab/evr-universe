@@ -64,9 +64,10 @@ personal records. The native backend is integrated behind the `evr` build tag.
 
 The native C ABI and `.evrbin` loader are in `evr/`. Run
 `make -C evr test` to build the library and execute a deterministic random-only
-fixture test. When the Metal compiler is available, the build also compiles the
-compute shader; otherwise it uses the Accelerate CPU fallback. A Metal-enabled
-build requires the full Apple Metal toolchain.
+fixture test. The Metal library contains RMSNorm, recurrent-state, and output
+vector-matrix kernels; the test reports whether they initialized. If Metal
+compilation or device setup is unavailable, inference falls back to Accelerate.
+A Metal-enabled build requires the full Apple Metal toolchain.
 
 To opt into the native backend after building the library and exporting a
 model, set `EVR_MODEL_PATH=evr/model.evrbin` and run

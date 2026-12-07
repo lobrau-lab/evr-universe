@@ -217,7 +217,7 @@ float softplus(float value) {
 
 class MetalUpdater {
  public:
-  bool initialize() {
+  bool initialize(const ModelData &model) {
     Dl_info info{};
     if (dladdr(reinterpret_cast<void *>(&evr_init), &info) == 0 || !info.dli_fname) {
       return false;
@@ -234,20 +234,106 @@ class MetalUpdater {
     if (!library_) {
       return false;
     }
-    id<MTLFunction> function = [library_ newFunctionWithName:@"evr_outer_update"];
-    if (!function) {
+    auto makePipeline = [&](NSString *name) -> id<MTLComputePipelineState> {
+      id<MTLFunction> function = [library_ newFunctionWithName:name];
+      return function ? [device_ newComputePipelineStateWithFunction:function error:&error] : nil;
+    };
+    statePipeline_ = makePipeline(@"evr_outer_update");
+    rmsNormPipeline_ = makePipeline(@"evr_rmsnorm");
+    gemvPipeline_ = makePipeline(@"evr_gemv");
+    queue_ = [device_ newCommandQueue];
+    const auto &weights = tensor(model, "output.weight", {model.vocabulary, model.hidden});
+    const auto &bias = tensor(model, "output.bias", {model.vocabulary});
+    outputWeights_ = [device_ newBufferWithBytes:weights.values.data()
+                                           length:weights.values.size() * sizeof(float)
+                                          options:MTLResourceStorageModeShared];
+    outputBias_ = [device_ newBufferWithBytes:bias.values.data()
+                                        length:bias.values.size() * sizeof(float)
+                                       options:MTLResourceStorageModeShared];
+    vocabulary_ = model.vocabulary;
+    hidden_ = model.hidden;
+    ready_ = statePipeline_ != nil && rmsNormPipeline_ != nil &&
+             gemvPipeline_ != nil && queue_ != nil &&
+             outputWeights_ != nil && outputBias_ != nil;
+    return ready_;
+  }
+
+  bool available() const {
+    return ready_;
+  }
+
+  bool rmsNorm(const std::vector<float> &input, std::vector<float> &output) const {
+    if (!available() || input.size() != hidden_ || output.size() != hidden_) {
       return false;
     }
-    pipeline_ = [device_ newComputePipelineStateWithFunction:function error:&error];
-    queue_ = [device_ newCommandQueue];
-    return pipeline_ != nil && queue_ != nil;
+    const size_t bytes = input.size() * sizeof(float);
+    id<MTLBuffer> inputBuffer = [device_ newBufferWithBytes:input.data()
+                                                      length:bytes
+                                                     options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outputBuffer = [device_ newBufferWithLength:bytes
+                                                      options:MTLResourceStorageModeShared];
+    if (!inputBuffer || !outputBuffer) {
+      return false;
+    }
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:rmsNormPipeline_];
+    [encoder setBuffer:inputBuffer offset:0 atIndex:0];
+    [encoder setBuffer:outputBuffer offset:0 atIndex:1];
+    [encoder setBytes:&hidden_ length:sizeof(hidden_) atIndex:2];
+    [encoder dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+             threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      return false;
+    }
+    std::memcpy(output.data(), outputBuffer.contents, bytes);
+    return true;
+  }
+
+  bool gemvOutput(const std::vector<float> &input, float *output) const {
+    if (!available() || input.size() != hidden_ || !output) {
+      return false;
+    }
+    const size_t inputBytes = input.size() * sizeof(float);
+    const size_t outputBytes = static_cast<size_t>(vocabulary_) * sizeof(float);
+    id<MTLBuffer> inputBuffer = [device_ newBufferWithBytes:input.data()
+                                                      length:inputBytes
+                                                     options:MTLResourceStorageModeShared];
+    id<MTLBuffer> outputBuffer = [device_ newBufferWithLength:outputBytes
+                                                       options:MTLResourceStorageModeShared];
+    if (!inputBuffer || !outputBuffer) {
+      return false;
+    }
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:gemvPipeline_];
+    [encoder setBuffer:outputWeights_ offset:0 atIndex:0];
+    [encoder setBuffer:outputBias_ offset:0 atIndex:1];
+    [encoder setBuffer:inputBuffer offset:0 atIndex:2];
+    [encoder setBuffer:outputBuffer offset:0 atIndex:3];
+    [encoder setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
+    [encoder setBytes:&vocabulary_ length:sizeof(vocabulary_) atIndex:5];
+    const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+    [encoder dispatchThreads:MTLSizeMake(vocabulary_, 1, 1)
+       threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      return false;
+    }
+    std::memcpy(output, outputBuffer.contents, outputBytes);
+    return true;
   }
 
   bool update(std::vector<float> &state, const std::vector<float> &decay,
               const std::vector<float> &delta, const std::vector<float> &key,
               const std::vector<float> &rate,
               uint32_t hidden) const {
-    if (!pipeline_ || !queue_) {
+    if (!available() || hidden != hidden_) {
       return false;
     }
     const size_t matrixBytes = state.size() * sizeof(float);
@@ -272,7 +358,7 @@ class MetalUpdater {
     }
     id<MTLCommandBuffer> command = [queue_ commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:pipeline_];
+    [encoder setComputePipelineState:statePipeline_];
     [encoder setBuffer:stateBuffer offset:0 atIndex:0];
     [encoder setBuffer:decayBuffer offset:0 atIndex:1];
     [encoder setBuffer:deltaBuffer offset:0 atIndex:2];
@@ -280,7 +366,7 @@ class MetalUpdater {
     [encoder setBuffer:rateBuffer offset:0 atIndex:4];
     [encoder setBytes:&hidden length:sizeof(hidden) atIndex:5];
     const NSUInteger total = static_cast<NSUInteger>(hidden) * hidden;
-    const NSUInteger width = std::min<NSUInteger>(256, pipeline_.maxTotalThreadsPerThreadgroup);
+    const NSUInteger width = std::min<NSUInteger>(256, statePipeline_.maxTotalThreadsPerThreadgroup);
     [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
        threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
     [encoder endEncoding];
@@ -296,8 +382,15 @@ class MetalUpdater {
  private:
   id<MTLDevice> device_ = nil;
   id<MTLLibrary> library_ = nil;
-  id<MTLComputePipelineState> pipeline_ = nil;
+  id<MTLComputePipelineState> statePipeline_ = nil;
+  id<MTLComputePipelineState> rmsNormPipeline_ = nil;
+  id<MTLComputePipelineState> gemvPipeline_ = nil;
   id<MTLCommandQueue> queue_ = nil;
+  id<MTLBuffer> outputWeights_ = nil;
+  id<MTLBuffer> outputBias_ = nil;
+  uint32_t hidden_ = 0;
+  uint32_t vocabulary_ = 0;
+  bool ready_ = false;
 };
 
 }  // namespace
@@ -335,7 +428,7 @@ extern "C" EVRHandle *evr_init(const char *model_path, char *error,
     tensor(handle->model, "output.bias", {vocabulary});
     handle->state.assign(static_cast<size_t>(hidden) * hidden, 0.0f);
     handle->previous.assign(hidden, 0.0f);
-    handle->metal.initialize();
+    handle->metal.initialize(handle->model);
     setError("");
     return handle.release();
   } catch (const std::exception &exception) {
@@ -358,8 +451,20 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
     const uint32_t hidden = handle->model.hidden;
     const uint32_t vocabulary = handle->model.vocabulary;
     const auto &embedding = tensor(handle->model, "embedding.weight", {vocabulary, hidden});
+    std::vector<float> embedded(hidden);
+    std::copy_n(embedding.values.data() + static_cast<size_t>(token_id) * hidden, hidden, embedded.data());
     std::vector<float> current(hidden);
-    std::copy_n(embedding.values.data() + static_cast<size_t>(token_id) * hidden, hidden, current.data());
+    if (!handle->metal.rmsNorm(embedded, current) ||
+        std::any_of(current.begin(), current.end(), [](float value) { return !std::isfinite(value); })) {
+      double squareSum = 0.0;
+      for (float value : embedded) {
+        squareSum += static_cast<double>(value) * value;
+      }
+      const float scale = 1.0f / std::sqrt(static_cast<float>(squareSum / hidden) + 1e-5f);
+      for (uint32_t i = 0; i < hidden; ++i) {
+        current[i] = embedded[i] * scale;
+      }
+    }
     auto query = project(handle->model, "query", current, hidden);
     auto key = project(handle->model, "key", current, hidden);
     auto value = project(handle->model, "value", current, hidden);
@@ -404,12 +509,16 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
     }
     const auto &outputWeights = tensor(handle->model, "output.weight", {vocabulary, hidden});
     const auto &outputBias = tensor(handle->model, "output.bias", {vocabulary});
-    cblas_sgemv(CblasRowMajor, CblasNoTrans, vocabulary, hidden, 1.0f,
-                outputWeights.values.data(), hidden, outputHidden.data(), 1,
-                0.0f, logits, 1);
+    if (!handle->metal.gemvOutput(outputHidden, logits)) {
+      cblas_sgemv(CblasRowMajor, CblasNoTrans, vocabulary, hidden, 1.0f,
+                  outputWeights.values.data(), hidden, outputHidden.data(), 1,
+                  0.0f, logits, 1);
+      for (uint32_t i = 0; i < vocabulary; ++i) {
+        logits[i] += outputBias.values[i];
+      }
+    }
     float maximum = -std::numeric_limits<float>::infinity();
     for (uint32_t i = 0; i < vocabulary; ++i) {
-      logits[i] += outputBias.values[i];
       if (!std::isfinite(logits[i])) {
         return EVR_ERROR;
       }
@@ -529,6 +638,10 @@ extern "C" int evr_load_state(EVRHandle *handle, const void *input, size_t lengt
 
 extern "C" uint32_t evr_vocab_size(const EVRHandle *handle) {
   return handle ? handle->model.vocabulary : 0;
+}
+
+extern "C" int evr_metal_available(const EVRHandle *handle) {
+  return handle && handle->metal.available() ? 1 : 0;
 }
 
 extern "C" uint32_t evr_hidden_size(const EVRHandle *handle) {

@@ -23,6 +23,9 @@ int main(int argc, char **argv) {
   }
   check(evr_vocab_size(handle) >= 262, "vocabulary size");
   check(evr_hidden_size(handle) == 2, "fixture hidden size");
+  const int metal_available = evr_metal_available(handle);
+  check(metal_available == 0 || metal_available == 1, "Metal availability result");
+  std::printf("Metal compute available: %s\n", metal_available ? "yes" : "no (Accelerate fallback)");
 
   std::vector<float> first(evr_vocab_size(handle));
   float entropy_a = 0.0f;

@@ -36,7 +36,7 @@ class EVRModel(nn.Module):
         outputs = []
         previous = mx.zeros((self.hidden_size,))
         for index in range(token_ids.shape[0]):
-            current = embedded[index]
+            current = rms_norm(embedded[index])
             query = self.query(current)
             key = self.key(current)
             value = self.value(current)
@@ -51,6 +51,10 @@ class EVRModel(nn.Module):
             outputs.append(self.output(mx.tanh(current + read)))
             previous = current
         return mx.stack(outputs)
+
+
+def rms_norm(values):
+    return values * mx.rsqrt(mx.mean(values * values) + 1e-5)
 
 
 def load_corpus(path):
