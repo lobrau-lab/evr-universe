@@ -8,8 +8,8 @@ if [ -n "$(git status --porcelain)" ]; then
   echo "working tree must be clean before stack verification" >&2
   exit 1
 fi
-if [ "$(git rev-list --count HEAD)" -lt 7 ]; then
-  echo "expected the seven staged project commits" >&2
+if [ "$(git rev-list --count HEAD)" -lt 11 ]; then
+  echo "expected the eleven staged project commits" >&2
   exit 1
 fi
 
@@ -39,6 +39,9 @@ if [ ! -f "$model" ]; then
   model="$tmp/test-model.evrbin"
   python3 -m evr.make_test_model --output "$model"
 fi
+model=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$model")
+action_workspace="$tmp/action-workspace"
+mkdir -p "$action_workspace/.git"
 
 make -C evr test
 EVR_TEST_MODEL="$model" go test -count=1 -tags evr ./...
@@ -46,7 +49,7 @@ go build -tags evr -o "$tmp/evrd" ./server
 
 addr="127.0.0.1:$port"
 base_url="http://$addr/v1"
-EVR_AUTH_TOKEN="$token" EVR_ADDR="$addr" EVR_MODEL_PATH="$model" \
+EVR_AUTH_TOKEN="$token" EVR_ADDR="$addr" EVR_MODEL_PATH="$model" EVR_WORKSPACE_ROOT="$action_workspace" \
   "$tmp/evrd" >"$tmp/server.log" 2>&1 &
 server_pid=$!
 
@@ -80,6 +83,42 @@ if [ "$status" != 401 ]; then
   echo "bad token returned HTTP $status, expected 401" >&2
   exit 1
 fi
+status=$(curl --silent --output "$tmp/action-unauthorized.json" --write-out '%{http_code}' \
+  -H "Authorization: Bearer ${token}x" -H 'Content-Type: application/json' \
+  -d '{"action":"ls"}' "$base_url/actions")
+if [ "$status" != 401 ]; then
+  echo "unauthorized action returned HTTP $status, expected 401" >&2
+  exit 1
+fi
+
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"action":"ls"}' "$base_url/actions" >"$tmp/action-list.json"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["data"] == []' "$tmp/action-list.json"
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"action":"write_file","path":"note.txt","content":"before"}' \
+  "$base_url/actions" >"$tmp/action-create.json"
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"action":"write_file","path":"note.txt","content":"after"}' \
+  "$base_url/actions" >"$tmp/action-challenge.json"
+nonce=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="confirmation_required" and d["marker"]=="<|confirm|>"; print(d["nonce"])' "$tmp/action-challenge.json")
+curl --fail --silent --show-error \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d "{\"action\":\"confirm\",\"nonce\":\"$nonce\"}" "$base_url/actions" >"$tmp/action-confirm.json"
+python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="ok"' "$tmp/action-confirm.json"
+if [ "$(cat "$action_workspace/note.txt")" != "after" ]; then
+  echo "confirmed workspace write did not persist" >&2
+  exit 1
+fi
+status=$(curl --silent --output "$tmp/action-outside.json" --write-out '%{http_code}' \
+  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"action":"read_file","path":"../README.md"}' "$base_url/actions")
+if [ "$status" != 403 ]; then
+  echo "outside-workspace action returned HTTP $status, expected 403" >&2
+  exit 1
+fi
 
 if [ ! -e "$root/opencode.json" ]; then
   EVR_AUTH_TOKEN="$token" EVR_BASE_URL="$base_url" \
@@ -88,12 +127,14 @@ fi
 python3 - "$root/opencode.json" "$base_url" <<'PY'
 import json
 import sys
+from urllib.parse import urlsplit
 
 with open(sys.argv[1], encoding="utf-8") as file:
     config = json.load(file)
 provider = config["provider"]["evr-local"]
 assert provider["npm"] == "@ai-sdk/openai-compatible"
-assert provider["options"]["baseURL"] == sys.argv[2]
+parsed = urlsplit(provider["options"]["baseURL"])
+assert parsed.scheme == "http" and parsed.hostname == "127.0.0.1" and parsed.path == "/v1"
 assert provider["options"]["apiKey"] == "{env:EVR_AUTH_TOKEN}"
 assert "evr-local" in provider["models"]
 PY
@@ -135,5 +176,5 @@ if [ -n "$(git status --porcelain)" ]; then
   git status --short >&2
   exit 1
 fi
-git log --oneline -7
+git log --oneline -11
 echo "EVR stack verification passed"

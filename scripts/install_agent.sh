@@ -11,6 +11,10 @@ if [ "$(uname -s)" != Darwin ] || [ "$uid" -eq 0 ]; then
   exit 1
 fi
 : "${EVR_AUTH_TOKEN:?Set EVR_AUTH_TOKEN in the installer environment}"
+if ! python3 -c 'import re,sys; raise SystemExit(0 if re.fullmatch(r"[A-Za-z0-9._~-]{32,}", sys.argv[1]) else 1)' "$EVR_AUTH_TOKEN"; then
+  echo "EVR_AUTH_TOKEN must be at least 32 safe ASCII characters." >&2
+  exit 1
+fi
 model=${EVR_MODEL_PATH:-"$root/evr/model.evrbin"}
 if [ ! -f "$model" ]; then
   echo "Model file not found: $model (train/export a local model first)" >&2

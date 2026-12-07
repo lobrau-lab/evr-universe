@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import math
 import os
 import struct
 import tempfile
@@ -15,10 +16,97 @@ from evr.tokenizer import ByteBPETokenizer
 HEADER = struct.Struct("<4s8I2Q")
 TENSOR = struct.Struct("<32sII4IQQ")
 ALIGNMENT = 64
+MAX_EVRBIN_BYTES = 8 << 30
+MAX_METADATA_BYTES = 64 << 20
 
 
 def align(value):
     return (value + ALIGNMENT - 1) & ~(ALIGNMENT - 1)
+
+
+def load_evrbin(path):
+    path = Path(path)
+    if path.stat().st_size > MAX_EVRBIN_BYTES:
+        raise ValueError(".evrbin exceeds the loader size limit")
+    data = path.read_bytes()
+    if len(data) < HEADER.size:
+        raise ValueError("truncated .evrbin header")
+    fields = HEADER.unpack_from(data)
+    magic, header_size, flags, vocab_size, hidden_size, state_size, layers, merge_count, tensor_count, metadata_size, payload_size = fields
+    if (magic != b"EVR\x01" or header_size != HEADER.size or flags != 0 or
+            vocab_size < 262 or vocab_size > 1 << 20 or hidden_size <= 0 or hidden_size > 4096 or
+            state_size != hidden_size * hidden_size or layers != 1 or
+            merge_count > vocab_size - 262 or tensor_count == 0 or tensor_count > 4096 or
+            metadata_size > MAX_METADATA_BYTES):
+        raise ValueError("invalid .evrbin header")
+    metadata_end = header_size + metadata_size
+    if metadata_end > len(data):
+        raise ValueError("truncated .evrbin metadata")
+    metadata = json.loads(data[header_size:metadata_end])
+    if not isinstance(metadata, dict):
+        raise ValueError("invalid .evrbin metadata")
+    directory_start = align(metadata_end)
+    directory_end = directory_start + tensor_count * TENSOR.size
+    payload_start = align(directory_end)
+    if payload_start > len(data) or payload_size != len(data) - payload_start:
+        raise ValueError("invalid .evrbin payload size")
+    tensors = {}
+    ranges = []
+    for index in range(tensor_count):
+        entry = TENSOR.unpack_from(data, directory_start + index * TENSOR.size)
+        name_bytes, dtype, rank, *rest = entry
+        dimensions = rest[:4]
+        offset, byte_count = rest[4:]
+        if b"\0" not in name_bytes:
+            raise ValueError("unterminated tensor name")
+        name, _, padding = name_bytes.partition(b"\0")
+        if any(padding):
+            raise ValueError("invalid tensor name padding")
+        name = name.decode("ascii")
+        shape = tuple(dimensions[:rank])
+        elements = math.prod(shape)
+        if (not name or name in tensors or dtype != 1 or rank < 1 or rank > 4 or
+                any(dimension <= 0 for dimension in shape) or
+                any(dimensions[rank:]) or byte_count != elements * 4 or
+                offset % ALIGNMENT or offset < payload_start or
+                offset + byte_count > len(data)):
+            raise ValueError("invalid .evrbin tensor entry")
+        ranges.append((offset, offset + byte_count))
+        array = np.frombuffer(data, dtype="<f4", count=elements, offset=offset).copy().reshape(shape)
+        if not np.isfinite(array).all():
+            raise ValueError(f"non-finite values in tensor {name}")
+        tensors[name] = array
+    ranges.sort()
+    if any(ranges[i][0] < ranges[i - 1][1] for i in range(1, len(ranges))):
+        raise ValueError("overlapping .evrbin tensor payloads")
+    architecture = metadata.get("architecture")
+    tokenizer = metadata.get("tokenizer")
+    names = metadata.get("tensor_names")
+    if (not isinstance(architecture, dict) or architecture.get("hidden_size") != hidden_size or
+            architecture.get("state_size") != state_size or architecture.get("num_layers") != layers):
+        raise ValueError("architecture metadata does not match header")
+    if not isinstance(tokenizer, dict) or tokenizer.get("format") != "evr-byte-bpe-v1":
+        raise ValueError("unsupported tokenizer metadata")
+    vocabulary = tokenizer.get("vocabulary")
+    if not isinstance(vocabulary, list) or len(vocabulary) != vocab_size:
+        raise ValueError("tokenizer vocabulary size does not match header")
+    merges = tokenizer.get("merges")
+    if not isinstance(merges, list) or len(merges) != merge_count:
+        raise ValueError("tokenizer merge count does not match header")
+    if not isinstance(names, list) or len(names) != tensor_count or not all(isinstance(name, str) for name in names):
+        raise ValueError("tensor name list does not match header")
+    if set(names) != set(tensors):
+        raise ValueError("tensor name list does not match directory")
+    return {
+        "header": {
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "state_size": state_size,
+            "num_layers": layers,
+        },
+        "metadata": metadata,
+        "tensors": tensors,
+    }
 
 
 def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_size, num_layers=1, force=False):

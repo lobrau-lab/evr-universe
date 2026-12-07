@@ -74,6 +74,12 @@ class ByteBPETokenizer:
 
     def encode(self, text):
         sequence = self._initial_sequence(text)
+        return self._apply_merges(sequence)
+
+    def encode_untrusted_text(self, text):
+        return self._apply_merges(list(text.encode("utf-8")))
+
+    def _apply_merges(self, sequence):
         for left, right, merged_id in self.merges:
             sequence = self._merge_pair(sequence, (left, right), merged_id)
         return sequence

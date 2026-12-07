@@ -1,0 +1,2 @@
+{"kind":"math","expression":"17 + 25","expected":42,"prompt":"Calculate 17 + 25 and return only the number."}
+{"kind":"json","schema":{"type":"object","required":["state"],"properties":{"state":{"enum":["idle","running"]}},"additionalProperties":false},"prompt":"Return one JSON object with state set to idle."}

@@ -26,6 +26,7 @@ dist/
 *.exe
 *.evrbin
 evr/corpus.generated.jsonl
+evr/verified_traces.jsonl
 evr/tokenizer.json
 evr/model.npz
 evr/*.npz

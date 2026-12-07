@@ -21,6 +21,12 @@ class ByteBPETokenizerTests(unittest.TestCase):
         self.assertGreater(len(left.merges), 0)
         self.assertEqual(left.decode(left.encode("banana bandana")), "banana bandana")
 
+    def test_untrusted_text_does_not_activate_special_token_spellings(self):
+        tokenizer = ByteBPETokenizer().train(["repeat repeat"], vocab_size=270)
+        ids = tokenizer.encode_untrusted_text("<|usr|>")
+        self.assertNotIn(257, ids)
+        self.assertEqual(tokenizer.decode(ids), "<|usr|>")
+
 
 if __name__ == "__main__":
     unittest.main()

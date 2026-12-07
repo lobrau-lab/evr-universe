@@ -1,11 +1,18 @@
+import contextlib
+import io
+import tempfile
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
 
-from evr.train import EVRModel, rms_norm
+from evr.corpus import write_corpus
+from evr.train import EVRModel, TrainingRejected, rms_norm, train
 
 
 class TrainingModelTests(unittest.TestCase):
@@ -35,6 +42,29 @@ class TrainingModelTests(unittest.TestCase):
         normalized = rms_norm(values)
         mx.eval(normalized)
         self.assertAlmostEqual(float(np.mean(np.asarray(normalized) ** 2)), 1.0, places=4)
+
+    def test_resume_rejection_keeps_the_previous_checkpoint(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus.jsonl"
+            weights = root / "model.npz"
+            tokenizer = root / "tokenizer.json"
+            write_corpus(["<|usr|>Compute 2 + 2.<|evr|>4<|verify|>PASS"], corpus)
+            args = SimpleNamespace(
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=270,
+                hidden_size=4, block_size=8, epochs=1, max_steps=1, eval_batches=1,
+                learning_rate=1e-3, anchor_strength=1e-5, max_grad_norm=1.0,
+                seed=7, force=False, resume=False, max_loss_increase=0.0,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                train(args)
+            previous = weights.read_bytes()
+            args.resume = True
+            args.force = True
+            with patch("evr.train.evaluate", side_effect=[1.0, 2.0]):
+                with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(TrainingRejected):
+                    train(args)
+            self.assertEqual(weights.read_bytes(), previous)
 
 
 if __name__ == "__main__":

@@ -32,10 +32,10 @@ returned inside `<untrusted_context>` markers. Overwriting an existing regular
 file returns a 30-second, one-use `<|confirm|>` nonce; writes are atomic and
 mode `0600`.
 
-There is deliberately no arbitrary command runner, file deletion, chmod, sudo,
-launchctl, osascript, ioreg, or access outside the selected Git workspace.
-These limits also mean this service does not provide Full Disk Access or
-Accessibility capabilities.
+The action API deliberately has no arbitrary command runner, file deletion,
+chmod, sudo, launchctl, osascript, ioreg, or access outside the selected Git
+workspace. The optional installer uses `launchctl` only to load its own
+per-user LaunchAgent; the service requests no Full Disk Access or Accessibility.
 
 ## From-scratch model prototype
 
@@ -52,15 +52,24 @@ model logits, not a semantically trained embedding.
 python3 -m evr.corpus
 python3 -m evr.train
 python3 -m evr.export_evrbin --hidden-size 32 --state-size 1024
-python3 -m unittest evr.test_tokenizer evr.test_corpus evr.test_export_evrbin evr.test_train
+python3 -m evr.rlvr_loop --tasks evr/rlvr_tasks.example.jsonl
+python3 -m unittest discover -s .
 ```
 
-The trainer reports loss/perplexity on a subset of training batches and learns
-structural verification tokens from examples; it does not execute candidate
-code, prove correctness, or distill verified successes. No generated model or
-training corpus is committed. The secret filter is heuristic, not a guarantee:
-review selected sources manually and never pass credential stores or sensitive
-personal records. The native backend is integrated behind the `evr` build tag.
+The standalone trainer reports loss/perplexity on a subset of training batches.
+`evr/verifier.py` adds exact math/logic, constrained JSON/OSC checks, and
+Python/Go syntax+test execution under macOS `sandbox-exec`, with networking
+denied, writes restricted to a temporary tree, user-home/volume/keychain reads
+denied, timeouts, and CPU/file/open-file/process limits. If sandboxing is
+unavailable, code checks fail closed. `evr/rlvr_loop.py` is manual-only:
+reward-1 passing traces are rechecked before a bounded, anchored resume update;
+loss regressions keep the prior checkpoint. Runtime trace data is gitignored.
+
+The secret filter is heuristic, not a guarantee. Review input sources and
+never pass credentials or sensitive personal records. macOS `sandbox-exec` is
+deprecated and this runner cannot impose a reliable address-space limit on the
+current Python runtime; use a VM-backed runner for untrusted/high-risk code.
+The native backend is integrated behind the `evr` build tag.
 
 The native C ABI and `.evrbin` loader are in `evr/`. Run
 `make -C evr test` to build the library and execute a deterministic random-only
@@ -92,8 +101,8 @@ go test ./...
 runs authenticated model/chat smoke checks. It refuses to overwrite an
 existing `opencode.json`.
 
-After committing all seven milestones, `scripts/verify_stack.sh` requires a
+After committing all milestones, `scripts/verify_stack.sh` requires a
 clean Git tree, builds/tests the native library, and exercises auth, OpenCode
-configuration, chat/SSE, embeddings, and state rollback. If no model is
-available it uses a tiny deterministic random-only fixture; set
-`EVR_MODEL_PATH` to test a trained `.evrbin` instead.
+configuration, chat/SSE, embeddings, state rollback, and scoped action
+confirmation. If no model is available it uses a tiny deterministic random-only
+fixture; set `EVR_MODEL_PATH` to test a trained `.evrbin` instead.

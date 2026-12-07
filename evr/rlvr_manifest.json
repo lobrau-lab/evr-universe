@@ -1,0 +1,12 @@
+{
+  "format": "evr-rlvr-manifest-v1",
+  "seed": 7,
+  "max_tasks_per_run": 16,
+  "max_generated_tokens": 64,
+  "max_training_steps": 20,
+  "max_loss_increase": 0.05,
+  "reward_on_verifier_pass": 1.0,
+  "reward_otherwise": 0.0,
+  "verifier_policy": "local deterministic checks only; code tests run in sandbox-exec with networking denied",
+  "trace_policy": "append only passing, privacy-filtered records"
+}
