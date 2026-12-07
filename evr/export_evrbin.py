@@ -26,8 +26,8 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     if output_file.exists() and not force:
         raise FileExistsError(f"{output_file} exists; pass --force to replace it")
     tokenizer = ByteBPETokenizer.load(tokenizer_file)
-    if not 0 < hidden_size <= 0xFFFFFFFF or not 0 < state_size <= 0xFFFFFFFF or not 0 < num_layers <= 0xFFFFFFFF:
-        raise ValueError("architecture dimensions must be positive u32 values")
+    if not 0 < hidden_size <= 0xFFFFFFFF or state_size != hidden_size * hidden_size or num_layers != 1:
+        raise ValueError("EVR v1 requires one layer and state_size == hidden_size squared")
 
     tensors = []
     with np.load(weights_file, allow_pickle=False) as archive:

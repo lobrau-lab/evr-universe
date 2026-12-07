@@ -21,7 +21,7 @@ shaders.metallib:
 endif
 
 libevr.dylib: kernel.mm evr_api.h evr_bin.h shaders.metallib
-	$(CXX) $(CXXFLAGS) -dynamiclib kernel.mm -o $@ $(FRAMEWORKS)
+	$(CXX) $(CXXFLAGS) -dynamiclib kernel.mm -Wl,-install_name,@rpath/libevr.dylib -o $@ $(FRAMEWORKS)
 
 test_kernel: test_kernel.cpp evr_api.h libevr.dylib
 	$(CXX) $(CXXFLAGS) test_kernel.cpp -L. -levr -Wl,-rpath,@loader_path -o $@

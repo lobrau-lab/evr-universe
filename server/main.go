@@ -25,15 +25,25 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	backend := BackendEngine(EchoEngine{})
+	if modelPath := os.Getenv("EVR_MODEL_PATH"); modelPath != "" {
+		backend, err = NewEVRBackend(modelPath)
+		if err != nil {
+			log.Fatalf("load EVR model: %v", err)
+		}
+		log.Printf("loaded EVR model from %s", modelPath)
+	} else {
+		log.Printf("EVR_MODEL_PATH is unset; using deterministic placeholder backend")
+	}
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           NewRouter(EchoEngine{}, token, origins),
+		Handler:           NewRouter(backend, token, origins),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
-	log.Printf("EVR placeholder server listening on %s", *addr)
+	log.Printf("EVR server listening on %s", *addr)
 	log.Fatal(server.ListenAndServe())
 }
 

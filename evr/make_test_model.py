@@ -22,7 +22,7 @@ def main():
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         tokenizer_path = root / "tokenizer.json"
-        ByteBPETokenizer().train(["random smoke fixture"], vocab_size=262).save(tokenizer_path)
+        ByteBPETokenizer().train(["random smoke fixture", "random smoke fixture"], vocab_size=280).save(tokenizer_path)
         vocab = ByteBPETokenizer.load(tokenizer_path).vocab_size
         rng = np.random.default_rng(7)
         weights = {"embedding.weight": rng.normal(0, 0.05, (vocab, hidden)).astype(np.float32)}

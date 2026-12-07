@@ -1,13 +1,14 @@
 # EVR Universe
 
-Private local prototype, initialized from a new Git repository. The Go service
-currently uses a deterministic echo/hash placeholder; it is not a trained
-language model and its embeddings are not semantic.
+Private local prototype, initialized from a new Git repository. By default,
+the Go service uses a deterministic echo/hash placeholder; the optional native
+backend loads a locally trained model and is expected to have very low
+language capability.
 
 ## Run the local server
 
 ```sh
-export EVR_AUTH_TOKEN="$(openssl rand -hex 32)"
+export EVR_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 go run ./server
 ```
 
@@ -33,6 +34,8 @@ from random initialization and is expected to have very low language
 capability. Corpus generation uses synthetic examples by default; local files
 are included only when passed explicitly with `--source`, and inputs flagged
 by the privacy filter are excluded. Review generated data before training.
+The native `/v1/embeddings` adapter currently returns a normalized slice of
+model logits, not a semantically trained embedding.
 
 ```sh
 python3 -m evr.corpus
@@ -46,13 +49,18 @@ structural verification tokens from examples; it does not execute candidate
 code, prove correctness, or distill verified successes. No generated model or
 training corpus is committed. The secret filter is heuristic, not a guarantee:
 review selected sources manually and never pass credential stores or sensitive
-personal records. The native loader/server integration is not implemented yet.
+personal records. The native backend is integrated behind the `evr` build tag.
 
 The native C ABI and `.evrbin` loader are in `evr/`. Run
 `make -C evr test` to build the library and execute a deterministic random-only
 fixture test. When the Metal compiler is available, the build also compiles the
 compute shader; otherwise it uses the Accelerate CPU fallback. A Metal-enabled
 build requires the full Apple Metal toolchain.
+
+To opt into the native backend after building the library and exporting a
+model, set `EVR_MODEL_PATH=evr/model.evrbin` and run
+`go run -tags evr ./server`. Without the `evr` build tag, the server remains
+dependency-light and uses its deterministic placeholder backend.
 
 Run tests with:
 
@@ -63,3 +71,9 @@ go test ./...
 `server/opencode_wire.sh` writes a project-local OpenCode provider config and
 runs authenticated model/chat smoke checks. It refuses to overwrite an
 existing `opencode.json`.
+
+After committing all seven milestones, `scripts/verify_stack.sh` requires a
+clean Git tree, builds/tests the native library, and exercises auth, OpenCode
+configuration, chat/SSE, embeddings, and state rollback. If no model is
+available it uses a tiny deterministic random-only fixture; set
+`EVR_MODEL_PATH` to test a trained `.evrbin` instead.

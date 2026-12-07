@@ -1,4 +1,6 @@
 .DS_Store
+.opencode.json
+opencode.json
 .env
 .env.*
 !.env.example

@@ -1,9 +1,6 @@
 package main
 
-import (
-	"html"
-	"strings"
-)
+import "html"
 
 // Tool-role messages are data only; this server has no action or tool executor.
 func applyInputPolicy(messages []Message) []Message {
@@ -17,7 +14,7 @@ func applyInputPolicy(messages []Message) []Message {
 }
 
 func validRole(role string) bool {
-	switch strings.ToLower(role) {
+	switch role {
 	case "system", "developer", "user", "assistant", "tool":
 		return true
 	default:

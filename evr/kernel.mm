@@ -15,6 +15,7 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
@@ -82,12 +83,13 @@ ModelData loadModel(const char *path) {
   const uint32_t hidden = readU32(file.data() + 16);
   const uint32_t stateSize = readU32(file.data() + 20);
   const uint32_t layers = readU32(file.data() + 24);
+  const uint32_t mergeCount = readU32(file.data() + 28);
   const uint32_t tensorCount = readU32(file.data() + 32);
   const uint64_t metadataBytes = readU64(file.data() + 36);
   const uint64_t payloadBytes = readU64(file.data() + 44);
   if (headerBytes != EVR_BIN_HEADER_SIZE || flags != 0 || vocabulary < 262 ||
       vocabulary > kMaxVocabSize || hidden == 0 || hidden > kMaxHiddenSize ||
-      static_cast<uint64_t>(hidden) * hidden != stateSize || layers != 1 ||
+      mergeCount > vocabulary - 262 || static_cast<uint64_t>(hidden) * hidden != stateSize || layers != 1 ||
       tensorCount == 0 || tensorCount > 4096 || metadataBytes > kMaxMetadataBytes) {
     throw std::runtime_error("invalid .evrbin dimensions or header");
   }
@@ -320,7 +322,7 @@ extern "C" EVRHandle *evr_init(const char *model_path, char *error,
     return nullptr;
   }
   try {
-    auto handle = new EVRHandle;
+    auto handle = std::make_unique<EVRHandle>();
     handle->model = loadModel(model_path);
     const uint32_t hidden = handle->model.hidden;
     const uint32_t vocabulary = handle->model.vocabulary;
@@ -335,7 +337,7 @@ extern "C" EVRHandle *evr_init(const char *model_path, char *error,
     handle->previous.assign(hidden, 0.0f);
     handle->metal.initialize();
     setError("");
-    return handle;
+    return handle.release();
   } catch (const std::exception &exception) {
     setError(exception.what());
     return nullptr;
