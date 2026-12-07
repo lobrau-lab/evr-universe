@@ -183,6 +183,7 @@ class EVRBinRoundTripTests(unittest.TestCase):
 
     def test_greedy_generation_and_verified_distillation_round_trip(self):
         from evr.rlvr_loop import load_manifest
+        from evr.export_evrbin import export_model
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -190,34 +191,49 @@ class EVRBinRoundTripTests(unittest.TestCase):
             tokenizer = ByteBPETokenizer().train(["hello hello"], vocab_size=270)
             tokenizer.save(tokenizer_path)
             weights_path = root / "model.npz"
-            save_weights(EVRModel(tokenizer.vocab_size, 4), weights_path)
-            self.assertIsInstance(generate_candidate(weights_path, tokenizer_path, "hello", max_tokens=2), str)
+            hidden, layers, heads = 8, 2, 2
+            save_weights(EVRModel(tokenizer.vocab_size, hidden, layers, heads), weights_path)
+            output = root / "model.evrbin"
+            state_size = layers * heads * (hidden // heads) ** 2
+            export_model(
+                weights_path, tokenizer_path, output, hidden_size=hidden,
+                state_size=state_size, num_layers=layers, num_heads=heads,
+            )
+            self.assertIsInstance(generate_candidate(
+                weights_path, tokenizer_path, "hello", max_tokens=2, model_path=output
+            ), str)
 
             traces = root / "verified.jsonl"
             task = {"kind": "exact", "expected": "ok", "prompt": "say ok"}
             self.assertTrue(append_verified_trace(traces, task, "ok"))
-            output = root / "model.evrbin"
             manifest = load_manifest()
             self.assertTrue(distill_verified_traces(
                 traces, weights_path, tokenizer_path, output,
                 seed=manifest["seed"], max_steps=1, max_loss_increase=100.0,
             ))
-            self.assertIn("output.weight", load_evrbin(output)["tensors"])
+            self.assertIn("lm_head.weight", load_evrbin(output)["tensors"])
 
     def test_loss_regression_restores_checkpoint_and_export(self):
+        from evr.export_evrbin import export_model
+
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             tokenizer_path = root / "tokenizer.json"
             tokenizer = ByteBPETokenizer().train(["hello hello"], vocab_size=270)
             tokenizer.save(tokenizer_path)
             weights_path = root / "model.npz"
-            save_weights(EVRModel(tokenizer.vocab_size, 4), weights_path)
+            hidden, layers, heads = 8, 2, 2
+            save_weights(EVRModel(tokenizer.vocab_size, hidden, layers, heads), weights_path)
             traces = root / "verified.jsonl"
             self.assertTrue(append_verified_trace(
                 traces, {"kind": "exact", "expected": "ok", "prompt": "say ok"}, "ok"
             ))
             output = root / "model.evrbin"
-            output.write_bytes(b"previous export")
+            state_size = layers * heads * (hidden // heads) ** 2
+            export_model(
+                weights_path, tokenizer_path, output, hidden_size=hidden,
+                state_size=state_size, num_layers=layers, num_heads=heads,
+            )
             checkpoint_before = weights_path.read_bytes()
             export_before = output.read_bytes()
             with patch("evr.train.evaluate", side_effect=[1.0, 2.0]):

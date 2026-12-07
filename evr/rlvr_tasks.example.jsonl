@@ -1,2 +1,4 @@
-{"kind":"math","expression":"17 + 25","expected":42,"prompt":"Calculate 17 + 25 and return only the number."}
+{"kind":"exact","expected":"running_20","prompt":"If state idle_20 receives event start_20, what is next?"}
+{"kind":"exact","expected":"Hello.","prompt":"Say hello."}
+{"kind":"math","expression":"17 + 25","expected":42,"prompt":"Compute 17 + 25."}
 {"kind":"json","schema":{"type":"object","required":["state"],"properties":{"state":{"enum":["idle","running"]}},"additionalProperties":false},"prompt":"Return one JSON object with state set to idle."}

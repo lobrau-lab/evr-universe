@@ -22,16 +22,16 @@ SECRET_RE = re.compile(
 
 SYNTHETIC = (
     "<|sys|>Answer using only the supplied problem statement.<|eom|>",
-    "<|usr|>If A implies B and A is true, what follows?<|evr|>B follows by modus ponens.<|verify|>PASS<|eom|>",
-    "<|usr|>Compute 17 + 25.<|evr|>42<|verify|>PASS<|eom|>",
-    "<|usr|>A list is empty. What is its length?<|evr|>0<|verify|>PASS<|eom|>",
-    "<|usr|>Write a function signature for adding two integers.<|evr|>func add(a int, b int) int<|verify|>CHECK_TYPES<|eom|>",
-    "<|usr|>What is the next state after idle receives start?<|evr|>running<|verify|>CHECK_TRANSITION<|eom|>",
+    "<|usr|>If A implies B and A is true, what follows?<|eom|><|evr|>B follows by modus ponens.<|verify|>PASS<|eom|>",
+    "<|usr|>Compute 17 + 25.<|eom|><|evr|>42<|verify|>PASS<|eom|>",
+    "<|usr|>A list is empty. What is its length?<|eom|><|evr|>0<|verify|>PASS<|eom|>",
+    "<|usr|>Write a function signature for adding two integers.<|eom|><|evr|>func add(a int, b int) int<|verify|>CHECK_TYPES<|eom|>",
+    "<|usr|>What is the next state after idle receives start?<|eom|><|evr|>running<|verify|>CHECK_TRANSITION<|eom|>",
     '{"state":"idle","event":"start","next":"running"}',
     '{"action":"move","direction":"north","confirmed":false}',
     "A transition is valid only when its source state and event are defined.",
     "A verifier reports evidence; it does not turn a candidate into trusted code.",
-    "<|usr|>Say hello.<|evr|>Hello.<|verify|>PASS<|eom|>",
+    "<|usr|>Say hello.<|eom|><|evr|>Hello.<|verify|>PASS<|eom|>",
     "When evidence is missing, state the uncertainty instead of inventing facts.",
 )
 
@@ -64,7 +64,22 @@ def is_safe_text(text):
 
 
 def synthetic_corpus():
-    return list(SYNTHETIC)
+    samples = list(SYNTHETIC)
+    for index in range(256):
+        left = (index * 37) % 997
+        right = (index * 73 + 19) % 991
+        samples.extend((
+            f"<|usr|>Compute {left} + {right}.<|eom|><|evr|>{left + right}<|verify|>PASS<|eom|>",
+            f"<|usr|>If state idle_{index} receives event start_{index}, what is next?<|eom|><|evr|>running_{index}<|verify|>PASS<|eom|>",
+            f"<|usr|>Write add_{index} for integers.<|eom|><|evr|>func add_{index}(a int, b int) int {{ return a + b }}<|verify|>CHECK_TYPES<|eom|>",
+            json.dumps({
+                "state": f"idle_{index}", "event": f"start_{index}",
+                "next": f"running_{index}", "action": "send_osc",
+                "osc_path": f"/avatar/parameters/state_{index}",
+            }, separators=(",", ":"), sort_keys=True),
+            f"A verifier accepts example {index} only when the exact expected state and result match.",
+        ))
+    return samples
 
 
 def generate_corpus(source_paths=()):

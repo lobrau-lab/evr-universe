@@ -53,15 +53,20 @@ kernel void evr_outer_update(
     device const float *delta [[buffer(2)]],
     device const float *key [[buffer(3)]],
     device const float *rate [[buffer(4)]],
-    constant uint &hidden [[buffer(5)]],
+    constant uint &head_size [[buffer(5)]],
+    constant uint &head_count [[buffer(6)]],
     uint index [[thread_position_in_grid]]) {
-  const uint count = hidden * hidden;
+  const uint head_matrix = head_size * head_size;
+  const uint count = head_count * head_matrix;
   if (index >= count) {
     return;
   }
-  const uint row = index / hidden;
-  const uint column = index % hidden;
+  const uint head = index / head_matrix;
+  const uint within_head = index % head_matrix;
+  const uint row = within_head / head_size;
+  const uint column = within_head % head_size;
+  const uint vector_index = head * head_size + row;
   state[index] = clamp(
-      decay[row] * state[index] + rate[row] * delta[row] * key[column],
+      decay[vector_index] * state[index] + rate[vector_index] * delta[vector_index] * key[head * head_size + column],
       -1.0f, 1.0f);
 }

@@ -20,6 +20,7 @@ _TRACE_LOCK = threading.Lock()
 TRACE_FORMAT = "evr-verified-trace-v1"
 MAX_TASKS_PER_BATCH = 16
 MAX_DISTILL_TRACES = 16
+MAX_CANDIDATES_PER_TASK = 4
 
 
 def load_manifest():
@@ -150,33 +151,51 @@ def run_batch(tasks, generator, trace_path):
             rejected += 1
             continue
         try:
-            candidate = generator(prompt)
+            generated = generator(prompt)
         except Exception:
             rejected += 1
             continue
-        if append_verified_trace(trace_path, task, candidate):
+        candidates = generated if isinstance(generated, (list, tuple)) else [generated]
+        verified = False
+        for candidate in candidates[:MAX_CANDIDATES_PER_TASK]:
+            if append_verified_trace(trace_path, task, candidate):
+                verified = True
+                break
+        if verified:
             passed += 1
         else:
             rejected += 1
     return {"passed": passed, "rejected": rejected}
 
 
-def generate_candidate(weights_path, tokenizer_path, prompt, max_tokens=64):
+def generate_candidates(weights_path, tokenizer_path, prompt, max_tokens=64, model_path=None,
+                        samples=1, seed=7, temperature=0.7):
     import mlx.core as mx
     import numpy as np
 
+    from evr.export_evrbin import load_evrbin
     from evr.tokenizer import ByteBPETokenizer
     from evr.train import EVRModel
 
-    if not isinstance(prompt, str) or not is_safe_candidate(prompt) or not 1 <= max_tokens <= 128:
+    if (not isinstance(prompt, str) or not is_safe_candidate(prompt) or
+            not 1 <= max_tokens <= 128 or not 1 <= samples <= MAX_CANDIDATES_PER_TASK or
+            not 0 < temperature <= 2):
         raise ValueError("unsafe prompt or generation limit")
+    if model_path is None:
+        raise ValueError("the exported model is required to determine its architecture")
+    architecture = load_evrbin(model_path)["metadata"]["architecture"]
     tokenizer = ByteBPETokenizer.load(tokenizer_path)
     with np.load(weights_path, allow_pickle=False) as archive:
         if "embedding.weight" not in archive:
             raise ValueError("checkpoint has no embedding table")
         hidden_size = archive["embedding.weight"].shape[1]
         weights = [(name, mx.array(archive[name])) for name in archive.files]
-    model = EVRModel(tokenizer.vocab_size, hidden_size)
+    if hidden_size != architecture.get("hidden_size"):
+        raise ValueError("checkpoint and exported model dimensions differ")
+    model = EVRModel(
+        tokenizer.vocab_size, hidden_size,
+        n_layers=architecture["num_layers"], n_heads=architecture["num_heads"],
+    )
     model.load_weights(weights, strict=True)
     model.eval()
     tokens = (
@@ -186,25 +205,43 @@ def generate_candidate(weights_path, tokenizer_path, prompt, max_tokens=64):
     )
     if not tokens or len(tokens) > 1024:
         raise ValueError("prompt exceeds the generation token limit")
-    end_id = tokenizer.encode("<|eom|>")[0]
-    generated = []
-    for _ in range(max_tokens):
-        logits = model(mx.array(tokens, dtype=mx.int32))
-        mx.eval(logits)
-        next_id = int(np.asarray(mx.argmax(logits[-1])))
-        if next_id == end_id:
-            break
-        generated.append(next_id)
-        tokens.append(next_id)
-    return tokenizer.decode(generated)
+    stop_ids = {tokenizer.encode("<|eom|>")[0], tokenizer.encode("<|verify|>")[0]}
+    candidates = []
+    for sample_index in range(samples):
+        mx.random.seed(seed + sample_index)
+        sequence = list(tokens)
+        generated = []
+        for _ in range(max_tokens):
+            logits = model(mx.array(sequence, dtype=mx.int32))
+            mx.eval(logits)
+            last_logits = np.asarray(logits[-1], dtype=np.float32)
+            if not np.isfinite(last_logits).all():
+                break
+            next_id = int(np.asarray(mx.random.categorical(logits[-1] / temperature)))
+            if next_id in stop_ids:
+                break
+            generated.append(next_id)
+            sequence.append(next_id)
+        candidates.append(tokenizer.decode(generated))
+    return candidates
 
 
-def distill_verified_traces(traces_path, weights_path, tokenizer_path, output_path, seed=7, max_steps=20, max_loss_increase=0.05):
+def generate_candidate(weights_path, tokenizer_path, prompt, max_tokens=64, model_path=None, seed=7):
+    return generate_candidates(
+        weights_path, tokenizer_path, prompt, max_tokens, model_path,
+        samples=1, seed=seed,
+    )[0]
+
+
+def distill_verified_traces(
+    traces_path, weights_path, tokenizer_path, output_path, seed=7,
+    max_steps=20, max_loss_increase=0.05, learning_rate=1e-4,
+):
     from types import SimpleNamespace
 
     import numpy as np
 
-    from evr.export_evrbin import export_model
+    from evr.export_evrbin import export_model, load_evrbin
     from evr.train import TrainingRejected, train
 
     if (not 1 <= max_steps <= 20 or max_loss_increase < 0 or
@@ -214,8 +251,9 @@ def distill_verified_traces(traces_path, weights_path, tokenizer_path, output_pa
     if not texts:
         return False
     weights_path, tokenizer_path, output_path = map(Path, (weights_path, tokenizer_path, output_path))
-    if weights_path.is_symlink() or output_path.is_symlink():
+    if weights_path.is_symlink() or output_path.is_symlink() or not output_path.is_file():
         return False
+    architecture = load_evrbin(output_path)["metadata"]["architecture"]
     with tempfile.TemporaryDirectory(prefix="evr-rlvr-") as directory:
         directory = Path(directory)
         corpus_path = directory / "verified.jsonl"
@@ -228,16 +266,25 @@ def distill_verified_traces(traces_path, weights_path, tokenizer_path, output_pa
             shutil.copy2(output_path, previous_model)
         with np.load(weights_path, allow_pickle=False) as checkpoint:
             hidden = int(checkpoint["embedding.weight"].shape[1])
+        if hidden != architecture["hidden_size"]:
+            return False
         args = SimpleNamespace(
             corpus=corpus_path, tokenizer=tokenizer_path, weights=weights_path,
-            vocab_size=0, hidden_size=hidden, block_size=16, epochs=1,
-            max_steps=max_steps, eval_batches=4, learning_rate=1e-4,
+            vocab_size=0, hidden_size=hidden, n_layers=architecture["num_layers"],
+            n_heads=architecture["num_heads"], block_size=16, epochs=1,
+            max_steps=max_steps, eval_batches=4, learning_rate=learning_rate,
             anchor_strength=1e-4, max_grad_norm=1.0, seed=seed, force=True,
             resume=True, max_loss_increase=max_loss_increase,
         )
         try:
             train(args)
-            export_model(weights_path, tokenizer_path, output_path, hidden, hidden * hidden, force=True)
+            export_model(
+                weights_path, tokenizer_path, output_path,
+                hidden, architecture["state_size"],
+                num_layers=architecture["num_layers"],
+                num_heads=architecture["num_heads"],
+                force=True,
+            )
         except (OSError, ValueError, FloatingPointError, TrainingRejected):
             os.replace(backup_weights, weights_path)
             if had_model:
@@ -258,9 +305,11 @@ def main():
     parser.add_argument("--output", type=Path, default=Path("evr/model.evrbin"))
     parser.add_argument("--max-tasks", type=int, default=manifest["max_tasks_per_run"])
     parser.add_argument("--max-tokens", type=int, default=manifest["max_generated_tokens"])
+    parser.add_argument("--samples", type=int, default=manifest["candidate_samples_per_task"])
     parser.add_argument("--max-steps", type=int, default=manifest["max_training_steps"])
     args = parser.parse_args()
-    if not 1 <= args.max_tasks <= MAX_TASKS_PER_BATCH or not 1 <= args.max_tokens <= 128 or not 1 <= args.max_steps <= 20:
+    if (not 1 <= args.max_tasks <= MAX_TASKS_PER_BATCH or not 1 <= args.max_tokens <= 128 or
+            not 1 <= args.samples <= MAX_CANDIDATES_PER_TASK or not 1 <= args.max_steps <= 20):
         parser.error("task, token, and training-step limits exceeded")
     if not args.tasks.is_file() or args.tasks.stat().st_size > 16 * (1 << 20):
         parser.error("task file is missing or larger than 16 MiB")
@@ -276,7 +325,10 @@ def main():
                     tasks.append(json.loads(line))
                 except json.JSONDecodeError:
                     continue
-    generator = lambda prompt: generate_candidate(args.weights, args.tokenizer, prompt, args.max_tokens)
+    generator = lambda prompt: generate_candidates(
+        args.weights, args.tokenizer, prompt, args.max_tokens, model_path=args.output,
+        samples=args.samples, seed=manifest["seed"],
+    )
     summary = run_batch(tasks, generator, args.traces)
     print(json.dumps(summary, sort_keys=True))
     if summary["passed"]:
@@ -284,6 +336,7 @@ def main():
             args.traces, args.weights, args.tokenizer, args.output,
             seed=manifest["seed"], max_steps=args.max_steps,
             max_loss_increase=manifest["max_loss_increase"],
+            learning_rate=manifest["initial_learning_rate"],
         )
         if not updated:
             parser.error("verified traces were not distillable; previous checkpoint retained")

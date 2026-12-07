@@ -35,6 +35,11 @@ trap cleanup EXIT HUP INT TERM
 
 token=${EVR_AUTH_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}
 model=${EVR_MODEL_PATH:-"$root/evr/model.evrbin"}
+curl_config="$tmp/curl-auth.conf"
+cat >"$curl_config" <<EOF
+header = "Authorization: Bearer $token"
+EOF
+chmod 600 "$curl_config"
 if [ ! -f "$model" ]; then
   model="$tmp/test-model.evrbin"
   python3 -m evr.make_test_model --output "$model"
@@ -61,8 +66,7 @@ while [ "$attempt" -lt 50 ]; do
     echo "server process exited before becoming ready" >&2
     exit 1
   fi
-  if curl --fail --silent -o "$tmp/models.json" \
-    -H "Authorization: Bearer $token" "$base_url/models"; then
+  if curl --config "$curl_config" --fail --silent -o "$tmp/models.json" "$base_url/models"; then
     ready=1
     break
   fi
@@ -77,43 +81,47 @@ fi
 
 python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any(m["id"]=="evr-local" for m in data["data"])' "$tmp/models.json"
 
-status=$(curl --silent --output "$tmp/unauthorized.json" --write-out '%{http_code}' \
-  -H "Authorization: Bearer ${token}x" "$base_url/models")
+bad_curl_config="$tmp/curl-bad-auth.conf"
+cat >"$bad_curl_config" <<EOF
+header = "Authorization: Bearer ${token}x"
+EOF
+chmod 600 "$bad_curl_config"
+status=$(curl --config "$bad_curl_config" --silent --output "$tmp/unauthorized.json" --write-out '%{http_code}' "$base_url/models")
 if [ "$status" != 401 ]; then
   echo "bad token returned HTTP $status, expected 401" >&2
   exit 1
 fi
-status=$(curl --silent --output "$tmp/action-unauthorized.json" --write-out '%{http_code}' \
-  -H "Authorization: Bearer ${token}x" -H 'Content-Type: application/json' \
+status=$(curl --config "$bad_curl_config" --silent --output "$tmp/action-unauthorized.json" --write-out '%{http_code}' \
+  -H 'Content-Type: application/json' \
   -d '{"action":"ls"}' "$base_url/actions")
 if [ "$status" != 401 ]; then
   echo "unauthorized action returned HTTP $status, expected 401" >&2
   exit 1
 fi
 
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+curl --config "$curl_config" --fail --silent --show-error \
+  -H 'Content-Type: application/json' \
   -d '{"action":"ls"}' "$base_url/actions" >"$tmp/action-list.json"
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["data"] == []' "$tmp/action-list.json"
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+curl --config "$curl_config" --fail --silent --show-error \
+  -H 'Content-Type: application/json' \
   -d '{"action":"write_file","path":"note.txt","content":"before"}' \
   "$base_url/actions" >"$tmp/action-create.json"
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+curl --config "$curl_config" --fail --silent --show-error \
+  -H 'Content-Type: application/json' \
   -d '{"action":"write_file","path":"note.txt","content":"after"}' \
   "$base_url/actions" >"$tmp/action-challenge.json"
 nonce=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="confirmation_required" and d["marker"]=="<|confirm|>"; print(d["nonce"])' "$tmp/action-challenge.json")
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+curl --config "$curl_config" --fail --silent --show-error \
+  -H 'Content-Type: application/json' \
   -d "{\"action\":\"confirm\",\"nonce\":\"$nonce\"}" "$base_url/actions" >"$tmp/action-confirm.json"
 python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="ok"' "$tmp/action-confirm.json"
 if [ "$(cat "$action_workspace/note.txt")" != "after" ]; then
   echo "confirmed workspace write did not persist" >&2
   exit 1
 fi
-status=$(curl --silent --output "$tmp/action-outside.json" --write-out '%{http_code}' \
-  -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+status=$(curl --config "$curl_config" --silent --output "$tmp/action-outside.json" --write-out '%{http_code}' \
+  -H 'Content-Type: application/json' \
   -d '{"action":"read_file","path":"../README.md"}' "$base_url/actions")
 if [ "$status" != 403 ]; then
   echo "outside-workspace action returned HTTP $status, expected 403" >&2
@@ -139,33 +147,28 @@ assert provider["options"]["apiKey"] == "{env:EVR_AUTH_TOKEN}"
 assert "evr-local" in provider["models"]
 PY
 
-curl --fail --silent --show-error --no-buffer \
-  -H "Authorization: Bearer $token" \
+curl --config "$curl_config" --fail --silent --show-error --no-buffer \
   -H 'Content-Type: application/json' \
   -d '{"model":"evr-local","stream":true,"messages":[{"role":"user","content":"stream smoke test"}]}' \
   "$base_url/chat/completions" >"$tmp/stream.txt"
 grep -q '"object":"chat.completion.chunk"' "$tmp/stream.txt"
 grep -q '^data: \[DONE\]$' "$tmp/stream.txt"
 
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" \
+curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"model":"evr-local","input":"embedding smoke test"}' \
   "$base_url/embeddings" >"$tmp/embedding.json"
 python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1]))["data"]) == 1' "$tmp/embedding.json"
 
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" \
+curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{}' "$base_url/state/snapshot" >"$tmp/snapshot.json"
 snapshot_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/snapshot.json")
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" \
+curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"model":"evr-local","messages":[{"role":"user","content":"advance state"}]}' \
   "$base_url/chat/completions" >/dev/null
-curl --fail --silent --show-error \
-  -H "Authorization: Bearer $token" \
+curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d "{\"snapshot_id\":\"$snapshot_id\"}" \
   "$base_url/state/rollback" >"$tmp/rollback.json"

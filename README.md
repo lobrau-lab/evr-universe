@@ -49,14 +49,17 @@ The native `/v1/embeddings` adapter currently returns a normalized slice of
 model logits, not a semantically trained embedding.
 
 ```sh
-python3 -m evr.corpus
-python3 -m evr.train
-python3 -m evr.export_evrbin --hidden-size 32 --state-size 1024
+python3 -m evr.corpus --source README.md --source evr/SPEC_EVR.md --force
+python3 -m evr.train --vocab-size 4096 --hidden-size 256 --n-layers 6 --n-heads 8 --max-steps 400 --force
+python3 -m evr.export_evrbin --force
 python3 -m evr.rlvr_loop --tasks evr/rlvr_tasks.example.jsonl
 python3 -m unittest discover -s .
 ```
 
 The standalone trainer reports loss/perplexity on a subset of training batches.
+The current target profile is 256 hidden, 6 recurrent layers, 8 heads, a
+4096-token BPE vocabulary, and a bounded 400-step run. Model, tokenizer, corpus,
+and trace artifacts remain local and gitignored.
 `evr/verifier.py` adds exact math/logic, constrained JSON/OSC checks, and
 Python/Go syntax+test execution under macOS `sandbox-exec`, with networking
 denied, writes restricted to a temporary tree, user-home/volume/keychain reads
@@ -84,9 +87,11 @@ model, set `EVR_MODEL_PATH=evr/model.evrbin` and run
 dependency-light and uses its deterministic placeholder backend.
 
 An optional per-user LaunchAgent template is in
-`launchd/com.lordlobrau.evr.plist`. After exporting a model and setting
-`EVR_AUTH_TOKEN`, `scripts/install_agent.sh` builds and ad-hoc signs `evrd`,
-then asks before bootstrapping the agent. It does not use `sudo`, request
+`launchd/com.lordlobrau.evr.plist`. The server and OpenCode helper accept
+`EVR_AUTH_TOKEN` from the environment or an owner-only `~/.evr/auth_token`.
+`scripts/install_agent.sh` builds and ad-hoc signs `evrd`, injects the token
+into a mode-0600 LaunchAgent plist, then asks before bootstrapping the agent.
+It does not use `sudo`, request
 Full Disk Access, or grant Accessibility. Ad-hoc signing does not guarantee
 that TCC permissions survive rebuilds; review and grant any needed macOS
 permissions manually, and only if you accept the access scope.

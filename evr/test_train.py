@@ -10,6 +10,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import mlx.optimizers as optim
 import numpy as np
+from mlx.utils import tree_flatten
 
 from evr.corpus import write_corpus
 from evr.train import EVRModel, TrainingRejected, rms_norm, train
@@ -43,6 +44,14 @@ class TrainingModelTests(unittest.TestCase):
         mx.eval(normalized)
         self.assertAlmostEqual(float(np.mean(np.asarray(normalized) ** 2)), 1.0, places=4)
 
+    def test_six_layer_eight_head_model_has_recurrent_state_and_finite_logits(self):
+        model = EVRModel(vocab_size=64, hidden_size=32, n_layers=6, n_heads=8)
+        logits = model(mx.array([1, 2], dtype=mx.int32))
+        mx.eval(logits)
+        self.assertEqual(logits.shape, (2, 64))
+        self.assertTrue(np.isfinite(np.asarray(logits)).all())
+        self.assertIn("layers.5.query.weight", dict(tree_flatten(model.parameters())))
+
     def test_resume_rejection_keeps_the_previous_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -51,7 +60,7 @@ class TrainingModelTests(unittest.TestCase):
             tokenizer = root / "tokenizer.json"
             write_corpus(["<|usr|>Compute 2 + 2.<|evr|>4<|verify|>PASS"], corpus)
             args = SimpleNamespace(
-                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=270,
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=262,
                 hidden_size=4, block_size=8, epochs=1, max_steps=1, eval_batches=1,
                 learning_rate=1e-3, anchor_strength=1e-5, max_grad_norm=1.0,
                 seed=7, force=False, resume=False, max_loss_increase=0.0,
@@ -65,6 +74,26 @@ class TrainingModelTests(unittest.TestCase):
                 with contextlib.redirect_stdout(io.StringIO()), self.assertRaises(TrainingRejected):
                     train(args)
             self.assertEqual(weights.read_bytes(), previous)
+
+    def test_max_steps_is_exact_even_when_corpus_has_fewer_batches(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus.jsonl"
+            weights = root / "model.npz"
+            tokenizer = root / "tokenizer.json"
+            write_corpus([
+                "<|usr|>A short deterministic sample.<|eom|>",
+                "<|usr|>A second short sample.<|eom|>",
+            ], corpus)
+            args = SimpleNamespace(
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=262,
+                hidden_size=4, n_layers=1, n_heads=1, block_size=1024, batch_size=2, epochs=1,
+                max_steps=3, eval_batches=1, learning_rate=1e-3,
+                anchor_strength=0.0, max_grad_norm=1.0, seed=7, force=False,
+                resume=False, max_loss_increase=0.0,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(train(args), 3)
 
 
 if __name__ == "__main__":

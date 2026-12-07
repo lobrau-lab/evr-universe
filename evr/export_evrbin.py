@@ -35,9 +35,8 @@ def load_evrbin(path):
     magic, header_size, flags, vocab_size, hidden_size, state_size, layers, merge_count, tensor_count, metadata_size, payload_size = fields
     if (magic != b"EVR\x01" or header_size != HEADER.size or flags != 0 or
             vocab_size < 262 or vocab_size > 1 << 20 or hidden_size <= 0 or hidden_size > 4096 or
-            state_size != hidden_size * hidden_size or layers != 1 or
             merge_count > vocab_size - 262 or tensor_count == 0 or tensor_count > 4096 or
-            metadata_size > MAX_METADATA_BYTES):
+            layers <= 0 or layers > 32 or metadata_size > MAX_METADATA_BYTES):
         raise ValueError("invalid .evrbin header")
     metadata_end = header_size + metadata_size
     if metadata_end > len(data):
@@ -82,8 +81,13 @@ def load_evrbin(path):
     architecture = metadata.get("architecture")
     tokenizer = metadata.get("tokenizer")
     names = metadata.get("tensor_names")
+    num_heads = architecture.get("num_heads", 1) if isinstance(architecture, dict) else None
+    head_size = architecture.get("head_size", hidden_size) if isinstance(architecture, dict) else None
     if (not isinstance(architecture, dict) or architecture.get("hidden_size") != hidden_size or
-            architecture.get("state_size") != state_size or architecture.get("num_layers") != layers):
+            architecture.get("state_size") != state_size or architecture.get("num_layers") != layers or
+            not isinstance(num_heads, int) or not isinstance(head_size, int) or
+            num_heads <= 0 or hidden_size % num_heads or head_size != hidden_size // num_heads or
+            state_size != layers * num_heads * head_size * head_size):
         raise ValueError("architecture metadata does not match header")
     if not isinstance(tokenizer, dict) or tokenizer.get("format") != "evr-byte-bpe-v1":
         raise ValueError("unsupported tokenizer metadata")
@@ -109,13 +113,18 @@ def load_evrbin(path):
     }
 
 
-def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_size, num_layers=1, force=False):
+def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_size, num_layers=1, num_heads=1, force=False):
     weights_file, tokenizer_file, output_file = map(Path, (weights_file, tokenizer_file, output_file))
     if output_file.exists() and not force:
         raise FileExistsError(f"{output_file} exists; pass --force to replace it")
     tokenizer = ByteBPETokenizer.load(tokenizer_file)
-    if not 0 < hidden_size <= 0xFFFFFFFF or state_size != hidden_size * hidden_size or num_layers != 1:
-        raise ValueError("EVR v1 requires one layer and state_size == hidden_size squared")
+    if (not 0 < hidden_size <= 0xFFFFFFFF or not 1 <= num_layers <= 32 or
+            not 1 <= num_heads <= hidden_size or hidden_size % num_heads):
+        raise ValueError("hidden size must be divisible by positive layer/head counts")
+    head_size = hidden_size // num_heads
+    expected_state_size = num_layers * num_heads * head_size * head_size
+    if state_size != expected_state_size or state_size > 0xFFFFFFFF:
+        raise ValueError("state_size must equal n_layers * n_heads * head_size squared")
 
     tensors = []
     with np.load(weights_file, allow_pickle=False) as archive:
@@ -139,6 +148,8 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
             "hidden_size": hidden_size,
             "state_size": state_size,
             "num_layers": num_layers,
+            "num_heads": num_heads,
+            "head_size": head_size,
         },
         "tokenizer": tokenizer.to_dict(),
         "tensor_names": [name for name, _, _ in tensors],
@@ -195,15 +206,18 @@ def main():
     parser.add_argument("--weights", type=Path, default=Path("evr/model.npz"))
     parser.add_argument("--tokenizer", type=Path, default=Path("evr/tokenizer.json"))
     parser.add_argument("--output", type=Path, default=Path("evr/model.evrbin"))
-    parser.add_argument("--hidden-size", type=int, required=True)
-    parser.add_argument("--state-size", type=int, required=True)
-    parser.add_argument("--num-layers", type=int, default=1)
+    parser.add_argument("--hidden-size", type=int, default=256)
+    parser.add_argument("--state-size", type=int)
+    parser.add_argument("--num-layers", type=int, default=6)
+    parser.add_argument("--num-heads", type=int, default=8)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    head_size = args.hidden_size // args.num_heads if args.num_heads > 0 else 0
+    state_size = args.state_size if args.state_size is not None else args.num_layers * args.num_heads * head_size * head_size
     try:
         output = export_model(
             args.weights, args.tokenizer, args.output, args.hidden_size,
-            args.state_size, args.num_layers, args.force,
+            state_size, args.num_layers, args.num_heads, args.force,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

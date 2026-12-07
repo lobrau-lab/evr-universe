@@ -62,8 +62,6 @@ class ByteBPETokenizer:
             if not counts:
                 break
             highest = max(counts.values())
-            if highest < 2:
-                break
             pair = min(pair for pair, count in counts.items() if count == highest)
             merged_id = self.next_id
             self.merges.append((pair[0], pair[1], merged_id))

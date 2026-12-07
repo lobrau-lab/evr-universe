@@ -4,6 +4,7 @@ from pathlib import Path
 
 from evr.corpus import load_local_text, synthetic_corpus, write_corpus
 from evr.train import load_corpus
+from evr.tokenizer import ByteBPETokenizer
 
 
 class CorpusTests(unittest.TestCase):
@@ -29,6 +30,10 @@ class CorpusTests(unittest.TestCase):
             write_corpus(["access_token='this-is-a-test-secret-value'"], path)
             with self.assertRaisesRegex(ValueError, "privacy filter"):
                 load_corpus(path)
+
+    def test_synthetic_corpus_can_build_the_requested_vocabulary(self):
+        tokenizer = ByteBPETokenizer().train(synthetic_corpus(), vocab_size=4096)
+        self.assertEqual(tokenizer.vocab_size, 4096)
 
 
 if __name__ == "__main__":

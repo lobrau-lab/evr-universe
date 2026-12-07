@@ -5,26 +5,28 @@ language-model capability.
 
 ## Architecture
 
-EVR (Epistemic Vector-Recurrent Engine) is a small causal recurrent model
-whose runtime state is fixed by architecture size, not conversation length.
-For hidden width `d`, an optional fast-weight matrix has `d × d` elements:
-memory is therefore `O(d²)` for a fixed model, not literally `O(1)` in model
-size. Each token performs bounded recurrent updates rather than retaining a
-quadratic attention cache.
+EVR (Epistemic Vector-Recurrent Engine) is a causal recurrent model whose
+runtime state is fixed by architecture size, not conversation length. Hidden
+width `d` is divided into `h` heads of width `d_h = d / h`, with `l` recurrent
+layers. Each layer/head owns a `d_h × d_h` fast-weight matrix, so recurrent
+state is `l × h × d_h²` floats, independent of sequence length (but not
+literally `O(1)` in model size). Each token performs bounded recurrent updates
+rather than retaining a quadratic attention cache.
 
-At step `t`, the model projects the token representation into a query `q_t`,
-key `k_t`, value `v_t`, and write gate `g_t`. A learned positive time constant
-`τ_t` controls a decay `λ_t = exp(-Δt / τ_t)`, clamped to `[0, 1]`. The state
-update is:
+Each layer RMS-normalizes its input and projects it into per-head queries
+`q_(t,l,h)`, keys `k_(t,l,h)`, values `v_(t,l,h)`, write gates `g_(t,l,h)`, and
+positive time constants `τ_(t,l,h)`. The decay
+`λ = exp(-1 / τ)`, clamped to `[0, 1]`, controls the state update:
 
 ```text
-r_t = M_(t-1) q_t
-δ_t = g_t (v_t - r_t)
-M_t = λ_t M_(t-1) + η_t (δ_t ⊗ k_t)
+r_(t,l,h) = M_(t-1,l,h) q_(t,l,h)
+δ_(t,l,h) = g_(t,l,h) (v_(t,l,h) - r_(t,l,h))
+M_(t,l,h) = λ_(t,l,h) M_(t-1,l,h) +
+            η_(t,l,h) (δ_(t,l,h) ⊗ k_(t,l,h))
 ```
 
-`η_t` is bounded to `[0, η_max]`; implementations must reject non-finite
-updates and cap the state norm. A zero-write step is allowed. The base model
+`η` is bounded to `[0, 0.1]`; implementations reject non-finite updates and
+clamp state values to `[-1, 1]`. A zero-write step is allowed. The base model
 weights are immutable during inference. Optional test-time adaptation may
 change only a separate bounded adapter state, with an L2 anchor to its
 initial value and an explicit reset/restore operation.
@@ -44,7 +46,8 @@ the first byte of the file. The file is:
 
 1. A fixed 52-byte `EVRBinHeader`.
 2. `metadata_bytes` bytes of UTF-8 JSON. This contains the tokenizer's byte
-   vocabulary, merge pairs, structural-token IDs, and architecture metadata.
+   vocabulary, merge pairs, structural-token IDs, and architecture metadata,
+   including `hidden_size`, `num_layers`, `num_heads`, and `head_size`.
 3. Zero padding to the next 64-byte boundary.
 4. `tensor_count` fixed 72-byte `EVRTensorEntry` records.
 5. Zero padding to the next 64-byte boundary.
@@ -58,6 +61,10 @@ the first byte of the file. The file is:
 Unknown flags, invalid dimensions, integer overflow, out-of-file offsets,
 overlapping tensors, non-finite tensor values, or a mismatched magic/version
 must be rejected.
+
+For multi-head models, `state_size = num_layers × num_heads × head_size²` and
+`hidden_size = num_heads × head_size`. Readers continue to treat older metadata
+without `num_heads` as the original single-head layout.
 
 Each `EVRTensorEntry` contains a 32-byte NUL-terminated ASCII name, `dtype`
 (1 = float32), `rank` (1–4), four u32 dimensions (unused dimensions are zero),
