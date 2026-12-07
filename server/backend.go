@@ -1,0 +1,51 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+)
+
+type Message struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type BackendEngine interface {
+	Generate(context.Context, []Message) (string, error)
+	Embed(context.Context, []string) ([][]float32, error)
+	Snapshot() ([]byte, error)
+	Restore([]byte) error
+}
+
+// EchoEngine is a deterministic placeholder; it does not execute actions.
+type EchoEngine struct{}
+
+func (EchoEngine) Generate(_ context.Context, messages []Message) (string, error) {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" {
+			return messages[i].Content, nil
+		}
+	}
+	return "", nil
+}
+
+func (EchoEngine) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+	vectors := make([][]float32, len(inputs))
+	for i, input := range inputs {
+		sum := sha256.Sum256([]byte(input))
+		vector := make([]float32, 16)
+		for j := range vector {
+			vector[j] = float32(sum[j])/127.5 - 1
+		}
+		vectors[i] = vector
+	}
+	return vectors, nil
+}
+
+func (EchoEngine) Snapshot() ([]byte, error) { return []byte(`{}`), nil }
+
+func (EchoEngine) Restore(state []byte) error {
+	var value map[string]json.RawMessage
+	return json.Unmarshal(state, &value)
+}

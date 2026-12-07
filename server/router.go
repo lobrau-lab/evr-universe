@@ -1,0 +1,333 @@
+package main
+
+import (
+	"bytes"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+const maxRequestBytes = 1 << 20
+const maxMessages = 128
+const maxTextBytes = 64 << 10
+const snapshotLimit = 32
+
+type Router struct {
+	backend   BackendEngine
+	token     string
+	origins   map[string]bool
+	mu        sync.Mutex
+	snapshots map[string][]byte
+	order     []string
+}
+
+type chatRequest struct {
+	Model    string    `json:"model"`
+	Messages []Message `json:"messages"`
+	Stream   bool      `json:"stream"`
+}
+
+type embeddingRequest struct {
+	Model string          `json:"model"`
+	Input json.RawMessage `json:"input"`
+}
+
+func NewRouter(backend BackendEngine, token string, allowedOrigins []string) http.Handler {
+	r := &Router{
+		backend:   backend,
+		token:     token,
+		origins:   make(map[string]bool, len(allowedOrigins)),
+		snapshots: make(map[string][]byte),
+	}
+	for _, origin := range allowedOrigins {
+		if origin != "" {
+			r.origins[origin] = true
+		}
+	}
+	mux := http.NewServeMux()
+	mux.Handle("GET /v1/models", r.authenticate(http.HandlerFunc(r.models)))
+	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
+	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
+	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
+	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
+	return r.headers(r.cors(mux))
+}
+
+func (r *Router) authenticate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		const prefix = "Bearer "
+		value := req.Header.Get("Authorization")
+		if r.token == "" || !strings.HasPrefix(value, prefix) ||
+			subtle.ConstantTimeCompare([]byte(strings.TrimPrefix(value, prefix)), []byte(r.token)) != 1 {
+			writeError(w, http.StatusUnauthorized, "unauthorized", "invalid_api_key")
+			return
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *Router) cors(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		origin := req.Header.Get("Origin")
+		if origin != "" {
+			if !r.origins[origin] {
+				writeError(w, http.StatusForbidden, "origin not allowed", "cors_origin_denied")
+				return
+			}
+			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Add("Vary", "Origin")
+			if req.Method == http.MethodOptions {
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+		}
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *Router) headers(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("Cache-Control", "no-store")
+		next.ServeHTTP(w, req)
+	})
+}
+
+func (r *Router) models(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object": "list",
+		"data": []map[string]any{{
+			"id": "evr-local", "object": "model", "created": 0, "owned_by": "local",
+		}},
+	})
+}
+
+func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
+	var input chatRequest
+	if err := decodeBody(w, req, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request", "invalid_request_error")
+		return
+	}
+	if input.Model != "evr-local" || len(input.Messages) == 0 || len(input.Messages) > maxMessages {
+		writeError(w, http.StatusBadRequest, "unsupported model or invalid messages", "invalid_request_error")
+		return
+	}
+	for _, message := range input.Messages {
+		if !validRole(message.Role) || len(message.Content) > maxTextBytes {
+			writeError(w, http.StatusBadRequest, "invalid message", "invalid_request_error")
+			return
+		}
+	}
+	r.mu.Lock()
+	content, err := r.backend.Generate(req.Context(), applyInputPolicy(input.Messages))
+	r.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		return
+	}
+	if input.Stream {
+		r.writeStream(w, content)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id": "chatcmpl-" + requestID(), "object": "chat.completion", "created": time.Now().Unix(), "model": input.Model,
+		"choices": []any{map[string]any{
+			"index": 0, "message": Message{Role: "assistant", Content: content}, "finish_reason": "stop",
+		}},
+	})
+}
+
+func (r *Router) writeStream(w http.ResponseWriter, content string) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flush, _ := w.(http.Flusher)
+	writeFrame := func(value any) bool {
+		data, err := json.Marshal(value)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
+			return false
+		}
+		if flush != nil {
+			flush.Flush()
+		}
+		return true
+	}
+	id := "chatcmpl-" + requestID()
+	if !writeFrame(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant", "content": content}, "finish_reason": nil}},
+	}) {
+		return
+	}
+	if !writeFrame(map[string]any{
+		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
+		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{}, "finish_reason": "stop"}},
+	}) {
+		return
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flush != nil {
+		flush.Flush()
+	}
+}
+
+func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
+	var input embeddingRequest
+	if err := decodeBody(w, req, &input); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON request", "invalid_request_error")
+		return
+	}
+	var texts []string
+	if len(input.Input) == 0 {
+		writeError(w, http.StatusBadRequest, "missing embedding input", "invalid_request_error")
+		return
+	}
+	switch input.Input[0] {
+	case '"':
+		var text string
+		if err := json.Unmarshal(input.Input, &text); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid embedding input", "invalid_request_error")
+			return
+		}
+		texts = []string{text}
+	case '[':
+		if err := json.Unmarshal(input.Input, &texts); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid embedding input", "invalid_request_error")
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid embedding input", "invalid_request_error")
+		return
+	}
+	if input.Model != "evr-local" || len(texts) == 0 || len(texts) > 64 {
+		writeError(w, http.StatusBadRequest, "unsupported model or invalid input", "invalid_request_error")
+		return
+	}
+	for _, text := range texts {
+		if len(text) > maxTextBytes {
+			writeError(w, http.StatusBadRequest, "embedding input too large", "invalid_request_error")
+			return
+		}
+	}
+	r.mu.Lock()
+	vectors, err := r.backend.Embed(req.Context(), texts)
+	r.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		return
+	}
+	data := make([]map[string]any, len(vectors))
+	for i, vector := range vectors {
+		data[i] = map[string]any{"object": "embedding", "index": i, "embedding": vector}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"object": "list", "model": input.Model, "data": data,
+		"usage": map[string]int{"prompt_tokens": len(texts), "total_tokens": len(texts)},
+	})
+}
+
+func (r *Router) snapshot(w http.ResponseWriter, req *http.Request) {
+	if !validJSONBody(w, req) {
+		writeError(w, http.StatusBadRequest, "invalid JSON request", "invalid_request_error")
+		return
+	}
+	r.mu.Lock()
+	state, err := r.backend.Snapshot()
+	if err != nil {
+		r.mu.Unlock()
+		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		return
+	}
+	id := requestID()
+	r.snapshots[id] = bytes.Clone(state)
+	r.order = append(r.order, id)
+	if len(r.order) > snapshotLimit {
+		delete(r.snapshots, r.order[0])
+		r.order = r.order[1:]
+	}
+	r.mu.Unlock()
+	writeJSON(w, http.StatusOK, map[string]string{"id": id})
+}
+
+func (r *Router) rollback(w http.ResponseWriter, req *http.Request) {
+	var input struct {
+		SnapshotID string `json:"snapshot_id"`
+	}
+	if err := decodeBody(w, req, &input); err != nil || input.SnapshotID == "" {
+		writeError(w, http.StatusBadRequest, "invalid snapshot_id", "invalid_request_error")
+		return
+	}
+	r.mu.Lock()
+	state, ok := r.snapshots[input.SnapshotID]
+	if !ok {
+		r.mu.Unlock()
+		writeError(w, http.StatusNotFound, "snapshot not found", "snapshot_not_found")
+		return
+	}
+	err := r.backend.Restore(bytes.Clone(state))
+	r.mu.Unlock()
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "snapshot could not be restored", "invalid_snapshot")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"status": "rolled_back", "snapshot_id": input.SnapshotID})
+}
+
+func decodeBody(w http.ResponseWriter, req *http.Request, target any) error {
+	req.Body = http.MaxBytesReader(w, req.Body, maxRequestBytes)
+	decoder := json.NewDecoder(req.Body)
+	if err := decoder.Decode(target); err != nil {
+		return err
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		return errors.New("request must contain one JSON value")
+	}
+	return nil
+}
+
+func validJSONBody(w http.ResponseWriter, req *http.Request) bool {
+	var value map[string]json.RawMessage
+	return decodeBody(w, req, &value) == nil
+}
+
+func requestID() string {
+	var data [16]byte
+	if _, err := rand.Read(data[:]); err != nil {
+		return hex.EncodeToString([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+	}
+	return hex.EncodeToString(data[:])
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}
+
+func writeError(w http.ResponseWriter, status int, message, code string) {
+	errorType := "invalid_request_error"
+	if status == http.StatusUnauthorized {
+		errorType = "authentication_error"
+	} else if status >= http.StatusInternalServerError {
+		errorType = "server_error"
+	}
+	writeJSON(w, status, map[string]any{
+		"error": map[string]string{"message": message, "type": errorType, "code": code},
+	})
+}
