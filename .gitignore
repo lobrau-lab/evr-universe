@@ -21,6 +21,10 @@ dist/
 *.dll
 *.exe
 *.evrbin
+evr/corpus.generated.jsonl
+evr/tokenizer.json
+evr/model.npz
+evr/*.npz
 evr/test_kernel
 *.ckpt
 *.checkpoint

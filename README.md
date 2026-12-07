@@ -25,6 +25,29 @@ disappear when the process exits.
 No filesystem, process, game, OSC, or other action executor is present. The
 server can return text only; prompt content does not grant host permissions.
 
+## From-scratch model prototype
+
+The `evr/` package contains a byte-level BPE tokenizer, synthetic corpus
+generator, MLX recurrent training prototype, and `.evrbin` exporter. It starts
+from random initialization and is expected to have very low language
+capability. Corpus generation uses synthetic examples by default; local files
+are included only when passed explicitly with `--source`, and inputs flagged
+by the privacy filter are excluded. Review generated data before training.
+
+```sh
+python3 -m evr.corpus
+python3 -m evr.train
+python3 -m evr.export_evrbin --hidden-size 32 --state-size 1024
+python3 -m unittest evr.test_tokenizer evr.test_corpus evr.test_export_evrbin evr.test_train
+```
+
+The trainer reports loss/perplexity on a subset of training batches and learns
+structural verification tokens from examples; it does not execute candidate
+code, prove correctness, or distill verified successes. No generated model or
+training corpus is committed. The secret filter is heuristic, not a guarantee:
+review selected sources manually and never pass credential stores or sensitive
+personal records. The native loader/server integration is not implemented yet.
+
 Run tests with:
 
 ```sh
