@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,6 +28,7 @@ type Router struct {
 	mu        sync.Mutex
 	snapshots map[string][]byte
 	order     []string
+	executor  *ActionExecutor
 }
 
 type chatRequest struct {
@@ -41,11 +43,17 @@ type embeddingRequest struct {
 }
 
 func NewRouter(backend BackendEngine, token string, allowedOrigins []string) http.Handler {
+	executor, _ := NewActionExecutor(os.Getenv("EVR_WORKSPACE_ROOT"))
+	return NewRouterWithExecutor(backend, token, allowedOrigins, executor)
+}
+
+func NewRouterWithExecutor(backend BackendEngine, token string, allowedOrigins []string, executor *ActionExecutor) http.Handler {
 	r := &Router{
 		backend:   backend,
 		token:     token,
 		origins:   make(map[string]bool, len(allowedOrigins)),
 		snapshots: make(map[string][]byte),
+		executor:  executor,
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -58,6 +66,7 @@ func NewRouter(backend BackendEngine, token string, allowedOrigins []string) htt
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
 	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
+	mux.Handle("POST /v1/actions", r.authenticate(http.HandlerFunc(r.actions)))
 	return r.headers(r.cors(mux))
 }
 
@@ -288,6 +297,37 @@ func (r *Router) rollback(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "rolled_back", "snapshot_id": input.SnapshotID})
 }
 
+func (r *Router) actions(w http.ResponseWriter, req *http.Request) {
+	if r.executor == nil {
+		writeError(w, http.StatusServiceUnavailable, "action executor unavailable", "executor_unavailable")
+		return
+	}
+	var input ActionRequest
+	if err := decodeBody(w, req, &input); err != nil || input.Action == "" {
+		writeError(w, http.StatusBadRequest, "invalid action request", "invalid_request_error")
+		return
+	}
+	result, err := r.executor.Execute(req.Context(), input)
+	if err != nil {
+		status, code := http.StatusBadRequest, "action_failed"
+		switch {
+		case errors.Is(err, ErrActionDenied):
+			status, code = http.StatusForbidden, "action_denied"
+		case errors.Is(err, ErrConfirmationExpired):
+			status, code = http.StatusConflict, "confirmation_expired"
+		case errors.Is(err, os.ErrNotExist):
+			status, code = http.StatusNotFound, "not_found"
+		}
+		writeError(w, status, "action rejected", code)
+		return
+	}
+	status := http.StatusOK
+	if result.Status == "confirmation_required" {
+		status = http.StatusAccepted
+	}
+	writeJSON(w, status, result)
+}
+
 func decodeBody(w http.ResponseWriter, req *http.Request, target any) error {
 	req.Body = http.MaxBytesReader(w, req.Body, maxRequestBytes)
 	decoder := json.NewDecoder(req.Body)
@@ -317,7 +357,9 @@ func requestID() string {
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+	encoder := json.NewEncoder(w)
+	encoder.SetEscapeHTML(false)
+	_ = encoder.Encode(value)
 }
 
 func writeError(w http.ResponseWriter, status int, message, code string) {

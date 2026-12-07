@@ -23,8 +23,19 @@ routes are `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`,
 `/v1/state/snapshot`, and `/v1/state/rollback`. Snapshots are in-memory and
 disappear when the process exits.
 
-No filesystem, process, game, OSC, or other action executor is present. The
-server can return text only; prompt content does not grant host permissions.
+`POST /v1/actions` is a separate, bearer-authenticated, explicit-call surface;
+chat/model output never invokes it. `EVR_WORKSPACE_ROOT` selects the Git
+workspace exposed to it (defaults to the current directory). Supported actions
+are root-level `ls`, `stat`, bounded UTF-8 `read_file`, new-file `write_file`,
+`ps` with fixed arguments, and OSC datagrams to `127.0.0.1:9000`. File reads are
+returned inside `<untrusted_context>` markers. Overwriting an existing regular
+file returns a 30-second, one-use `<|confirm|>` nonce; writes are atomic and
+mode `0600`.
+
+There is deliberately no arbitrary command runner, file deletion, chmod, sudo,
+launchctl, osascript, ioreg, or access outside the selected Git workspace.
+These limits also mean this service does not provide Full Disk Access or
+Accessibility capabilities.
 
 ## From-scratch model prototype
 

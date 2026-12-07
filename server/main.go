@@ -35,9 +35,13 @@ func main() {
 	} else {
 		log.Printf("EVR_MODEL_PATH is unset; using deterministic placeholder backend")
 	}
+	executor, executorErr := NewActionExecutor(os.Getenv("EVR_WORKSPACE_ROOT"))
+	if executorErr != nil {
+		log.Printf("action executor disabled: %v", executorErr)
+	}
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           NewRouter(backend, token, origins),
+		Handler:           NewRouterWithExecutor(backend, token, origins, executor),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,
