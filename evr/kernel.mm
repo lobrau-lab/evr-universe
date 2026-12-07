@@ -1,0 +1,536 @@
+#import <Accelerate/Accelerate.h>
+#import <Foundation/Foundation.h>
+#import <Metal/Metal.h>
+
+#include "evr_api.h"
+#include "evr_bin.h"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstdio>
+#include <cstdint>
+#include <cstring>
+#include <dlfcn.h>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <stdexcept>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace {
+
+constexpr uint64_t kMaxModelBytes = 8ULL * 1024 * 1024 * 1024;
+constexpr uint64_t kMaxMetadataBytes = 64ULL * 1024 * 1024;
+constexpr uint32_t kMaxVocabSize = 1U << 20;
+constexpr uint32_t kMaxHiddenSize = 4096;
+
+uint32_t readU32(const uint8_t *p) {
+  return static_cast<uint32_t>(p[0]) |
+         (static_cast<uint32_t>(p[1]) << 8) |
+         (static_cast<uint32_t>(p[2]) << 16) |
+         (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint64_t readU64(const uint8_t *p) {
+  return static_cast<uint64_t>(readU32(p)) |
+         (static_cast<uint64_t>(readU32(p + 4)) << 32);
+}
+
+uint64_t align64(uint64_t value) {
+  if (value > std::numeric_limits<uint64_t>::max() - 63) {
+    throw std::runtime_error("file offset overflow");
+  }
+  return (value + 63) & ~uint64_t(63);
+}
+
+struct Tensor {
+  std::vector<uint32_t> dimensions;
+  std::vector<float> values;
+};
+
+struct ModelData {
+  uint32_t vocabulary = 0;
+  uint32_t hidden = 0;
+  std::unordered_map<std::string, Tensor> tensors;
+};
+
+ModelData loadModel(const char *path) {
+  std::ifstream input(path, std::ios::binary | std::ios::ate);
+  if (!input) {
+    throw std::runtime_error("cannot open model file");
+  }
+  const auto end = input.tellg();
+  if (end < static_cast<std::streamoff>(EVR_BIN_HEADER_SIZE) ||
+      static_cast<uint64_t>(end) > kMaxModelBytes) {
+    throw std::runtime_error("model file has invalid size");
+  }
+  const size_t fileSize = static_cast<size_t>(end);
+  std::vector<uint8_t> file(fileSize);
+  input.seekg(0);
+  if (!input.read(reinterpret_cast<char *>(file.data()), file.size())) {
+    throw std::runtime_error("cannot read model file");
+  }
+  if (std::memcmp(file.data(), EVR_BIN_MAGIC, EVR_BIN_MAGIC_SIZE) != 0) {
+    throw std::runtime_error("bad .evrbin magic or unsupported version");
+  }
+  const uint32_t headerBytes = readU32(file.data() + 4);
+  const uint32_t flags = readU32(file.data() + 8);
+  const uint32_t vocabulary = readU32(file.data() + 12);
+  const uint32_t hidden = readU32(file.data() + 16);
+  const uint32_t stateSize = readU32(file.data() + 20);
+  const uint32_t layers = readU32(file.data() + 24);
+  const uint32_t tensorCount = readU32(file.data() + 32);
+  const uint64_t metadataBytes = readU64(file.data() + 36);
+  const uint64_t payloadBytes = readU64(file.data() + 44);
+  if (headerBytes != EVR_BIN_HEADER_SIZE || flags != 0 || vocabulary < 262 ||
+      vocabulary > kMaxVocabSize || hidden == 0 || hidden > kMaxHiddenSize ||
+      static_cast<uint64_t>(hidden) * hidden != stateSize || layers != 1 ||
+      tensorCount == 0 || tensorCount > 4096 || metadataBytes > kMaxMetadataBytes) {
+    throw std::runtime_error("invalid .evrbin dimensions or header");
+  }
+  if (metadataBytes > fileSize - headerBytes) {
+    throw std::runtime_error("truncated .evrbin metadata");
+  }
+  const uint64_t metadataEnd = headerBytes + metadataBytes;
+  const uint64_t directoryStart = align64(metadataEnd);
+  const uint64_t directoryBytes = static_cast<uint64_t>(tensorCount) * sizeof(EVRTensorEntry);
+  if (directoryStart > fileSize || directoryBytes > fileSize - directoryStart) {
+    throw std::runtime_error("truncated .evrbin tensor directory");
+  }
+  const uint64_t payloadStart = align64(directoryStart + directoryBytes);
+  if (payloadStart > fileSize || payloadBytes != fileSize - payloadStart) {
+    throw std::runtime_error("invalid .evrbin payload length");
+  }
+  std::string metadata(reinterpret_cast<const char *>(file.data() + headerBytes), metadataBytes);
+  const auto first = metadata.find_first_not_of(" \t\r\n");
+  const auto last = metadata.find_last_not_of(" \t\r\n");
+  if (first == std::string::npos || metadata[first] != '{' || metadata[last] != '}') {
+    throw std::runtime_error("invalid .evrbin metadata block");
+  }
+
+  ModelData model;
+  model.vocabulary = vocabulary;
+  model.hidden = hidden;
+  std::vector<std::pair<uint64_t, uint64_t>> ranges;
+  for (uint32_t index = 0; index < tensorCount; ++index) {
+    const uint8_t *entry = file.data() + directoryStart + index * sizeof(EVRTensorEntry);
+    const auto nul = std::find(entry, entry + EVR_BIN_TENSOR_NAME_SIZE, uint8_t(0));
+    if (nul == entry || nul == entry + EVR_BIN_TENSOR_NAME_SIZE) {
+      throw std::runtime_error("invalid tensor name");
+    }
+    std::string name(reinterpret_cast<const char *>(entry), nul - entry);
+    if (std::any_of(name.begin(), name.end(), [](unsigned char ch) { return ch > 0x7f; })) {
+      throw std::runtime_error("tensor name is not ASCII");
+    }
+    const uint32_t dtype = readU32(entry + 32);
+    const uint32_t rank = readU32(entry + 36);
+    const uint64_t offset = readU64(entry + 56);
+    const uint64_t bytes = readU64(entry + 64);
+    if (dtype != EVR_BIN_DTYPE_F32 || rank == 0 || rank > EVR_BIN_MAX_RANK ||
+        offset % EVR_BIN_ALIGNMENT != 0 || offset < payloadStart ||
+        offset > fileSize || bytes > fileSize - offset) {
+      throw std::runtime_error("invalid tensor entry");
+    }
+    uint64_t elements = 1;
+    std::vector<uint32_t> dimensions;
+    for (uint32_t axis = 0; axis < EVR_BIN_MAX_RANK; ++axis) {
+      const uint32_t dimension = readU32(entry + 40 + axis * 4);
+      if (axis < rank) {
+        if (dimension == 0 || elements > std::numeric_limits<uint64_t>::max() / dimension) {
+          throw std::runtime_error("invalid tensor shape");
+        }
+        elements *= dimension;
+        dimensions.push_back(dimension);
+      } else if (dimension != 0) {
+        throw std::runtime_error("nonzero unused tensor dimension");
+      }
+    }
+    if (elements > std::numeric_limits<uint64_t>::max() / sizeof(float) ||
+        bytes != elements * sizeof(float)) {
+      throw std::runtime_error("tensor byte length does not match shape");
+    }
+    ranges.emplace_back(offset, offset + bytes);
+    Tensor tensor;
+    tensor.dimensions = std::move(dimensions);
+    tensor.values.resize(elements);
+    for (uint64_t i = 0; i < elements; ++i) {
+      const uint32_t bits = readU32(file.data() + offset + i * sizeof(float));
+      std::memcpy(&tensor.values[i], &bits, sizeof(bits));
+      if (!std::isfinite(tensor.values[i])) {
+        throw std::runtime_error("tensor contains non-finite values");
+      }
+    }
+    if (!model.tensors.emplace(name, std::move(tensor)).second) {
+      throw std::runtime_error("duplicate tensor name");
+    }
+  }
+  std::sort(ranges.begin(), ranges.end());
+  for (size_t i = 1; i < ranges.size(); ++i) {
+    if (ranges[i].first < ranges[i - 1].second) {
+      throw std::runtime_error("overlapping tensor payloads");
+    }
+  }
+  return model;
+}
+
+const Tensor &tensor(const ModelData &model, const std::string &name,
+                     std::vector<uint32_t> expected) {
+  const auto found = model.tensors.find(name);
+  if (found == model.tensors.end() || found->second.dimensions != expected) {
+    throw std::runtime_error("missing tensor or invalid shape: " + name);
+  }
+  return found->second;
+}
+
+std::vector<float> project(const ModelData &model, const std::string &name,
+                           const std::vector<float> &input, uint32_t outputs) {
+  const auto &weights = tensor(model, name + ".weight", {outputs, model.hidden});
+  const auto &bias = tensor(model, name + ".bias", {outputs});
+  std::vector<float> result(outputs);
+  cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(outputs),
+              static_cast<int>(model.hidden), 1.0f, weights.values.data(),
+              static_cast<int>(model.hidden), input.data(), 1, 0.0f,
+              result.data(), 1);
+  for (uint32_t i = 0; i < outputs; ++i) {
+    result[i] += bias.values[i];
+  }
+  return result;
+}
+
+float sigmoid(float value) {
+  if (value >= 0.0f) {
+    const float z = std::exp(-value);
+    return 1.0f / (1.0f + z);
+  }
+  const float z = std::exp(value);
+  return z / (1.0f + z);
+}
+
+float softplus(float value) {
+  return std::max(value, 0.0f) + std::log1p(std::exp(-std::fabs(value)));
+}
+
+class MetalUpdater {
+ public:
+  bool initialize() {
+    Dl_info info{};
+    if (dladdr(reinterpret_cast<void *>(&evr_init), &info) == 0 || !info.dli_fname) {
+      return false;
+    }
+    const auto shaderPath =
+        std::filesystem::path(info.dli_fname).parent_path() / "shaders.metallib";
+    NSString *path = [NSString stringWithUTF8String:shaderPath.string().c_str()];
+    NSError *error = nil;
+    device_ = MTLCreateSystemDefaultDevice();
+    if (!device_) {
+      return false;
+    }
+    library_ = [device_ newLibraryWithURL:[NSURL fileURLWithPath:path] error:&error];
+    if (!library_) {
+      return false;
+    }
+    id<MTLFunction> function = [library_ newFunctionWithName:@"evr_outer_update"];
+    if (!function) {
+      return false;
+    }
+    pipeline_ = [device_ newComputePipelineStateWithFunction:function error:&error];
+    queue_ = [device_ newCommandQueue];
+    return pipeline_ != nil && queue_ != nil;
+  }
+
+  bool update(std::vector<float> &state, const std::vector<float> &decay,
+              const std::vector<float> &delta, const std::vector<float> &key,
+              const std::vector<float> &rate,
+              uint32_t hidden) const {
+    if (!pipeline_ || !queue_) {
+      return false;
+    }
+    const size_t matrixBytes = state.size() * sizeof(float);
+    const size_t vectorBytes = static_cast<size_t>(hidden) * sizeof(float);
+    id<MTLBuffer> stateBuffer = [device_ newBufferWithBytes:state.data()
+                                                       length:matrixBytes
+                                                      options:MTLResourceStorageModeShared];
+    id<MTLBuffer> decayBuffer = [device_ newBufferWithBytes:decay.data()
+                                                       length:vectorBytes
+                                                      options:MTLResourceStorageModeShared];
+    id<MTLBuffer> deltaBuffer = [device_ newBufferWithBytes:delta.data()
+                                                       length:vectorBytes
+                                                      options:MTLResourceStorageModeShared];
+    id<MTLBuffer> keyBuffer = [device_ newBufferWithBytes:key.data()
+                                                     length:vectorBytes
+                                                    options:MTLResourceStorageModeShared];
+    id<MTLBuffer> rateBuffer = [device_ newBufferWithBytes:rate.data()
+                                                      length:vectorBytes
+                                                     options:MTLResourceStorageModeShared];
+    if (!stateBuffer || !decayBuffer || !deltaBuffer || !keyBuffer || !rateBuffer) {
+      return false;
+    }
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
+    [encoder setComputePipelineState:pipeline_];
+    [encoder setBuffer:stateBuffer offset:0 atIndex:0];
+    [encoder setBuffer:decayBuffer offset:0 atIndex:1];
+    [encoder setBuffer:deltaBuffer offset:0 atIndex:2];
+    [encoder setBuffer:keyBuffer offset:0 atIndex:3];
+    [encoder setBuffer:rateBuffer offset:0 atIndex:4];
+    [encoder setBytes:&hidden length:sizeof(hidden) atIndex:5];
+    const NSUInteger total = static_cast<NSUInteger>(hidden) * hidden;
+    const NSUInteger width = std::min<NSUInteger>(256, pipeline_.maxTotalThreadsPerThreadgroup);
+    [encoder dispatchThreads:MTLSizeMake(total, 1, 1)
+       threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    [encoder endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      return false;
+    }
+    std::memcpy(state.data(), stateBuffer.contents, matrixBytes);
+    return true;
+  }
+
+ private:
+  id<MTLDevice> device_ = nil;
+  id<MTLLibrary> library_ = nil;
+  id<MTLComputePipelineState> pipeline_ = nil;
+  id<MTLCommandQueue> queue_ = nil;
+};
+
+}  // namespace
+
+struct EVRHandle {
+  ModelData model;
+  std::vector<float> state;
+  std::vector<float> previous;
+  uint64_t steps = 0;
+  MetalUpdater metal;
+};
+
+extern "C" EVRHandle *evr_init(const char *model_path, char *error,
+                                size_t error_capacity) {
+  auto setError = [error, error_capacity](const char *message) {
+    if (error && error_capacity) {
+      std::snprintf(error, error_capacity, "%s", message);
+    }
+  };
+  if (!model_path || !*model_path) {
+    setError("model path is required");
+    return nullptr;
+  }
+  try {
+    auto handle = new EVRHandle;
+    handle->model = loadModel(model_path);
+    const uint32_t hidden = handle->model.hidden;
+    const uint32_t vocabulary = handle->model.vocabulary;
+    tensor(handle->model, "embedding.weight", {vocabulary, hidden});
+    for (const char *name : {"query", "key", "value", "write_gate", "time_constant", "write_rate"}) {
+      tensor(handle->model, std::string(name) + ".weight", {hidden, hidden});
+      tensor(handle->model, std::string(name) + ".bias", {hidden});
+    }
+    tensor(handle->model, "output.weight", {vocabulary, hidden});
+    tensor(handle->model, "output.bias", {vocabulary});
+    handle->state.assign(static_cast<size_t>(hidden) * hidden, 0.0f);
+    handle->previous.assign(hidden, 0.0f);
+    handle->metal.initialize();
+    setError("");
+    return handle;
+  } catch (const std::exception &exception) {
+    setError(exception.what());
+    return nullptr;
+  } catch (...) {
+    setError("unknown model initialization error");
+    return nullptr;
+  }
+}
+
+extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
+                         size_t logits_capacity, float *entropy,
+                         float *confidence) {
+  if (!handle || !logits || logits_capacity < handle->model.vocabulary ||
+      token_id >= handle->model.vocabulary) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  try {
+    const uint32_t hidden = handle->model.hidden;
+    const uint32_t vocabulary = handle->model.vocabulary;
+    const auto &embedding = tensor(handle->model, "embedding.weight", {vocabulary, hidden});
+    std::vector<float> current(hidden);
+    std::copy_n(embedding.values.data() + static_cast<size_t>(token_id) * hidden, hidden, current.data());
+    auto query = project(handle->model, "query", current, hidden);
+    auto key = project(handle->model, "key", current, hidden);
+    auto value = project(handle->model, "value", current, hidden);
+    const std::vector<float> read = [&] {
+      std::vector<float> result(hidden);
+      cblas_sgemv(CblasRowMajor, CblasNoTrans, hidden, hidden, 1.0f,
+                  handle->state.data(), hidden, query.data(), 1, 0.0f,
+                  result.data(), 1);
+      return result;
+    }();
+    float surprise = 0.0f;
+    for (uint32_t i = 0; i < hidden; ++i) {
+      surprise += std::fabs(current[i] - handle->previous[i]);
+    }
+    surprise = std::clamp(surprise / hidden, 0.0f, 1.0f);
+    auto write = project(handle->model, "write_gate", current, hidden);
+    auto tau = project(handle->model, "time_constant", current, hidden);
+    auto rate = project(handle->model, "write_rate", current, hidden);
+    std::vector<float> decay(hidden);
+    std::vector<float> delta(hidden);
+    for (uint32_t i = 0; i < hidden; ++i) {
+      write[i] = sigmoid(write[i]) * (0.1f + 0.9f * surprise);
+      tau[i] = softplus(tau[i]) + 0.1f;
+      decay[i] = std::exp(-1.0f / tau[i]);
+      rate[i] = 0.1f * sigmoid(rate[i]);
+      delta[i] = write[i] * (value[i] - read[i]);
+    }
+    auto nextState = handle->state;
+    if (!handle->metal.update(nextState, decay, delta, key, rate, hidden)) {
+      for (uint32_t row = 0; row < hidden; ++row) {
+        for (uint32_t column = 0; column < hidden; ++column) {
+          const size_t index = static_cast<size_t>(row) * hidden + column;
+          nextState[index] = std::clamp(
+              decay[row] * nextState[index] + rate[row] * delta[row] * key[column],
+              -1.0f, 1.0f);
+        }
+      }
+    }
+    std::vector<float> outputHidden(hidden);
+    for (uint32_t i = 0; i < hidden; ++i) {
+      outputHidden[i] = std::tanh(current[i] + read[i]);
+    }
+    const auto &outputWeights = tensor(handle->model, "output.weight", {vocabulary, hidden});
+    const auto &outputBias = tensor(handle->model, "output.bias", {vocabulary});
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, vocabulary, hidden, 1.0f,
+                outputWeights.values.data(), hidden, outputHidden.data(), 1,
+                0.0f, logits, 1);
+    float maximum = -std::numeric_limits<float>::infinity();
+    for (uint32_t i = 0; i < vocabulary; ++i) {
+      logits[i] += outputBias.values[i];
+      if (!std::isfinite(logits[i])) {
+        return EVR_ERROR;
+      }
+      maximum = std::max(maximum, logits[i]);
+    }
+    if (std::any_of(nextState.begin(), nextState.end(),
+                    [](float value) { return !std::isfinite(value); })) {
+      return EVR_ERROR;
+    }
+    double sum = 0.0;
+    for (uint32_t i = 0; i < vocabulary; ++i) {
+      sum += std::exp(static_cast<double>(logits[i] - maximum));
+    }
+    double entropyValue = 0.0;
+    float maxProbability = 0.0f;
+    for (uint32_t i = 0; i < vocabulary; ++i) {
+      const double probability = std::exp(static_cast<double>(logits[i] - maximum)) / sum;
+      entropyValue -= probability * std::log(std::max(probability, 1e-300));
+      maxProbability = std::max(maxProbability, static_cast<float>(probability));
+    }
+    handle->state = std::move(nextState);
+    handle->previous = std::move(current);
+    ++handle->steps;
+    if (entropy) {
+      *entropy = static_cast<float>(entropyValue);
+    }
+    if (confidence) {
+      *confidence = maxProbability;
+    }
+    return EVR_OK;
+  } catch (...) {
+    return EVR_ERROR;
+  }
+}
+
+extern "C" int evr_reset(EVRHandle *handle) {
+  if (!handle) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  std::fill(handle->state.begin(), handle->state.end(), 0.0f);
+  std::fill(handle->previous.begin(), handle->previous.end(), 0.0f);
+  handle->steps = 0;
+  return EVR_OK;
+}
+
+extern "C" int evr_save_state(EVRHandle *handle, void *output, size_t capacity,
+                               size_t *written) {
+  if (!handle || !written) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  const size_t required = 16 + (handle->state.size() + handle->previous.size()) * sizeof(float);
+  *written = required;
+  if (!output || capacity < required) {
+    return EVR_BUFFER_TOO_SMALL;
+  }
+  auto *bytes = static_cast<uint8_t *>(output);
+  std::memcpy(bytes, "EVS\x01", 4);
+  uint32_t hidden = handle->model.hidden;
+  for (int i = 0; i < 4; ++i) {
+    bytes[4 + i] = static_cast<uint8_t>((hidden >> (8 * i)) & 0xff);
+  }
+  for (int i = 0; i < 8; ++i) {
+    bytes[8 + i] = static_cast<uint8_t>((handle->steps >> (8 * i)) & 0xff);
+  }
+  size_t offset = 16;
+  for (float value : handle->state) {
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    for (int i = 0; i < 4; ++i) {
+      bytes[offset++] = static_cast<uint8_t>((bits >> (8 * i)) & 0xff);
+    }
+  }
+  for (float value : handle->previous) {
+    const uint32_t bits = std::bit_cast<uint32_t>(value);
+    for (int i = 0; i < 4; ++i) {
+      bytes[offset++] = static_cast<uint8_t>((bits >> (8 * i)) & 0xff);
+    }
+  }
+  return EVR_OK;
+}
+
+extern "C" int evr_load_state(EVRHandle *handle, const void *input, size_t length) {
+  if (!handle || !input) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  const size_t required = 16 + (handle->state.size() + handle->previous.size()) * sizeof(float);
+  const auto *bytes = static_cast<const uint8_t *>(input);
+  if (length != required || std::memcmp(bytes, "EVS\x01", 4) != 0 ||
+      readU32(bytes + 4) != handle->model.hidden) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  std::vector<float> state(handle->state.size());
+  std::vector<float> previous(handle->previous.size());
+  size_t offset = 16;
+  auto loadValues = [&](std::vector<float> &values) {
+    for (float &value : values) {
+      const uint32_t bits = readU32(bytes + offset);
+      offset += 4;
+      std::memcpy(&value, &bits, sizeof(bits));
+      if (!std::isfinite(value) || std::fabs(value) > 1.0e6f) {
+        return false;
+      }
+    }
+    return true;
+  };
+  if (!loadValues(state) || !loadValues(previous)) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  if (std::any_of(state.begin(), state.end(),
+                  [](float value) { return std::fabs(value) > 1.0f; })) {
+    return EVR_INVALID_ARGUMENT;
+  }
+  handle->state = std::move(state);
+  handle->previous = std::move(previous);
+  handle->steps = readU64(bytes + 8);
+  return EVR_OK;
+}
+
+extern "C" uint32_t evr_vocab_size(const EVRHandle *handle) {
+  return handle ? handle->model.vocabulary : 0;
+}
+
+extern "C" uint32_t evr_hidden_size(const EVRHandle *handle) {
+  return handle ? handle->model.hidden : 0;
+}
+
+extern "C" void evr_free(EVRHandle *handle) { delete handle; }

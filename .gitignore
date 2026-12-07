@@ -16,6 +16,8 @@ build/
 dist/
 *.o
 *.a
+*.air
+*.metallib
 *.dylib
 *.so
 *.dll

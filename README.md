@@ -48,6 +48,12 @@ training corpus is committed. The secret filter is heuristic, not a guarantee:
 review selected sources manually and never pass credential stores or sensitive
 personal records. The native loader/server integration is not implemented yet.
 
+The native C ABI and `.evrbin` loader are in `evr/`. Run
+`make -C evr test` to build the library and execute a deterministic random-only
+fixture test. When the Metal compiler is available, the build also compiles the
+compute shader; otherwise it uses the Accelerate CPU fallback. A Metal-enabled
+build requires the full Apple Metal toolchain.
+
 Run tests with:
 
 ```sh
