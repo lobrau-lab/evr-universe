@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.lordlobrau.evr</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>__EVR_BINARY__</string>
+  </array>
+  <key>WorkingDirectory</key>
+  <string>__EVR_WORKSPACE__</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>EVR_ADDR</key>
+    <string>127.0.0.1:8080</string>
+    <key>EVR_AUTH_TOKEN</key>
+    <string>__EVR_AUTH_TOKEN__</string>
+    <key>EVR_MODEL_PATH</key>
+    <string>__EVR_MODEL_PATH__</string>
+    <key>EVR_WORKSPACE_ROOT</key>
+    <string>__EVR_WORKSPACE__</string>
+  </dict>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>__EVR_STDOUT__</string>
+  <key>StandardErrorPath</key>
+  <string>__EVR_STDERR__</string>
+</dict>
+</plist>

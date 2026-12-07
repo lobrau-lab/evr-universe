@@ -74,6 +74,14 @@ model, set `EVR_MODEL_PATH=evr/model.evrbin` and run
 `go run -tags evr ./server`. Without the `evr` build tag, the server remains
 dependency-light and uses its deterministic placeholder backend.
 
+An optional per-user LaunchAgent template is in
+`launchd/com.lordlobrau.evr.plist`. After exporting a model and setting
+`EVR_AUTH_TOKEN`, `scripts/install_agent.sh` builds and ad-hoc signs `evrd`,
+then asks before bootstrapping the agent. It does not use `sudo`, request
+Full Disk Access, or grant Accessibility. Ad-hoc signing does not guarantee
+that TCC permissions survive rebuilds; review and grant any needed macOS
+permissions manually, and only if you accept the access scope.
+
 Run tests with:
 
 ```sh
