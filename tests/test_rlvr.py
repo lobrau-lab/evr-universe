@@ -16,8 +16,8 @@ from evr.rlvr_loop import (
     run_batch,
 )
 from evr.tokenizer import ByteBPETokenizer
-from evr.train import EVRModel, save_weights
-from evr.verifier import is_safe_candidate, verify_task
+from evr.train import EVRModel, MLX_AVAILABLE, save_weights
+from evr.verifier import is_safe_candidate, sandbox_available, verify_task
 
 
 class VerifierTests(unittest.TestCase):
@@ -68,6 +68,7 @@ class VerifierTests(unittest.TestCase):
             0.0,
         )
 
+    @unittest.skipUnless(sandbox_available(), "macOS sandbox execution unavailable")
     def test_python_tests_run_in_the_sandbox(self):
         task = {
             "kind": "python_test",
@@ -85,6 +86,7 @@ class VerifierTests(unittest.TestCase):
         }
         self.assertEqual(verify_task(duplicate_target, "not valid python").reward, 0.0)
 
+    @unittest.skipUnless(sandbox_available(), "macOS sandbox execution unavailable")
     def test_sandbox_blocks_home_reads_and_network(self):
         task = {
             "kind": "python_test",
@@ -102,6 +104,7 @@ class VerifierTests(unittest.TestCase):
         }
         self.assertEqual(verify_task(task, "# candidate module\n").reward, 1.0)
 
+    @unittest.skipUnless(sandbox_available(), "macOS sandbox execution unavailable")
     def test_sandbox_timeout_fails_closed(self):
         task = {
             "kind": "python_test",
@@ -110,7 +113,7 @@ class VerifierTests(unittest.TestCase):
         }
         self.assertEqual(verify_task(task, "# candidate module\n").reward, 0.0)
 
-    @unittest.skipUnless(shutil.which("go"), "Go toolchain unavailable")
+    @unittest.skipUnless(shutil.which("go") and sandbox_available(), "Go toolchain or macOS sandbox unavailable")
     def test_go_tests_run_in_the_sandbox(self):
         task = {
             "kind": "go_test",
@@ -165,6 +168,7 @@ class VerifierTests(unittest.TestCase):
             self.assertIn("api_key", path.read_text())
 
 
+@unittest.skipUnless(MLX_AVAILABLE, "MLX/Metal unavailable")
 class EVRBinRoundTripTests(unittest.TestCase):
     def test_exported_tensors_load_back_exactly(self):
         from evr.export_evrbin import export_model

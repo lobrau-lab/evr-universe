@@ -14,9 +14,9 @@ import (
 func main() {
 	addr := flag.String("addr", envOr("EVR_ADDR", "127.0.0.1:8080"), "loopback listen address")
 	flag.Parse()
-	token := os.Getenv("EVR_AUTH_TOKEN")
-	if token == "" {
-		log.Fatal("EVR_AUTH_TOKEN must be set")
+	token, err := loadAuthToken()
+	if err != nil {
+		log.Fatal(err)
 	}
 	if err := validateListenAddr(*addr); err != nil {
 		log.Fatal(err)

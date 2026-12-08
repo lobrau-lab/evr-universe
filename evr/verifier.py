@@ -38,6 +38,23 @@ def is_safe_candidate(value):
         return False
 
 
+def sandbox_available():
+    """Return whether this host permits the fail-closed macOS sandbox runner."""
+    if platform.system() != "Darwin":
+        return False
+    sandbox_exec = shutil.which("sandbox-exec")
+    if not sandbox_exec:
+        return False
+    try:
+        result = subprocess.run(
+            [sandbox_exec, "-n", "no-network", "/usr/bin/true"],
+            capture_output=True, timeout=2, check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def _safe_tree(value):
     if isinstance(value, str):
         return is_safe_candidate(value)

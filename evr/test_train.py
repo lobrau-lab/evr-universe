@@ -6,11 +6,19 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-import mlx.core as mx
-import mlx.nn as nn
-import mlx.optimizers as optim
 import numpy as np
-from mlx.utils import tree_flatten
+from evr.train import MLX_AVAILABLE
+
+if not MLX_AVAILABLE:
+    raise unittest.SkipTest("MLX/Metal unavailable")
+
+try:
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.optimizers as optim
+    from mlx.utils import tree_flatten
+except ImportError as error:
+    raise unittest.SkipTest(f"MLX/Metal unavailable: {error}")
 
 from evr.corpus import write_corpus
 from evr.train import EVRModel, TrainingRejected, rms_norm, train

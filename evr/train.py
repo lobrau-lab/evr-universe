@@ -9,11 +9,24 @@ import random
 import tempfile
 from pathlib import Path
 
-import mlx.core as mx
-import mlx.nn as nn
-import mlx.optimizers as optim
 import numpy as np
-from mlx.utils import tree_flatten, tree_map
+
+try:
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.optimizers as optim
+    from mlx.utils import tree_flatten, tree_map
+except ImportError as error:
+    mx = None
+    nn = None
+    optim = None
+    tree_flatten = None
+    tree_map = None
+    MLX_AVAILABLE = False
+    MLX_IMPORT_ERROR = error
+else:
+    MLX_AVAILABLE = True
+    MLX_IMPORT_ERROR = None
 
 from evr.corpus import is_safe_text
 from evr.tokenizer import ByteBPETokenizer
@@ -23,8 +36,12 @@ MAX_CORPUS_RECORDS = 10000
 MAX_RECORD_BYTES = 64 << 10
 
 
-class EVRLayer(nn.Module):
+_MLXModule = nn.Module if MLX_AVAILABLE else object
+
+
+class EVRLayer(_MLXModule):
     def __init__(self, hidden_size, n_heads):
+        require_mlx()
         super().__init__()
         self.n_heads = n_heads
         self.head_size = hidden_size // n_heads
@@ -59,8 +76,9 @@ class EVRLayer(nn.Module):
         return mx.tanh(normalized + output), next_state, normalized
 
 
-class EVRModel(nn.Module):
+class EVRModel(_MLXModule):
     def __init__(self, vocab_size, hidden_size, n_layers=1, n_heads=1):
+        require_mlx()
         super().__init__()
         if hidden_size <= 0 or n_layers <= 0 or n_heads <= 0 or hidden_size % n_heads:
             raise ValueError("hidden size must be divisible by positive layer and head counts")
@@ -99,7 +117,13 @@ def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_s
 
 
 def rms_norm(values):
+    require_mlx()
     return values * mx.rsqrt(mx.mean(values * values) + 1e-5)
+
+
+def require_mlx():
+    if not MLX_AVAILABLE:
+        raise RuntimeError(f"MLX training is unavailable: {MLX_IMPORT_ERROR}")
 
 
 def load_corpus(path):
@@ -130,6 +154,7 @@ def load_corpus(path):
 
 
 def make_batches(texts, tokenizer, block_size):
+    require_mlx()
     batches = []
     for text in texts:
         ids = tokenizer.encode(text + "<|eom|>")
@@ -145,6 +170,7 @@ def make_batches(texts, tokenizer, block_size):
 
 
 def save_weights(model, path):
+    require_mlx()
     weights = {name: np.asarray(value, dtype=np.float32) for name, value in tree_flatten(model.parameters())}
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -162,6 +188,7 @@ def save_weights(model, path):
 
 
 def train(args):
+    require_mlx()
     resume = getattr(args, "resume", False)
     n_layers = getattr(args, "n_layers", 1)
     n_heads = getattr(args, "n_heads", 1)
