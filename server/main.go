@@ -35,13 +35,25 @@ func main() {
 	} else {
 		log.Printf("EVR_MODEL_PATH is unset; using deterministic placeholder backend")
 	}
+	registry := NewProviderRegistry("evr-local", backend)
+	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
+		if err := LoadProviderConfig(providersPath, registry); err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("loaded provider registry from %s", providersPath)
+	}
+	if defaultModel := os.Getenv("EVR_DEFAULT_MODEL"); defaultModel != "" {
+		if err := registry.SetDefault(defaultModel); err != nil {
+			log.Fatal(err)
+		}
+	}
 	executor, executorErr := NewActionExecutor(os.Getenv("EVR_WORKSPACE_ROOT"))
 	if executorErr != nil {
 		log.Printf("action executor disabled: %v", executorErr)
 	}
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           NewRouterWithExecutor(backend, token, origins, executor),
+		Handler:           NewRouterWithRegistry(registry, token, origins, executor),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,
@@ -70,14 +82,31 @@ func parseOrigins(value string) ([]string, error) {
 		if origin == "" {
 			continue
 		}
-		parsed, err := url.Parse(origin)
-		if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
-			parsed.Host == "" || parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		canonical, err := normalizeOrigin(origin)
+		if err != nil {
 			return nil, &url.Error{Op: "parse CORS origin", URL: origin, Err: err}
 		}
-		origins = append(origins, origin)
+		origins = append(origins, canonical)
 	}
 	return origins, nil
+}
+
+func normalizeOrigin(origin string) (string, error) {
+	parsed, err := url.ParseRequestURI(origin)
+	if err != nil || parsed == nil || (parsed.Scheme != "http" && parsed.Scheme != "https") ||
+		parsed.Host == "" || parsed.User != nil || parsed.Opaque != "" ||
+		parsed.Path != "" || parsed.RawQuery != "" || parsed.Fragment != "" {
+		if err == nil {
+			err = &url.Error{Op: "validate origin", URL: origin, Err: os.ErrInvalid}
+		}
+		return "", err
+	}
+	if parsed.Hostname() == "" {
+		return "", &url.Error{Op: "validate origin", URL: origin, Err: os.ErrInvalid}
+	}
+	parsed.Scheme = strings.ToLower(parsed.Scheme)
+	parsed.Host = strings.ToLower(parsed.Host)
+	return parsed.Scheme + "://" + parsed.Host, nil
 }
 
 func envOr(key, fallback string) string {

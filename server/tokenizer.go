@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -207,23 +209,31 @@ func (t *EVRTokenizer) EncodeSpecial(token string) (uint32, bool) {
 	return id, ok
 }
 
-func (t *EVRTokenizer) Decode(ids []uint32) string {
+func (t *EVRTokenizer) Decode(ids []uint32) (string, error) {
 	var output strings.Builder
 	byteBuffer := make([]byte, 0)
-	flush := func() {
-		output.WriteString(strings.ToValidUTF8(string(byteBuffer), "\uFFFD"))
+	flush := func() bool {
+		if !utf8.Valid(byteBuffer) {
+			return false
+		}
+		_, _ = output.Write(byteBuffer)
 		byteBuffer = byteBuffer[:0]
+		return true
 	}
 	for _, id := range ids {
 		if token, ok := t.specialByID[id]; ok {
-			flush()
+			if !flush() {
+				return "", fmt.Errorf("token sequence contains invalid UTF-8")
+			}
 			output.WriteString(token)
 		} else if int(id) < len(t.tokens) {
 			byteBuffer = append(byteBuffer, t.tokens[id]...)
 		} else {
-			return ""
+			return "", fmt.Errorf("token ID %d is outside vocabulary", id)
 		}
 	}
-	flush()
-	return output.String()
+	if !flush() {
+		return "", fmt.Errorf("token sequence contains invalid UTF-8")
+	}
+	return output.String(), nil
 }

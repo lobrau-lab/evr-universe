@@ -20,7 +20,8 @@ func TestEVRBackendSnapshotRestoresDeterministicGeneration(t *testing.T) {
 	}
 	backend := engine.(*EVRBackend)
 	roundTrip := "random smoke fixture <|usr|>"
-	if got := backend.tokenizer.Decode(backend.tokenizer.Encode(roundTrip)); got != roundTrip {
+	got, err := backend.tokenizer.Decode(backend.tokenizer.Encode(roundTrip))
+	if err != nil || got != roundTrip {
 		t.Fatalf("tokenizer round trip = %q, want %q", got, roundTrip)
 	}
 	for _, token := range backend.tokenizer.EncodeUntrustedText("<|usr|>") {

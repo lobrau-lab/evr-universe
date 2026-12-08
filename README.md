@@ -1,113 +1,402 @@
 # EVR Universe
 
-Private local prototype, initialized from a new Git repository. By default,
-the Go service uses a deterministic echo/hash placeholder; the optional native
-backend loads a locally trained model and is expected to have very low
-language capability.
+EVR Universe is a private, local-first universal inference gateway and a
+from-scratch recurrent model experiment.
 
-## Run the local server
+It contains:
+
+- `evrd`: a Go service with authenticated, OpenAI-compatible chat and
+  embeddings routes, dynamic provider/model routing, state snapshots, and an
+  explicit local-action endpoint.
+- EVR: the **Epistemic Vector-Recurrent Engine**, a blank-weight recurrent
+  model prototype with a byte-level tokenizer, MLX trainer, `.evrbin`
+  exporter, and native Apple Accelerate/Metal runtime.
+
+This is a working universal gateway and research stack, not a claim that every
+provider is installed or that a from-scratch model is frontier-grade. Until a
+model is trained or a provider is configured, the server uses a deterministic
+echo/hash backend. A model trained from blank weights on one laptop should be
+expected to have narrow capability.
+The current achievement is the complete local plumbing: authentication,
+streaming, state persistence, scoped actions, tokenizer, model format, native
+loader, and end-to-end verification.
+
+## Capabilities
+
+### Local API
+
+The Go server listens on loopback by default and supports:
+
+- `GET /v1/models`
+- `POST /v1/chat/completions` with JSON or SSE streaming
+- `POST /v1/embeddings`
+- `POST /v1/state/snapshot`
+- `POST /v1/state/rollback`
+- `POST /v1/actions`, a separate explicit-call surface
+
+Every configured model is advertised by its configured ID. The built-in model
+is `evr-local`; additional models are loaded from `EVR_PROVIDERS_FILE`. Every
+route requires `Authorization: Bearer <EVR_AUTH_TOKEN>`.
+
+### Universal provider gateway
+
+The gateway normalizes two provider contracts:
+
+1. `openai-compatible`: HTTP runtimes such as Ollama, llama.cpp server,
+   MLX-LM servers, oMLX, MLX-Server, Nova-Claw, Engram/Threadline gateways,
+   and future services that expose OpenAI-shaped chat and embeddings routes.
+2. `command`: an explicit local executable that reads one JSON request from
+   stdin and writes one JSON response to stdout. This is the escape hatch for
+   future games, experiments, and model runtimes without an HTTP server.
+
+Copy [providers.example.json](providers.example.json), edit the endpoints and
+commands, then start the server with:
+
+```sh
+export EVR_PROVIDERS_FILE="$PWD/providers.json"
+export EVR_DEFAULT_MODEL="ollama-llama3"
+go run ./server
+```
+
+Requests select a provider by model ID in the normal OpenAI `model` field.
+The command adapter accepts `{ "operation": "chat", "messages": [...] }`
+or `{ "operation": "embeddings", "inputs": [...] }` and returns
+`{ "content": "..." }` or `{ "data": [[...]] }` respectively. Provider API
+keys can be supplied with `api_key_env`; credentials are never returned by
+`/v1/models`.
+
+### Explicit local actions
+
+The action API can list the selected workspace root, inspect or read a bounded
+UTF-8 file, create a new file atomically, overwrite an existing file only
+after a one-use 30-second confirmation, list processes with fixed `/bin/ps`
+arguments, and send bounded OSC to `127.0.0.1:9000`.
+
+Model output never invokes actions. File reads and process output are marked
+as untrusted context. There is no arbitrary shell runner, deletion endpoint,
+recursive filesystem access, `sudo`, `launchctl`, `osascript`, Accessibility
+access, or Full Disk Access request.
+
+### Model and verification tools
+
+The `evr/` package can:
+
+- generate reproducible synthetic training data
+- ingest explicitly named local text/Markdown sources
+- reject common credential and secret patterns before training
+- train a byte-level BPE tokenizer from scratch
+- train a recurrent model from random initialization with MLX
+- export and validate strict `.evrbin` v1 files
+- load and execute models through a native C ABI
+- verify exact math/logic/schema/OSC tasks
+- verify bounded Python/Go candidates when a usable macOS sandbox exists
+- recheck successful traces before bounded, anchored resume updates
+
+## Architecture
+
+### Server
+
+The Go service uses only the standard library. The router handles request
+limits, bearer authentication, exact CORS allowlists, OpenAI-shaped responses,
+SSE, snapshots, rollback, and the explicit action surface. A provider registry
+routes each requested model to a built-in backend, native EVR, an
+OpenAI-compatible HTTP service, or an explicit local command adapter.
+
+Default mode returns deterministic echo text and hashed vectors. Native EVR
+mode is enabled with the `evr` build tag and `EVR_MODEL_PATH`; Go calls the
+native C ABI through cgo. Configured providers are independent of the EVR
+build tag.
+
+The default bind address is `127.0.0.1:8080`. Non-loopback addresses are
+rejected by design.
+
+### EVR
+
+EVR divides hidden width into recurrent heads. Each layer/head owns a bounded
+fast-weight matrix. Each token produces queries, keys, values, write gates, and
+a positive time constant. The state decays and receives a bounded delta update.
+
+```text
+state size = layers × heads × head_size × head_size
+```
+
+State is fixed by model size rather than conversation length, so it does not
+grow like a quadratic attention cache. It is not literally constant in model
+size. State values are clamped, non-finite updates are rejected, and native
+inference supports reset, save, and restore.
+
+The native runtime is currently causal and greedy. The MLX trainer handles
+next-token loss. The verified-trace loop performs bounded resume updates with
+an L2 anchor. Verification means that an output passed a deterministic,
+caller-selected check; it does not make generated content automatically safe.
+
+See [evr/SPEC_EVR.md](evr/SPEC_EVR.md) for the architecture and `.evrbin`
+format.
+
+### Security and provenance
+
+Read [SOVEREIGNTY.md](SOVEREIGNTY.md), [COPYRIGHT_AND_IP.md](COPYRIGHT_AND_IP.md),
+and [TERMS_OF_USE.md](TERMS_OF_USE.md). The security model is local
+authentication plus explicit authorization, not a claim that a model is
+intrinsically safe. External text, tool results, and files are data, and model
+output cannot silently authorize an OS action.
+
+## Compatibility
+
+| Component | Target | Notes |
+|---|---|---|
+| OS | macOS on Apple Silicon | Native code uses Apple frameworks. |
+| CPU | ARM64 Apple Silicon | M5 is intended; earlier Apple Silicon may work. |
+| Go | 1.22+ | No third-party Go modules. |
+| Python | 3.12+ recommended | MLX must support the installed Python version. |
+| MLX | Local Apple MLX | Needed for training and MLX tests only. |
+| Native build | Xcode Command Line Tools / `clang++` | Builds `libevr.dylib`. |
+| Metal | Optional | Accelerate fallback is used when Metal is unavailable. |
+| OpenCode | OpenAI-compatible provider support | Use `server/opencode_wire.sh`. |
+| Linux/Windows | Placeholder server only | Native Apple backend and LaunchAgent do not apply. |
+
+The verifier uses macOS `sandbox-exec` when available. It is deprecated and
+may be blocked in headless, virtualized, or restricted sessions. In that case
+code verification fails closed and the relevant tests skip; an unavailable
+sandbox is not a successful verification.
+
+## Installation
+
+Required for the full path:
+
+- macOS Apple Silicon
+- Go 1.22+
+- Python 3.12+
+- Xcode Command Line Tools
+- `curl`
+- Python packages `mlx` and `numpy`
+
+The server does not require Homebrew, Ollama, Llama, Qwen, downloaded weights,
+or a cloud API.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install --upgrade pip
+python -m pip install mlx numpy
+go test ./...
+```
+
+MLX is not needed for placeholder mode or the native random-fixture smoke test.
+
+## Run the server
+
+### Placeholder mode
 
 ```sh
 export EVR_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
 go run ./server
 ```
 
-By default the service listens only on `127.0.0.1:8080`. `EVR_ADDR` or
-`-addr` can select another explicit loopback address and port; non-loopback
-addresses are rejected. Optional browser origins can be listed exactly in
-`EVR_CORS_ORIGINS`, separated by commas. With no list, browser cross-origin
-requests are denied.
-
-All API routes require `Authorization: Bearer $EVR_AUTH_TOKEN`. Supported
-routes are `/v1/models`, `/v1/chat/completions`, `/v1/embeddings`,
-`/v1/state/snapshot`, and `/v1/state/rollback`. Snapshots are in-memory and
-disappear when the process exits.
-
-`POST /v1/actions` is a separate, bearer-authenticated, explicit-call surface;
-chat/model output never invokes it. `EVR_WORKSPACE_ROOT` selects the Git
-workspace exposed to it (defaults to the current directory). Supported actions
-are root-level `ls`, `stat`, bounded UTF-8 `read_file`, new-file `write_file`,
-`ps` with fixed arguments, and OSC datagrams to `127.0.0.1:9000`. File reads are
-returned inside `<untrusted_context>` markers. Overwriting an existing regular
-file returns a 30-second, one-use `<|confirm|>` nonce; writes are atomic and
-mode `0600`.
-
-The action API deliberately has no arbitrary command runner, file deletion,
-chmod, sudo, launchctl, osascript, ioreg, or access outside the selected Git
-workspace. The optional installer uses `launchctl` only to load its own
-per-user LaunchAgent; the service requests no Full Disk Access or Accessibility.
-
-## From-scratch model prototype
-
-The `evr/` package contains a byte-level BPE tokenizer, synthetic corpus
-generator, MLX recurrent training prototype, and `.evrbin` exporter. It starts
-from random initialization and is expected to have very low language
-capability. Corpus generation uses synthetic examples by default; local files
-are included only when passed explicitly with `--source`, and inputs flagged
-by the privacy filter are excluded. Review generated data before training.
-The native `/v1/embeddings` adapter currently returns a normalized slice of
-model logits, not a semantically trained embedding.
+Test it:
 
 ```sh
-python3 -m evr.corpus --source README.md --source evr/SPEC_EVR.md --force
-python3 -m evr.train --vocab-size 4096 --hidden-size 256 --n-layers 6 --n-heads 8 --max-steps 400 --force
-python3 -m evr.export_evrbin --force
-python3 -m evr.rlvr_loop --tasks evr/rlvr_tasks.example.jsonl
-python3 -m unittest discover -s .
+curl --fail --silent \
+  -H "Authorization: Bearer $EVR_AUTH_TOKEN" \
+  http://127.0.0.1:8080/v1/models
+
+curl --fail --silent \
+  -H "Authorization: Bearer $EVR_AUTH_TOKEN" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"evr-local","messages":[{"role":"user","content":"hello"}]}' \
+  http://127.0.0.1:8080/v1/chat/completions
 ```
 
-The standalone trainer reports loss/perplexity on a subset of training batches.
-The current target profile is 256 hidden, 6 recurrent layers, 8 heads, a
-4096-token BPE vocabulary, and a bounded 400-step run. Model, tokenizer, corpus,
-and trace artifacts remain local and gitignored.
-`evr/verifier.py` adds exact math/logic, constrained JSON/OSC checks, and
-Python/Go syntax+test execution under macOS `sandbox-exec`, with networking
-denied, writes restricted to a temporary tree, user-home/volume/keychain reads
-denied, timeouts, and CPU/file/open-file/process limits. If sandboxing is
-unavailable, code checks fail closed. `evr/rlvr_loop.py` is manual-only:
-reward-1 passing traces are rechecked before a bounded, anchored resume update;
-loss regressions keep the prior checkpoint. Runtime trace data is gitignored.
-
-The secret filter is heuristic, not a guarantee. Review input sources and
-never pass credentials or sensitive personal records. macOS `sandbox-exec` is
-deprecated and this runner cannot impose a reliable address-space limit on the
-current Python runtime; use a VM-backed runner for untrusted/high-risk code.
-The native backend is integrated behind the `evr` build tag.
-
-The native C ABI and `.evrbin` loader are in `evr/`. Run
-`make -C evr test` to build the library and execute a deterministic random-only
-fixture test. The Metal library contains RMSNorm, recurrent-state, and output
-vector-matrix kernels; the test reports whether they initialized. If Metal
-compilation or device setup is unavailable, inference falls back to Accelerate.
-A Metal-enabled build requires the full Apple Metal toolchain.
-
-To opt into the native backend after building the library and exporting a
-model, set `EVR_MODEL_PATH=evr/model.evrbin` and run
-`go run -tags evr ./server`. Without the `evr` build tag, the server remains
-dependency-light and uses its deterministic placeholder backend.
-
-An optional per-user LaunchAgent template is in
-`launchd/com.lordlobrau.evr.plist`. The server and OpenCode helper accept
-`EVR_AUTH_TOKEN` from the environment or an owner-only `~/.evr/auth_token`.
-`scripts/install_agent.sh` builds and ad-hoc signs `evrd`, injects the token
-into a mode-0600 LaunchAgent plist, then asks before bootstrapping the agent.
-It does not use `sudo`, request
-Full Disk Access, or grant Accessibility. Ad-hoc signing does not guarantee
-that TCC permissions survive rebuilds; review and grant any needed macOS
-permissions manually, and only if you accept the access scope.
-
-Run tests with:
+### Native mode
 
 ```sh
-go test ./...
+make -C evr test
+export EVR_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+export EVR_MODEL_PATH="$PWD/evr/model.evrbin"
+go run -tags evr ./server
 ```
 
-`server/opencode_wire.sh` writes a project-local OpenCode provider config and
-runs authenticated model/chat smoke checks. It refuses to overwrite an
-existing `opencode.json`.
+The native test creates a temporary random-only fixture and checks
+determinism/state restoration. It does not create a capable language model.
 
-After committing all milestones, `scripts/verify_stack.sh` requires a
-clean Git tree, builds/tests the native library, and exercises auth, OpenCode
-configuration, chat/SSE, embeddings, state rollback, and scoped action
-confirmation. If no model is available it uses a tiny deterministic random-only
-fixture; set `EVR_MODEL_PATH` to test a trained `.evrbin` instead.
+### OpenCode
+
+With the server running:
+
+```sh
+export EVR_AUTH_TOKEN="the-same-token-used-by-evrd"
+./server/opencode_wire.sh
+```
+
+The helper creates a project-local `opencode.json` only when one does not
+already exist, configures `@ai-sdk/openai-compatible` with a `/v1` base URL,
+and runs authenticated model/chat smoke checks. The config is Git-ignored.
+
+## Train and export
+
+A normal bootstrap sequence is:
+
+```sh
+python -m evr.corpus \
+  --source README.md \
+  --source evr/SPEC_EVR.md \
+  --force
+
+python -m evr.train \
+  --corpus evr/corpus.generated.jsonl \
+  --vocab-size 4096 \
+  --hidden-size 256 \
+  --n-layers 6 \
+  --n-heads 8 \
+  --max-steps 400 \
+  --force
+
+python -m evr.export_evrbin --force
+```
+
+Default local artifacts:
+
+```text
+evr/corpus.generated.jsonl
+evr/tokenizer.json
+evr/model.npz
+evr/model.evrbin
+```
+
+They are Git-ignored because data and checkpoints may be large or sensitive.
+The privacy filter is heuristic. Review every source and never train on
+credentials, private keys, API tokens, raw personal records, or data without
+permission.
+
+To resume:
+
+```sh
+python -m evr.train \
+  --resume \
+  --corpus evr/corpus.generated.jsonl \
+  --tokenizer evr/tokenizer.json \
+  --weights evr/model.npz \
+  --max-steps 100 \
+  --max-loss-increase 0.05
+
+python -m evr.export_evrbin --force
+```
+
+The trainer writes checkpoints atomically and rejects a resume that exceeds the
+configured evaluation-loss increase.
+
+## Verified trace loop
+
+This loop is manual and bounded; it does not run continuously and it never
+grants the model permission to execute actions.
+
+```sh
+python -m evr.rlvr_loop \
+  --tasks evr/rlvr_tasks.example.jsonl \
+  --weights evr/model.npz \
+  --tokenizer evr/tokenizer.json \
+  --output evr/model.evrbin
+```
+
+Tasks can cover exact answers, math, logic, constrained JSON, loopback OSC
+schemas, and sandboxed Python/Go checks. Passing traces are rechecked before
+distillation; failed or regressed updates keep the previous checkpoint.
+
+## Settings
+
+### Server settings
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `EVR_AUTH_TOKEN` | none | Required token; at least 32 safe ASCII characters. |
+| `~/.evr/auth_token` | none | Owner-only fallback; directory `0700`, file `0600`. |
+| `EVR_ADDR` | `127.0.0.1:8080` | Loopback listen address and port. |
+| `-addr` | `EVR_ADDR` | Command-line listen override. |
+| `EVR_MODEL_PATH` | unset | Local `.evrbin`; unset uses placeholder. |
+| `EVR_WORKSPACE_ROOT` | current directory | Git workspace exposed to actions. |
+| `EVR_CORS_ORIGINS` | none | Comma-separated exact HTTP(S) origins. |
+| `EVR_BASE_URL` | `http://127.0.0.1:8080/v1` | URL used by OpenCode helper. |
+| `EVR_VERIFY_PORT` | random free port | Port used by stack verification. |
+
+Secure token-file setup:
+
+```sh
+mkdir -p -m 700 "$HOME/.evr"
+python3 -c 'import secrets; print(secrets.token_hex(32))' > "$HOME/.evr/auth_token"
+chmod 600 "$HOME/.evr/auth_token"
+```
+
+The service refuses weak tokens, symlinked token files, unsafe permissions, and
+non-owner token files.
+
+### Trainer settings
+
+The trainer accepts `--corpus`, `--tokenizer`, `--weights`,
+`--vocab-size`, `--hidden-size`, `--n-layers`, `--n-heads`,
+`--block-size`, `--batch-size`, `--epochs`, `--max-steps`,
+`--eval-batches`, `--learning-rate`, `--anchor-strength`,
+`--max-grad-norm`, `--seed`, `--resume`, `--max-loss-increase`, and
+`--force`.
+
+The intended first profile is vocabulary 4,096, hidden width 256, six layers,
+eight heads, batch size four, and 400 steps. Reduce dimensions or steps on a
+smaller machine.
+
+## Verification and troubleshooting
+
+Run the full check from a clean Git tree:
+
+```sh
+scripts/verify_stack.sh
+```
+
+It builds the native fixture, runs native-tagged Go tests, starts an isolated
+server, checks authentication, SSE, embeddings, snapshots/rollback, OpenCode
+configuration, and scoped action confirmation.
+
+- **Authentication error:** export a token or create secure
+  `~/.evr/auth_token`.
+- **No Metal device:** native smoke tests can use Accelerate; MLX training needs
+  a usable Apple GPU session.
+- **Metal compiler unavailable:** install/repair Xcode Command Line Tools.
+- **Sandbox unavailable:** verification fails closed; use a supported host or a
+  VM-backed isolated runner for untrusted code.
+- **Port in use:** set `EVR_ADDR` or `EVR_VERIFY_PORT`, keeping it loopback.
+- **Native model load fails:** rebuild/export the `.evrbin` with matching
+  tokenizer and architecture dimensions.
+- **OpenCode config exists:** inspect it and update it intentionally; the
+  helper refuses to overwrite it.
+
+## Recommendations
+
+1. Add fixed loss, perplexity, throughput, memory, and state-restore benchmarks
+   before scaling the model.
+2. Replace the heuristic secret filter with an auditable source manifest and
+   human review.
+3. Move untrusted code verification into a maintained VM or dedicated sandbox;
+   treat deprecated `sandbox-exec` only as a compatibility fallback.
+4. Keep held-out data, fixed seeds, regression thresholds, and ablations for
+   recurrence, gates, and adaptation.
+5. Add signing/key management to a future `.evrbin` version; v1 validates
+   structure and finite tensors but does not provide authenticity.
+6. Keep new OS/game capabilities as explicit, separately tested endpoints.
+7. Add CI on a real Apple Silicon runner; headless hosts cannot establish the
+   full native/MLX path.
+
+Do not add cloud inference, downloaded third-party weights, arbitrary command
+execution, or autonomous background behavior without an explicit security and
+provenance design.
+
+## Layout
+
+```text
+server/       Go API, auth, policy, actions, placeholder/native backend
+evr/          tokenizer, corpus, trainer, verifier, exporter, native runtime
+scripts/      end-to-end verification and optional LaunchAgent installer
+launchd/      LaunchAgent template filled by the installer
+tests/        Python verifier, export, and trace-loop tests
+```
+
+The project is private and proprietary. Review the legal and provenance
+documents before copying, training on, redistributing, or integrating code or
+model artifacts.

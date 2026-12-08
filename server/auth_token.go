@@ -31,7 +31,7 @@ func loadAuthToken() (string, error) {
 	path := filepath.Join(directory, "auth_token")
 	info, err := os.Lstat(path)
 	if err != nil || info.Mode()&os.ModeSymlink != 0 ||
-		!info.Mode().IsRegular() || info.Mode().Perm() != 0600 ||
+		!info.Mode().IsRegular() || info.Mode().Perm()&0777 != 0600 ||
 		!ownedByCurrentUser(info) || info.Size() <= 0 || info.Size() > maxAuthTokenFileBytes {
 		return "", errors.New("~/.evr/auth_token must be an owner-only 0600 regular file")
 	}
@@ -42,7 +42,7 @@ func loadAuthToken() (string, error) {
 	defer file.Close()
 	openedInfo, err := file.Stat()
 	if err != nil || !openedInfo.Mode().IsRegular() ||
-		openedInfo.Mode().Perm() != 0600 || !ownedByCurrentUser(openedInfo) {
+		openedInfo.Mode().Perm()&0777 != 0600 || !ownedByCurrentUser(openedInfo) {
 		return "", errors.New("~/.evr/auth_token changed or has unsafe permissions")
 	}
 	content, err := io.ReadAll(io.LimitReader(file, maxAuthTokenFileBytes+1))

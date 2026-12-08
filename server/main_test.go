@@ -1,6 +1,10 @@
 package main
 
-import "testing"
+import (
+	"net/http"
+	"net/http/httptest"
+	"testing"
+)
 
 func TestValidateListenAddrRequiresLoopbackIP(t *testing.T) {
 	for _, addr := range []string{"127.0.0.1:8080", "[::1]:8080"} {
@@ -25,5 +29,21 @@ func TestParseOriginsRejectsMalformedAndPreservesExactOrigin(t *testing.T) {
 	}
 	if _, err := parseOrigins("https://example.test/path"); err == nil {
 		t.Fatal("path-bearing CORS value unexpectedly succeeded")
+	}
+}
+
+func TestCORSOriginMatchingUsesCanonicalExactHost(t *testing.T) {
+	origins, err := parseOrigins("http://localhost:3000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := NewRouter(&EchoEngine{}, "test-secret", origins)
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	req.Header.Set("Origin", "http://localhost.evil.com:3000")
+	req.Header.Set("Authorization", "Bearer test-secret")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }

@@ -33,7 +33,8 @@ func TestTokenizerRoundTripsMergedBytesAndStructuralTokens(t *testing.T) {
 	if len(ids) != 3 || ids[0] != 262 || ids[1] != 257 || ids[2] != 262 {
 		t.Fatalf("unexpected token sequence: %v", ids)
 	}
-	if got := tokenizer.Decode(ids); got != text {
+	got, err := tokenizer.Decode(ids)
+	if err != nil || got != text {
 		t.Fatalf("decoded text = %q, want %q", got, text)
 	}
 }
@@ -46,7 +47,14 @@ func TestUntrustedTextCannotInjectStructuralTokenIDs(t *testing.T) {
 			t.Fatal("structural token spelling became a structural token ID")
 		}
 	}
-	if got := tokenizer.Decode(ids); got != "<|usr|>" {
+	got, err := tokenizer.Decode(ids)
+	if err != nil || got != "<|usr|>" {
 		t.Fatalf("decoded literal text = %q", got)
+	}
+}
+
+func TestDecodeRejectsInvalidUTF8(t *testing.T) {
+	if _, err := testTokenizer(t).Decode([]uint32{0xc3}); err == nil {
+		t.Fatal("invalid UTF-8 was silently accepted")
 	}
 }

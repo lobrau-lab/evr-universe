@@ -1,0 +1,36 @@
+{
+  "providers": [
+    {
+      "id": "ollama-llama3",
+      "kind": "openai-compatible",
+      "base_url": "http://127.0.0.1:11434",
+      "model": "llama3.2",
+      "timeout_seconds": 300
+    },
+    {
+      "id": "llama-cpp-local",
+      "kind": "openai-compatible",
+      "base_url": "http://127.0.0.1:8080",
+      "model": "local-model"
+    },
+    {
+      "id": "mlx-lm-local",
+      "kind": "openai-compatible",
+      "base_url": "http://127.0.0.1:8000",
+      "model": "mlx-model"
+    },
+    {
+      "id": "nova-claw",
+      "kind": "openai-compatible",
+      "base_url": "http://127.0.0.1:9001",
+      "model": "nova-claw"
+    },
+    {
+      "id": "engram-threadline",
+      "kind": "command",
+      "command": "/absolute/path/to/engram-threadline-adapter",
+      "args": [],
+      "timeout_seconds": 300
+    }
+  ]
+}

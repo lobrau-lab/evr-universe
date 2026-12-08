@@ -132,7 +132,11 @@ func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (response
 		}
 	}
 	success = true
-	return b.tokenizer.Decode(output), nil
+	decoded, err := b.tokenizer.Decode(output)
+	if err != nil {
+		return "", err
+	}
+	return decoded, nil
 }
 
 func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]float32, err error) {

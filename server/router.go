@@ -22,7 +22,7 @@ const maxTextBytes = 64 << 10
 const snapshotLimit = 32
 
 type Router struct {
-	backend   BackendEngine
+	registry  *ProviderRegistry
 	token     string
 	origins   map[string]bool
 	mu        sync.Mutex
@@ -48,8 +48,12 @@ func NewRouter(backend BackendEngine, token string, allowedOrigins []string) htt
 }
 
 func NewRouterWithExecutor(backend BackendEngine, token string, allowedOrigins []string, executor *ActionExecutor) http.Handler {
+	return NewRouterWithRegistry(NewProviderRegistry("evr-local", backend), token, allowedOrigins, executor)
+}
+
+func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor) http.Handler {
 	r := &Router{
-		backend:   backend,
+		registry:  registry,
 		token:     token,
 		origins:   make(map[string]bool, len(allowedOrigins)),
 		snapshots: make(map[string][]byte),
@@ -87,11 +91,12 @@ func (r *Router) cors(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		origin := req.Header.Get("Origin")
 		if origin != "" {
-			if !r.origins[origin] {
+			canonical, err := normalizeOrigin(origin)
+			if err != nil || !r.origins[canonical] {
 				writeError(w, http.StatusForbidden, "origin not allowed", "cors_origin_denied")
 				return
 			}
-			w.Header().Set("Access-Control-Allow-Origin", origin)
+			w.Header().Set("Access-Control-Allow-Origin", canonical)
 			w.Header().Add("Vary", "Origin")
 			if req.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
@@ -116,9 +121,7 @@ func (r *Router) headers(next http.Handler) http.Handler {
 func (r *Router) models(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
-		"data": []map[string]any{{
-			"id": "evr-local", "object": "model", "created": 0, "owned_by": "local",
-		}},
+		"data":   r.registry.Models(),
 	})
 }
 
@@ -128,7 +131,8 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request", "invalid_request_error")
 		return
 	}
-	if input.Model != "evr-local" || len(input.Messages) == 0 || len(input.Messages) > maxMessages {
+	backend, ok := r.registry.Get(input.Model)
+	if !ok || len(input.Messages) == 0 || len(input.Messages) > maxMessages {
 		writeError(w, http.StatusBadRequest, "unsupported model or invalid messages", "invalid_request_error")
 		return
 	}
@@ -139,25 +143,36 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	r.mu.Lock()
-	content, err := r.backend.Generate(req.Context(), applyInputPolicy(input.Messages))
+	content, err := backend.Generate(req.Context(), applyInputPolicy(input.Messages))
 	r.mu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
 		return
 	}
 	if input.Stream {
-		r.writeStream(w, content)
+		if err := r.writeStream(w, content); err != nil {
+			writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+		}
+		return
+	}
+	id, err := requestID()
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": "chatcmpl-" + requestID(), "object": "chat.completion", "created": time.Now().Unix(), "model": input.Model,
+		"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": input.Model,
 		"choices": []any{map[string]any{
 			"index": 0, "message": Message{Role: "assistant", Content: content}, "finish_reason": "stop",
 		}},
 	})
 }
 
-func (r *Router) writeStream(w http.ResponseWriter, content string) {
+func (r *Router) writeStream(w http.ResponseWriter, content string) error {
+	rawID, err := requestID()
+	if err != nil {
+		return err
+	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
@@ -176,23 +191,24 @@ func (r *Router) writeStream(w http.ResponseWriter, content string) {
 		}
 		return true
 	}
-	id := "chatcmpl-" + requestID()
+	id := "chatcmpl-" + rawID
 	if !writeFrame(map[string]any{
 		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
 		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant", "content": content}, "finish_reason": nil}},
 	}) {
-		return
+		return nil
 	}
 	if !writeFrame(map[string]any{
 		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
 		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{}, "finish_reason": "stop"}},
 	}) {
-		return
+		return nil
 	}
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flush != nil {
 		flush.Flush()
 	}
+	return nil
 }
 
 func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
@@ -223,7 +239,8 @@ func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid embedding input", "invalid_request_error")
 		return
 	}
-	if input.Model != "evr-local" || len(texts) == 0 || len(texts) > 64 {
+	backend, ok := r.registry.Get(input.Model)
+	if !ok || len(texts) == 0 || len(texts) > 64 {
 		writeError(w, http.StatusBadRequest, "unsupported model or invalid input", "invalid_request_error")
 		return
 	}
@@ -234,7 +251,7 @@ func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 	r.mu.Lock()
-	vectors, err := r.backend.Embed(req.Context(), texts)
+	vectors, err := backend.Embed(req.Context(), texts)
 	r.mu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
@@ -256,13 +273,24 @@ func (r *Router) snapshot(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	r.mu.Lock()
-	state, err := r.backend.Snapshot()
+	backend, ok := r.registry.Get(r.registry.DefaultID())
+	if !ok {
+		r.mu.Unlock()
+		writeError(w, http.StatusInternalServerError, "default backend unavailable", "server_error")
+		return
+	}
+	state, err := backend.Snapshot()
 	if err != nil {
 		r.mu.Unlock()
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
 		return
 	}
-	id := requestID()
+	id, err := requestID()
+	if err != nil {
+		r.mu.Unlock()
+		writeError(w, http.StatusInternalServerError, "could not create snapshot ID", "server_error")
+		return
+	}
 	r.snapshots[id] = bytes.Clone(state)
 	r.order = append(r.order, id)
 	if len(r.order) > snapshotLimit {
@@ -288,7 +316,13 @@ func (r *Router) rollback(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusNotFound, "snapshot not found", "snapshot_not_found")
 		return
 	}
-	err := r.backend.Restore(bytes.Clone(state))
+	backend, ok := r.registry.Get(r.registry.DefaultID())
+	if !ok {
+		r.mu.Unlock()
+		writeError(w, http.StatusInternalServerError, "default backend unavailable", "server_error")
+		return
+	}
+	err := backend.Restore(bytes.Clone(state))
 	r.mu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "snapshot could not be restored", "invalid_snapshot")
@@ -346,12 +380,12 @@ func validJSONBody(w http.ResponseWriter, req *http.Request) bool {
 	return decodeBody(w, req, &value) == nil
 }
 
-func requestID() string {
+func requestID() (string, error) {
 	var data [16]byte
 	if _, err := rand.Read(data[:]); err != nil {
-		return hex.EncodeToString([]byte(fmt.Sprintf("%d", time.Now().UnixNano())))
+		return "", fmt.Errorf("generate request ID: %w", err)
 	}
-	return hex.EncodeToString(data[:])
+	return hex.EncodeToString(data[:]), nil
 }
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
