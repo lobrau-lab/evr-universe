@@ -13,7 +13,12 @@ if [ "$(git rev-list --count HEAD)" -lt 11 ]; then
   exit 1
 fi
 
-port=${EVR_VERIFY_PORT:-$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}
+PYTHON=${EVR_PYTHON:-$(command -v python3)}
+if ! "$PYTHON" -c 'import numpy' >/dev/null 2>&1 && [ -x /opt/homebrew/bin/python3 ]; then
+  PYTHON=/opt/homebrew/bin/python3
+fi
+
+port=${EVR_VERIFY_PORT:-$("$PYTHON" -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')}
 case "$port" in
   ''|*[!0-9]*) echo "EVR_VERIFY_PORT must be numeric" >&2; exit 1 ;;
 esac
@@ -48,7 +53,7 @@ model=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]
 action_workspace="$tmp/action-workspace"
 mkdir -p "$action_workspace/.git"
 
-make -C evr test
+make -C evr PYTHON="$PYTHON" test
 EVR_TEST_MODEL="$model" go test -count=1 -tags evr ./...
 go build -tags evr -o "$tmp/evrd" ./server
 

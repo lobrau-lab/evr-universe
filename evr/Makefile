@@ -1,3 +1,4 @@
+PYTHON ?= python3
 CXX := clang++
 METAL := xcrun -sdk macosx metal
 METALLIB := xcrun -sdk macosx metallib
@@ -28,7 +29,7 @@ test_kernel: test_kernel.cpp evr_api.h libevr.dylib
 
 test: all
 	@set -e; trap 'rm -f test-fixture.evrbin' EXIT; \
-	PYTHONPATH=.. python3 -m evr.make_test_model --output test-fixture.evrbin --force; \
+	PYTHONPATH=.. $(PYTHON) -m evr.make_test_model --output test-fixture.evrbin --force; \
 	./test_kernel test-fixture.evrbin
 
 clean:

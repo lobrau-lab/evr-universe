@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Train a small random-initialized recurrent prototype with Apple MLX."""
+"""Train a small random-initialized EVRv2 recurrent model with Apple MLX."""
 
 import argparse
 import json
@@ -31,8 +31,8 @@ else:
 from evr.corpus import is_safe_text
 from evr.tokenizer import ByteBPETokenizer
 
-MAX_CORPUS_BYTES = 32 << 20
-MAX_CORPUS_RECORDS = 10000
+MAX_CORPUS_BYTES = 256 << 20
+MAX_CORPUS_RECORDS = 200000
 MAX_RECORD_BYTES = 64 << 10
 
 
@@ -40,11 +40,12 @@ _MLXModule = nn.Module if MLX_AVAILABLE else object
 
 
 class EVRLayer(_MLXModule):
-    def __init__(self, hidden_size, n_heads):
+    def __init__(self, hidden_size, n_heads, ffn_hidden_size=None):
         require_mlx()
         super().__init__()
         self.n_heads = n_heads
         self.head_size = hidden_size // n_heads
+        self.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
         self.query = nn.Linear(hidden_size, hidden_size)
         self.key = nn.Linear(hidden_size, hidden_size)
         self.value = nn.Linear(hidden_size, hidden_size)
@@ -52,32 +53,47 @@ class EVRLayer(_MLXModule):
         self.time_constant = nn.Linear(hidden_size, hidden_size)
         self.write_rate = nn.Linear(hidden_size, hidden_size)
         self.output = nn.Linear(hidden_size, hidden_size)
+        self.mlp_gate = nn.Linear(hidden_size, self.ffn_hidden_size, bias=False)
+        self.mlp_up = nn.Linear(hidden_size, self.ffn_hidden_size, bias=False)
+        self.mlp_down = nn.Linear(self.ffn_hidden_size, hidden_size, bias=False)
 
     def __call__(self, value, state, previous):
+        unbatched = value.ndim == 1
+        if unbatched:
+            value = value[None, :]
+            state = state[None, :, :, :]
+            previous = previous[None, :]
+        batch_size = value.shape[0]
         hidden_size = self.n_heads * self.head_size
         normalized = rms_norm(value)
-        shape = (self.n_heads, self.head_size)
+        shape = (batch_size, self.n_heads, self.head_size)
         query = self.query(normalized).reshape(shape)
         key = self.key(normalized).reshape(shape)
         candidate = self.value(normalized).reshape(shape)
-        read = mx.sum(state * query[:, None, :], axis=-1)
-        surprise = mx.clip(mx.mean(mx.abs(normalized - previous)), 0.0, 1.0)
-        write = mx.sigmoid(self.write_gate(normalized)).reshape(shape) * (0.1 + 0.9 * surprise)
+        read = mx.sum(state * query[:, :, None, :], axis=-1)
+        surprise = mx.clip(mx.mean(mx.abs(normalized - previous), axis=-1, keepdims=True), 0.0, 1.0)
+        write = mx.sigmoid(self.write_gate(normalized)).reshape(shape) * (0.1 + 0.9 * surprise[:, :, None])
         tau = nn.softplus(self.time_constant(normalized)).reshape(shape) + 0.1
         decay = mx.exp(-1.0 / tau)
         delta = write * (candidate - read)
         rate = 0.1 * mx.sigmoid(self.write_rate(normalized)).reshape(shape)
         next_state = mx.clip(
-            decay[:, :, None] * state + rate[:, :, None] * delta[:, :, None] * key[:, None, :],
+            decay[:, :, :, None] * state + rate[:, :, :, None] * delta[:, :, :, None] * key[:, :, None, :],
             -1.0,
             1.0,
         )
-        output = self.output(read.reshape((hidden_size,)))
-        return mx.tanh(normalized + output), next_state, normalized
+        recurrent_out = self.output(read.reshape((batch_size, hidden_size)))
+        residual = value + recurrent_out
+        mlp_in = rms_norm(residual)
+        mlp_out = self.mlp_down(nn.silu(self.mlp_gate(mlp_in)) * self.mlp_up(mlp_in))
+        out = residual + mlp_out
+        if unbatched:
+            return out[0], next_state[0], normalized[0]
+        return out, next_state, normalized
 
 
 class EVRModel(_MLXModule):
-    def __init__(self, vocab_size, hidden_size, n_layers=1, n_heads=1):
+    def __init__(self, vocab_size, hidden_size, n_layers=1, n_heads=1, ffn_hidden_size=None):
         require_mlx()
         super().__init__()
         if hidden_size <= 0 or n_layers <= 0 or n_heads <= 0 or hidden_size % n_heads:
@@ -86,44 +102,66 @@ class EVRModel(_MLXModule):
         self.n_layers = n_layers
         self.n_heads = n_heads
         self.head_size = hidden_size // n_heads
+        self.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
         self.embedding = nn.Embedding(vocab_size, hidden_size)
-        self.layers = [EVRLayer(hidden_size, n_heads) for _ in range(n_layers)]
+        self.layers = [EVRLayer(hidden_size, n_heads, self.ffn_hidden_size) for _ in range(n_layers)]
         self.lm_head = nn.Linear(hidden_size, vocab_size)
 
-    def __call__(self, token_ids):
+    def encode_hidden(self, token_ids):
+        unbatched = token_ids.ndim == 1
+        if unbatched:
+            token_ids = token_ids[None, :]
+        batch_size, seq_len = token_ids.shape
         embedded = self.embedding(token_ids)
-        states = [mx.zeros((self.n_heads, self.head_size, self.head_size)) for _ in self.layers]
-        previous = [mx.zeros((self.hidden_size,)) for _ in self.layers]
-        outputs = []
-        for index in range(token_ids.shape[0]):
-            current = embedded[index]
+        states = [mx.zeros((batch_size, self.n_heads, self.head_size, self.head_size)) for _ in self.layers]
+        previous = [mx.zeros((batch_size, self.hidden_size)) for _ in self.layers]
+        hidden_steps = []
+        for index in range(seq_len):
+            current = embedded[:, index, :]
             for layer_index, layer in enumerate(self.layers):
                 current, states[layer_index], previous[layer_index] = layer(
                     current, states[layer_index], previous[layer_index]
                 )
-            outputs.append(self.lm_head(current))
-        return mx.stack(outputs)
+            hidden_steps.append(current)
+        hidden = mx.stack(hidden_steps, axis=1)
+        return hidden[0] if unbatched else hidden
+
+    def __call__(self, token_ids):
+        return self.lm_head(self.encode_hidden(token_ids))
 
 
 class TrainingRejected(ValueError):
     """The bounded resume update exceeded its accepted loss delta."""
 
 
-def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1):
+def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1, ffn_hidden_size=None):
     head_size = hidden_size // n_heads
-    parameters = 2 * vocab_size * hidden_size + n_layers * (7 * hidden_size * hidden_size + 7 * hidden_size)
+    ffn = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
+    layer_params = 7 * hidden_size * hidden_size + 7 * hidden_size + 3 * hidden_size * ffn
+    parameters = 2 * vocab_size * hidden_size + n_layers * layer_params
     recurrent_activations = batch_size * block_size * n_layers * n_heads * head_size * head_size
     return parameters * 16 + recurrent_activations * 8
 
 
 def rms_norm(values):
     require_mlx()
-    return values * mx.rsqrt(mx.mean(values * values) + 1e-5)
+    return values * mx.rsqrt(mx.mean(values * values, axis=-1, keepdims=True) + 1e-5)
 
 
 def require_mlx():
     if not MLX_AVAILABLE:
         raise RuntimeError(f"MLX training is unavailable: {MLX_IMPORT_ERROR}")
+
+
+def learning_rate_for_step(step, total_steps, base_lr, warmup_steps):
+    if total_steps <= 0:
+        return base_lr
+    if warmup_steps > 0 and step < warmup_steps:
+        return base_lr * float(step + 1) / float(warmup_steps)
+    decay_steps = max(1, total_steps - warmup_steps)
+    progress = min(1.0, float(max(0, step - warmup_steps)) / float(decay_steps))
+    cosine = 0.5 * (1.0 + math.cos(math.pi * progress))
+    return base_lr * (0.1 + 0.9 * cosine)
 
 
 def load_corpus(path):
@@ -155,18 +193,45 @@ def load_corpus(path):
 
 def make_batches(texts, tokenizer, block_size):
     require_mlx()
-    batches = []
+    stream = []
     for text in texts:
-        ids = tokenizer.encode(text + "<|eom|>")
-        for start in range(0, len(ids) - 1, block_size):
-            stop = min(start + block_size, len(ids) - 1)
-            inputs = ids[start:stop]
-            targets = ids[start + 1:stop + 1]
-            if inputs and len(inputs) == len(targets):
+        stream.extend(tokenizer.encode(text + "<|eom|>"))
+    if len(stream) < 2:
+        raise ValueError("corpus is too short to create a next-token training batch")
+    batches = []
+    for start in range(0, len(stream) - 1, block_size):
+        stop = min(start + block_size, len(stream) - 1)
+        inputs = stream[start:stop]
+        targets = stream[start + 1:stop + 1]
+        if inputs and len(inputs) == len(targets):
+            if len(inputs) == block_size or not batches:
                 batches.append((mx.array(inputs, dtype=mx.int32), mx.array(targets, dtype=mx.int32)))
     if not batches:
         raise ValueError("corpus is too short to create a next-token training batch")
     return batches
+
+
+def split_train_val(batches, val_split, seed):
+    if val_split <= 0 or len(batches) < 2:
+        return list(batches), list(batches)
+    indices = list(range(len(batches)))
+    random.Random(seed).shuffle(indices)
+    val_count = max(1, min(len(batches) - 1, int(round(len(batches) * val_split))))
+    val_set = set(indices[:val_count])
+    train_batches = [batch for idx, batch in enumerate(batches) if idx not in val_set]
+    val_batches = [batch for idx, batch in enumerate(batches) if idx in val_set]
+    return train_batches, val_batches
+
+
+def pack_minibatches(examples, batch_size):
+    minibatches = []
+    for start in range(0, len(examples), batch_size):
+        chunk = examples[start:start + batch_size]
+        min_len = min(x.shape[0] for x, _ in chunk)
+        xs = mx.stack([x[:min_len] for x, _ in chunk], axis=0)
+        ys = mx.stack([y[:min_len] for _, y in chunk], axis=0)
+        minibatches.append((xs, ys))
+    return minibatches
 
 
 def save_weights(model, path):
@@ -193,9 +258,14 @@ def train(args):
     n_layers = getattr(args, "n_layers", 1)
     n_heads = getattr(args, "n_heads", 1)
     batch_size = getattr(args, "batch_size", 1)
+    ffn_hidden_size = getattr(args, "ffn_hidden_size", None)
+    val_split = getattr(args, "val_split", 0.1)
+    warmup_steps = getattr(args, "warmup_steps", None)
     if (not 1 <= args.hidden_size <= 4096 or not 1 <= n_layers <= 32 or
             not 1 <= n_heads <= args.hidden_size or args.hidden_size % n_heads):
         raise ValueError("hidden size must be divisible by positive layer/head counts")
+    if ffn_hidden_size is not None and not 1 <= ffn_hidden_size <= 16384:
+        raise ValueError("ffn_hidden_size is outside the supported bound")
     if resume and (not args.weights.is_file() or not args.tokenizer.is_file()):
         raise FileNotFoundError("resume requires an existing checkpoint and tokenizer")
     if not resume and not args.force and (args.weights.exists() or args.tokenizer.exists()):
@@ -209,54 +279,99 @@ def train(args):
     if not 262 <= tokenizer.vocab_size <= 1 << 20:
         raise ValueError("tokenizer vocabulary is outside the supported bound")
     if estimated_training_bytes(
-        tokenizer.vocab_size, args.hidden_size, n_layers, n_heads, args.block_size, batch_size
+        tokenizer.vocab_size, args.hidden_size, n_layers, n_heads, args.block_size, batch_size, ffn_hidden_size
     ) > 8 << 30:
         raise ValueError("estimated model and recurrent activations exceed the 8 GiB training budget")
-    batches = make_batches(texts, tokenizer, args.block_size)
+    all_batches = make_batches(texts, tokenizer, args.block_size)
+    train_examples, val_examples = split_train_val(all_batches, val_split, args.seed)
     mx.random.seed(args.seed)
     randomizer = random.Random(args.seed)
-    model = EVRModel(tokenizer.vocab_size, args.hidden_size, n_layers=n_layers, n_heads=n_heads)
+
+    loaded_weights = None
     if resume:
         with np.load(args.weights, allow_pickle=False) as archive:
-            parameters = [(name, mx.array(archive[name])) for name in archive.files]
-        model.load_weights(parameters, strict=True)
+            loaded_weights = [(name, mx.array(archive[name])) for name in archive.files]
+            if ffn_hidden_size is None and "layers.0.mlp_gate.weight" in archive:
+                ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
+
+    model = EVRModel(
+        tokenizer.vocab_size, args.hidden_size,
+        n_layers=n_layers, n_heads=n_heads, ffn_hidden_size=ffn_hidden_size,
+    )
+    if loaded_weights is not None:
+        model.load_weights(loaded_weights, strict=True)
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
     value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength))
-    eval_batches = batches[:min(args.eval_batches, len(batches))]
+    eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
 
+    steps_per_epoch = max(1, math.ceil(len(train_examples) / batch_size))
+    total_steps = args.max_steps if args.max_steps else args.epochs * steps_per_epoch
+    grad_accum = getattr(args, "grad_accum", 1)
+    if not 1 <= grad_accum <= 64:
+        raise ValueError("grad_accum is outside the supported bound")
+    if warmup_steps is None:
+        warmup_steps = min(50, max(1, total_steps // 10)) if total_steps >= 10 else 0
+
+    best_val_loss = initial_loss if initial_loss is not None else float("inf")
+    best_weights = None
     step = 0
     epoch = 0
+    accum_count = 0
+    accum_loss = 0.0
+    accum_grads = None
     while (step < args.max_steps) if args.max_steps else (epoch < args.epochs):
-        randomizer.shuffle(batches)
-        for start in range(0, len(batches), batch_size):
-            batch = batches[start:start + batch_size]
-            gradient_sum = None
-            loss_sum = 0.0
-            for inputs, targets in batch:
-                loss, gradients = value_and_grad(model, inputs, targets)
-                loss_value = float(np.asarray(loss))
-                if not math.isfinite(loss_value):
-                    raise FloatingPointError("training loss became non-finite; no checkpoint was written")
-                mx.eval(loss, gradients)
-                loss_sum += loss_value
-                gradient_sum = gradients if gradient_sum is None else tree_map(
-                    lambda total, current: total + current, gradient_sum, gradients
-                )
-            loss_value = loss_sum / len(batch)
-            gradients = tree_map(lambda value: value / len(batch), gradient_sum)
-            gradients, _ = optim.clip_grad_norm(gradients, args.max_grad_norm)
-            optimizer.update(model, gradients)
+        randomizer.shuffle(train_examples)
+        for xs, ys in pack_minibatches(train_examples, batch_size):
+            loss, gradients = value_and_grad(model, xs, ys)
+            loss_value = float(np.asarray(loss))
+            if not math.isfinite(loss_value):
+                raise FloatingPointError("training loss became non-finite; no checkpoint was written")
+            mx.eval(loss, gradients)
+            accum_loss += loss_value
+            accum_grads = gradients if accum_grads is None else tree_map(
+                lambda total, current: total + current, accum_grads, gradients
+            )
+            accum_count += 1
+            if accum_count < grad_accum:
+                continue
+            optimizer.learning_rate = learning_rate_for_step(step, total_steps, args.learning_rate, warmup_steps)
+            mean_loss = accum_loss / accum_count
+            mean_grads = tree_map(lambda g: g / accum_count, accum_grads) if accum_count > 1 else accum_grads
+            mean_grads, _ = optim.clip_grad_norm(mean_grads, args.max_grad_norm)
+            optimizer.update(model, mean_grads)
             mx.eval(model.parameters(), optimizer.state)
+            accum_count = 0
+            accum_loss = 0.0
+            accum_grads = None
             step += 1
             if step % 10 == 0 or step == 1:
-                print(f"step={step} loss={loss_value:.4f} perplexity={math.exp(min(loss_value, 20)):.2f}")
+                val_loss = evaluate(model, eval_batches)
+                if val_loss < best_val_loss:
+                    best_val_loss = val_loss
+                    best_weights = [(name, np.asarray(val, dtype=np.float32)) for name, val in tree_flatten(model.parameters())]
+                print(
+                    f"step={step} lr={float(optimizer.learning_rate):.2e} "
+                    f"train_loss={mean_loss:.4f} train_ppl={math.exp(min(mean_loss, 20)):.2f} "
+                    f"val_loss={val_loss:.4f} val_ppl={math.exp(min(val_loss, 20)):.2f}"
+                )
             if args.max_steps and step >= args.max_steps:
                 break
         epoch += 1
 
+    if accum_count > 0 and (not args.max_steps or step < args.max_steps):
+        optimizer.learning_rate = learning_rate_for_step(step, total_steps, args.learning_rate, warmup_steps)
+        mean_grads = tree_map(lambda g: g / accum_count, accum_grads) if accum_count > 1 else accum_grads
+        mean_grads, _ = optim.clip_grad_norm(mean_grads, args.max_grad_norm)
+        optimizer.update(model, mean_grads)
+        mx.eval(model.parameters(), optimizer.state)
+        step += 1
+
     final_loss = evaluate(model, eval_batches)
+    if best_weights is not None and best_val_loss < final_loss and not resume:
+        model.load_weights([(name, mx.array(arr)) for name, arr in best_weights], strict=True)
+        final_loss = best_val_loss
     print(f"evaluation loss={final_loss:.4f} perplexity={math.exp(min(final_loss, 20)):.2f}")
     max_loss_increase = getattr(args, "max_loss_increase", None)
     if resume and max_loss_increase is not None and final_loss > initial_loss + max_loss_increase:
@@ -299,10 +414,14 @@ def main():
     parser.add_argument("--hidden-size", type=int, default=256)
     parser.add_argument("--n-layers", type=int, default=6)
     parser.add_argument("--n-heads", type=int, default=8)
-    parser.add_argument("--block-size", type=int, default=16)
+    parser.add_argument("--ffn-hidden-size", type=int, default=None)
+    parser.add_argument("--block-size", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=4)
+    parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=400)
+    parser.add_argument("--warmup-steps", type=int, default=None)
+    parser.add_argument("--val-split", type=float, default=0.1)
     parser.add_argument("--eval-batches", type=int, default=4)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--anchor-strength", type=float, default=1e-5)
@@ -317,9 +436,9 @@ def main():
             args.hidden_size % args.n_heads or args.block_size <= 0 or args.epochs <= 0 or
             args.eval_batches <= 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
         parser.error("hidden size, block size, epochs, and eval batches must be positive; max steps cannot be negative")
-    if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase)):
+    if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase, args.val_split)):
         parser.error("training rates must be finite")
-    if args.anchor_strength < 0 or args.learning_rate <= 0 or args.max_grad_norm <= 0 or args.max_loss_increase < 0:
+    if args.anchor_strength < 0 or args.learning_rate <= 0 or args.max_grad_norm <= 0 or args.max_loss_increase < 0 or not 0.0 <= args.val_split < 1.0:
         parser.error("training rates and gradient bound must be positive")
     try:
         train(args)

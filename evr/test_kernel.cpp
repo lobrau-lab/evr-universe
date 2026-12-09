@@ -34,6 +34,12 @@ int main(int argc, char **argv) {
         "first step");
   check(std::isfinite(entropy_a) && std::isfinite(confidence_a), "finite uncertainty");
 
+  std::vector<float> hidden(evr_hidden_size(handle));
+  check(evr_hidden_state(handle, hidden.data(), hidden.size()) == EVR_OK, "hidden state");
+  for (float v : hidden) {
+    check(std::isfinite(v), "finite hidden state");
+  }
+
   size_t state_size = 0;
   check(evr_save_state(handle, nullptr, 0, &state_size) == EVR_BUFFER_TOO_SMALL,
         "state size query");

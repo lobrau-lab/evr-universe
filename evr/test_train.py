@@ -58,7 +58,26 @@ class TrainingModelTests(unittest.TestCase):
         mx.eval(logits)
         self.assertEqual(logits.shape, (2, 64))
         self.assertTrue(np.isfinite(np.asarray(logits)).all())
-        self.assertIn("layers.5.query.weight", dict(tree_flatten(model.parameters())))
+        params = dict(tree_flatten(model.parameters()))
+        self.assertIn("layers.5.query.weight", params)
+        self.assertIn("layers.5.mlp_gate.weight", params)
+
+    def test_batched_forward_matches_unbatched_and_tracks_lr_warmup(self):
+        from evr.train import learning_rate_for_step, split_train_val
+
+        model = EVRModel(vocab_size=32, hidden_size=8, n_layers=2, n_heads=2)
+        seq = mx.array([1, 2, 3, 4], dtype=mx.int32)
+        batched = model(mx.stack([seq, seq], axis=0))
+        single = model(seq)
+        mx.eval(batched, single)
+        self.assertEqual(batched.shape, (2, 4, 32))
+        # Batched GEMM and unbatched GEMV can use different reduction orders
+        # on the CPU fallback; preserve a tight but backend-portable tolerance.
+        self.assertTrue(np.allclose(np.asarray(batched[0]), np.asarray(single), atol=1e-3, rtol=1e-5))
+        self.assertLess(learning_rate_for_step(0, 100, 1e-3, 10), 1e-3)
+        self.assertAlmostEqual(learning_rate_for_step(9, 100, 1e-3, 10), 1e-3, places=6)
+        train_ex, val_ex = split_train_val(list(range(10)), 0.2, seed=7)
+        self.assertEqual((len(train_ex), len(val_ex)), (8, 2))
 
     def test_resume_rejection_keeps_the_previous_checkpoint(self):
         with tempfile.TemporaryDirectory() as directory:

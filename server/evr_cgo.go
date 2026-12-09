@@ -12,24 +12,45 @@ import "C"
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"math"
+	mrand "math/rand"
+	"os"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"unsafe"
 )
 
 const (
-	maxPromptTokens = 4096
-	maxOutputTokens = 64
-	embeddingSize   = 16
+	maxPromptTokens     = 4096
+	defaultOutputTokens = 256
+	maxAllowedOutTokens = 2048
 )
 
 type EVRBackend struct {
 	handle    *C.EVRHandle
 	tokenizer *EVRTokenizer
 	mu        sync.Mutex
+}
+
+func defaultMaxOutputTokens() int {
+	raw := strings.TrimSpace(os.Getenv("EVR_MAX_TOKENS"))
+	if raw == "" {
+		return defaultOutputTokens
+	}
+	parsed, err := strconv.Atoi(raw)
+	if err != nil || parsed <= 0 {
+		return defaultOutputTokens
+	}
+	if parsed > maxAllowedOutTokens {
+		return maxAllowedOutTokens
+	}
+	return parsed
 }
 
 func NewEVRBackend(modelPath string) (BackendEngine, error) {
@@ -58,7 +79,19 @@ func NewEVRBackend(modelPath string) (BackendEngine, error) {
 	return &EVRBackend{handle: handle, tokenizer: tokenizer}, nil
 }
 
-func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (response string, err error) {
+func (b *EVRBackend) HiddenSize() int {
+	return int(C.evr_hidden_size(b.handle))
+}
+
+func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (string, error) {
+	return b.GenerateWithOptions(ctx, messages, GenerateOptions{
+		MaxTokens:         defaultMaxOutputTokens(),
+		Temperature:       0,
+		RepetitionPenalty: 1.0,
+	})
+}
+
+func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (response string, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	snapshot, err := b.saveState()
@@ -73,6 +106,14 @@ func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (response
 			}
 		}
 	}()
+
+	maxTokens := opts.MaxTokens
+	if maxTokens <= 0 {
+		maxTokens = defaultMaxOutputTokens()
+	}
+	if maxTokens > maxAllowedOutTokens {
+		maxTokens = maxAllowedOutTokens
+	}
 
 	tokens := make([]uint32, 0)
 	for _, message := range messages {
@@ -116,15 +157,27 @@ func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (response
 			return "", err
 		}
 	}
-	output := make([]uint32, 0, maxOutputTokens)
-	for range maxOutputTokens {
+
+	var rng *mrand.Rand
+	if opts.Temperature > 0 {
+		var seedBytes [8]byte
+		if _, err := rand.Read(seedBytes[:]); err != nil {
+			return "", err
+		}
+		rng = mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seedBytes[:]))))
+	}
+
+	seen := make(map[uint32]bool)
+	output := make([]uint32, 0, maxTokens)
+	for range maxTokens {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		next := argmax(logits)
+		next := sampleToken(logits, seen, opts, rng)
 		if next == endID {
 			break
 		}
+		seen[next] = true
 		output = append(output, next)
 		logits, err = b.step(next)
 		if err != nil {
@@ -151,6 +204,10 @@ func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]fl
 			err = restoreErr
 		}
 	}()
+	hiddenSize := int(C.evr_hidden_size(b.handle))
+	if hiddenSize <= 0 {
+		return nil, errors.New("invalid native hidden size")
+	}
 	output := make([][]float32, len(inputs))
 	for i, text := range inputs {
 		if err := ctx.Err(); err != nil {
@@ -167,17 +224,23 @@ func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]fl
 			userID, _ := b.tokenizer.EncodeSpecial("<|usr|>")
 			tokens = append(tokens, userID)
 		}
-		var logits []float32
 		for _, token := range tokens {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			logits, err = b.step(token)
-			if err != nil {
+			if _, err = b.step(token); err != nil {
 				return nil, err
 			}
 		}
-		vector := append([]float32(nil), logits[:embeddingSize]...)
+		vector := make([]float32, hiddenSize)
+		status := C.evr_hidden_state(
+			b.handle,
+			(*C.float)(unsafe.Pointer(&vector[0])),
+			C.size_t(len(vector)),
+		)
+		if status != C.EVR_OK {
+			return nil, fmt.Errorf("native hidden state failed: %d", int(status))
+		}
 		var norm float64
 		for _, value := range vector {
 			norm += float64(value * value)
@@ -247,14 +310,88 @@ func (b *EVRBackend) step(token uint32) ([]float32, error) {
 	return logits, nil
 }
 
-func argmax(values []float32) uint32 {
-	best := 0
-	for i := 1; i < len(values); i++ {
-		if values[i] > values[best] {
-			best = i
+func sampleToken(logits []float32, seen map[uint32]bool, opts GenerateOptions, rng *mrand.Rand) uint32 {
+	adjusted := make([]float64, len(logits))
+	penalty := opts.RepetitionPenalty
+	for i, v := range logits {
+		val := float64(v)
+		if penalty > 1.0 && seen[uint32(i)] {
+			if val > 0 {
+				val /= penalty
+			} else {
+				val *= penalty
+			}
+		}
+		adjusted[i] = val
+	}
+	if opts.Temperature <= 0 || rng == nil {
+		best := 0
+		for i := 1; i < len(adjusted); i++ {
+			if adjusted[i] > adjusted[best] {
+				best = i
+			}
+		}
+		return uint32(best)
+	}
+
+	type candidate struct {
+		id   int
+		prob float64
+	}
+	candidates := make([]candidate, len(adjusted))
+	maxVal := adjusted[0]
+	for _, v := range adjusted[1:] {
+		if v > maxVal {
+			maxVal = v
 		}
 	}
-	return uint32(best)
+	invTemp := 1.0 / opts.Temperature
+	var sum float64
+	for i, v := range adjusted {
+		p := math.Exp((v - maxVal) * invTemp)
+		candidates[i] = candidate{id: i, prob: p}
+		sum += p
+	}
+	if sum <= 0 || math.IsNaN(sum) {
+		return 0
+	}
+	for i := range candidates {
+		candidates[i].prob /= sum
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].prob > candidates[j].prob
+	})
+	if opts.TopK > 0 && opts.TopK < len(candidates) {
+		candidates = candidates[:opts.TopK]
+	}
+	if opts.TopP > 0 && opts.TopP < 1.0 {
+		cum := 0.0
+		cutoff := len(candidates)
+		for i, c := range candidates {
+			cum += c.prob
+			if cum >= opts.TopP {
+				cutoff = i + 1
+				break
+			}
+		}
+		candidates = candidates[:cutoff]
+	}
+	var filteredSum float64
+	for _, c := range candidates {
+		filteredSum += c.prob
+	}
+	r := rng.Float64() * filteredSum
+	acc := 0.0
+	for _, c := range candidates {
+		acc += c.prob
+		if r <= acc {
+			return uint32(c.id)
+		}
+	}
+	return uint32(candidates[len(candidates)-1].id)
 }
 
-var _ BackendEngine = (*EVRBackend)(nil)
+var (
+	_ BackendEngine   = (*EVRBackend)(nil)
+	_ SamplingBackend = (*EVRBackend)(nil)
+)

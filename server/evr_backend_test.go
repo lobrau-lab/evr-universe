@@ -60,10 +60,21 @@ func TestEVRBackendSnapshotRestoresDeterministicGeneration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(vectors) != 1 || len(vectors[0]) != embeddingSize {
-		t.Fatalf("embedding shape = %v", vectors)
+	if len(vectors) != 1 || len(vectors[0]) != backend.HiddenSize() {
+		t.Fatalf("embedding shape = %v, want hidden size %d", vectors, backend.HiddenSize())
 	}
 	if !reflect.DeepEqual(beforeEmbedding, afterEmbedding) {
 		t.Fatal("embedding request changed recurrent state")
 	}
+	sampled, err := backend.GenerateWithOptions(context.Background(), messages, GenerateOptions{
+		MaxTokens:         8,
+		Temperature:       0.8,
+		TopK:              16,
+		TopP:              0.9,
+		RepetitionPenalty: 1.15,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = sampled
 }

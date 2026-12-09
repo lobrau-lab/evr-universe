@@ -24,6 +24,7 @@ int evr_reset(EVRHandle *handle);
 int evr_save_state(EVRHandle *handle, void *output, size_t capacity,
                    size_t *written);
 int evr_load_state(EVRHandle *handle, const void *input, size_t length);
+int evr_hidden_state(const EVRHandle *handle, float *output, size_t capacity);
 int evr_metal_available(const EVRHandle *handle);
 uint32_t evr_vocab_size(const EVRHandle *handle);
 uint32_t evr_hidden_size(const EVRHandle *handle);

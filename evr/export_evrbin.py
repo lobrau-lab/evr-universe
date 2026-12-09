@@ -127,7 +127,10 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
         raise ValueError("state_size must equal n_layers * n_heads * head_size squared")
 
     tensors = []
+    ffn_hidden_size = None
     with np.load(weights_file, allow_pickle=False) as archive:
+        if "layers.0.mlp_gate.weight" in archive:
+            ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
         for name in sorted(archive.files):
             if not name or len(name.encode("ascii", errors="strict")) > 31:
                 raise ValueError(f"tensor name must be 1–31 ASCII bytes: {name!r}")
@@ -141,16 +144,21 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     if not tensors:
         raise ValueError("weights archive contains no tensors")
 
+    arch_meta = {
+        "name": "EVR",
+        "arch_version": 2 if ffn_hidden_size is not None else 1,
+        "hidden_size": hidden_size,
+        "state_size": state_size,
+        "num_layers": num_layers,
+        "num_heads": num_heads,
+        "head_size": head_size,
+    }
+    if ffn_hidden_size is not None:
+        arch_meta["ffn_hidden_size"] = ffn_hidden_size
+
     metadata = json.dumps({
         "format": "evrbin-v1",
-        "architecture": {
-            "name": "EVR",
-            "hidden_size": hidden_size,
-            "state_size": state_size,
-            "num_layers": num_layers,
-            "num_heads": num_heads,
-            "head_size": head_size,
-        },
+        "architecture": arch_meta,
         "tokenizer": tokenizer.to_dict(),
         "tensor_names": [name for name, _, _ in tensors],
     }, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")

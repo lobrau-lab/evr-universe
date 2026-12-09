@@ -36,15 +36,43 @@ kernel void evr_gemv(
     device float *output [[buffer(3)]],
     constant uint &input_size [[buffer(4)]],
     constant uint &output_size [[buffer(5)]],
+    constant uint &has_bias [[buffer(6)]],
     uint row [[thread_position_in_grid]]) {
   if (row >= output_size) {
     return;
   }
-  float value = bias[row];
+  float value = has_bias ? bias[row] : 0.0f;
+  const uint row_offset = row * input_size;
   for (uint column = 0; column < input_size; ++column) {
-    value += weights[row * input_size + column] * input[column];
+    value += weights[row_offset + column] * input[column];
   }
   output[row] = value;
+}
+
+kernel void evr_swiglu(
+    device const float *gate [[buffer(0)]],
+    device const float *up [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &size [[buffer(3)]],
+    uint index [[thread_position_in_grid]]) {
+  if (index >= size) {
+    return;
+  }
+  const float g = gate[index];
+  const float silu = g / (1.0f + exp(-g));
+  output[index] = silu * up[index];
+}
+
+kernel void evr_residual_add(
+    device const float *a [[buffer(0)]],
+    device const float *b [[buffer(1)]],
+    device float *output [[buffer(2)]],
+    constant uint &size [[buffer(3)]],
+    uint index [[thread_position_in_grid]]) {
+  if (index >= size) {
+    return;
+  }
+  output[index] = a[index] + b[index];
 }
 
 kernel void evr_outer_update(

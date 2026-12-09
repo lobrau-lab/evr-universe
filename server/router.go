@@ -32,9 +32,14 @@ type Router struct {
 }
 
 type chatRequest struct {
-	Model    string    `json:"model"`
-	Messages []Message `json:"messages"`
-	Stream   bool      `json:"stream"`
+	Model             string    `json:"model"`
+	Messages          []Message `json:"messages"`
+	Stream            bool      `json:"stream"`
+	MaxTokens         *int      `json:"max_tokens,omitempty"`
+	Temperature       *float64  `json:"temperature,omitempty"`
+	TopK              *int      `json:"top_k,omitempty"`
+	TopP              *float64  `json:"top_p,omitempty"`
+	RepetitionPenalty *float64  `json:"repetition_penalty,omitempty"`
 }
 
 type embeddingRequest struct {
@@ -142,8 +147,59 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
+	opts := GenerateOptions{
+		Temperature:       -1,
+		TopK:              40,
+		TopP:              0.95,
+		RepetitionPenalty: 1.1,
+	}
+	if input.MaxTokens != nil {
+		if *input.MaxTokens <= 0 || *input.MaxTokens > 2048 {
+			writeError(w, http.StatusBadRequest, "max_tokens out of range", "invalid_request_error")
+			return
+		}
+		opts.MaxTokens = *input.MaxTokens
+	}
+	if input.Temperature != nil {
+		if *input.Temperature < 0 || *input.Temperature > 2.0 {
+			writeError(w, http.StatusBadRequest, "temperature out of range", "invalid_request_error")
+			return
+		}
+		opts.Temperature = *input.Temperature
+	}
+	if input.TopK != nil {
+		if *input.TopK < 0 {
+			writeError(w, http.StatusBadRequest, "top_k out of range", "invalid_request_error")
+			return
+		}
+		opts.TopK = *input.TopK
+	}
+	if input.TopP != nil {
+		if *input.TopP <= 0 || *input.TopP > 1.0 {
+			writeError(w, http.StatusBadRequest, "top_p out of range", "invalid_request_error")
+			return
+		}
+		opts.TopP = *input.TopP
+	}
+	if input.RepetitionPenalty != nil {
+		if *input.RepetitionPenalty < 1.0 || *input.RepetitionPenalty > 3.0 {
+			writeError(w, http.StatusBadRequest, "repetition_penalty out of range", "invalid_request_error")
+			return
+		}
+		opts.RepetitionPenalty = *input.RepetitionPenalty
+	}
+
 	r.mu.Lock()
-	content, err := backend.Generate(req.Context(), applyInputPolicy(input.Messages))
+	var content string
+	var err error
+	if sampler, ok := backend.(SamplingBackend); ok && (input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil || input.TopP != nil || input.RepetitionPenalty != nil) {
+		if opts.Temperature < 0 {
+			opts.Temperature = 0.7
+		}
+		content, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(input.Messages), opts)
+	} else {
+		content, err = backend.Generate(req.Context(), applyInputPolicy(input.Messages))
+	}
 	r.mu.Unlock()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")

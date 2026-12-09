@@ -11,11 +11,23 @@ type Message struct {
 	Content string `json:"content"`
 }
 
+type GenerateOptions struct {
+	MaxTokens         int
+	Temperature       float64
+	TopK              int
+	TopP              float64
+	RepetitionPenalty float64
+}
+
 type BackendEngine interface {
 	Generate(context.Context, []Message) (string, error)
 	Embed(context.Context, []string) ([][]float32, error)
 	Snapshot() ([]byte, error)
 	Restore([]byte) error
+}
+
+type SamplingBackend interface {
+	GenerateWithOptions(context.Context, []Message, GenerateOptions) (string, error)
 }
 
 // EchoEngine is a deterministic placeholder; it does not execute actions.

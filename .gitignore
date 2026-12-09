@@ -31,6 +31,8 @@ evr/tokenizer.json
 evr/model.npz
 evr/*.npz
 evr/test_kernel
+server_binary
+providers.json
 *.ckpt
 *.checkpoint
 *.safetensors

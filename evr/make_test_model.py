@@ -5,9 +5,30 @@ import argparse
 import tempfile
 from pathlib import Path
 
+import numpy as np
+
 from evr.export_evrbin import export_model
 from evr.tokenizer import ByteBPETokenizer
-from evr.train import EVRModel, save_weights
+from evr.train import MLX_AVAILABLE, EVRModel, mx, save_weights
+
+
+def _write_numpy_fixture(vocab, hidden, layers, heads, ffn_hidden, weights_path):
+    rng = np.random.default_rng(7)
+    scale = np.float32(0.02)
+    weights = {
+        "embedding.weight": (rng.standard_normal((vocab, hidden)) * scale).astype(np.float32),
+        "lm_head.weight": (rng.standard_normal((vocab, hidden)) * scale).astype(np.float32),
+        "lm_head.bias": np.zeros((vocab,), dtype=np.float32),
+    }
+    for layer in range(layers):
+        prefix = f"layers.{layer}."
+        for name in ("query", "key", "value", "write_gate", "time_constant", "write_rate", "output"):
+            weights[f"{prefix}{name}.weight"] = (rng.standard_normal((hidden, hidden)) * scale).astype(np.float32)
+            weights[f"{prefix}{name}.bias"] = np.zeros((hidden,), dtype=np.float32)
+        weights[f"{prefix}mlp_gate.weight"] = (rng.standard_normal((ffn_hidden, hidden)) * scale).astype(np.float32)
+        weights[f"{prefix}mlp_up.weight"] = (rng.standard_normal((ffn_hidden, hidden)) * scale).astype(np.float32)
+        weights[f"{prefix}mlp_down.weight"] = (rng.standard_normal((hidden, ffn_hidden)) * scale).astype(np.float32)
+    np.savez(weights_path, **weights)
 
 
 def main():
@@ -20,17 +41,19 @@ def main():
     hidden = 4
     layers = 2
     heads = 2
+    ffn_hidden = 4 * hidden
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         tokenizer_path = root / "tokenizer.json"
         ByteBPETokenizer().train(["random smoke fixture", "random smoke fixture"], vocab_size=280).save(tokenizer_path)
-        import mlx.core as mx
-
         vocab = ByteBPETokenizer.load(tokenizer_path).vocab_size
-        mx.random.seed(7)
-        model = EVRModel(vocab, hidden, n_layers=layers, n_heads=heads)
         weights_path = root / "weights.npz"
-        save_weights(model, weights_path)
+        if MLX_AVAILABLE and mx is not None:
+            mx.random.seed(7)
+            model = EVRModel(vocab, hidden, n_layers=layers, n_heads=heads, ffn_hidden_size=ffn_hidden)
+            save_weights(model, weights_path)
+        else:
+            _write_numpy_fixture(vocab, hidden, layers, heads, ffn_hidden, weights_path)
         export_model(
             weights_path, tokenizer_path, args.output,
             hidden, layers * heads * (hidden // heads) ** 2,
