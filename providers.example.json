@@ -28,8 +28,10 @@
     {
       "id": "engram-threadline",
       "kind": "command",
-      "command": "/absolute/path/to/engram-threadline-adapter",
-      "args": [],
+      "command": "/opt/homebrew/bin/python3",
+      "args": [
+        "/Users/tk/projects/evr-universe/server/adapters/engram_provider.py"
+      ],
       "timeout_seconds": 300
     }
   ]

@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from evr.export_evrbin import load_evrbin
+from evr.neuroplastic import AdapterBank, MemoryStore, NeuroplasticRouter
 from evr.tokenizer import ByteBPETokenizer
 
 
@@ -64,10 +65,24 @@ def sample_next(logits, seen, temperature, top_k, top_p, rep_penalty, rng):
     return int(rng.choice(len(probs), p=probs))
 
 
+def prepare_prompt(user_text, router):
+    if router is None:
+        return user_text, {"target": "core", "domain": None}
+    decision = router.route(user_text)
+    if decision.get("target") == "memory" and decision.get("memories"):
+        lines = "\n".join(f"- {m['text']}" for m in decision["memories"])
+        return f"[Memory]\n{lines}\n\n{user_text}", decision
+    if decision.get("target") == "adapter" and decision.get("domain"):
+        return f"[Domain: {decision['domain']}]\n{user_text}", decision
+    return user_text, decision
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path("evr/model.evrbin"))
     parser.add_argument("--lib", type=Path, default=Path("evr/libevr.dylib"))
+    parser.add_argument("--state-dir", type=Path, default=Path("evr/state"))
+    parser.add_argument("--no-neuroplastic", action="store_true", help="disable SQLite memory and adapter routing")
     parser.add_argument("--prompt", type=str, default=None, help="single prompt; omit for interactive chat")
     parser.add_argument("--max-tokens", type=int, default=128)
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -85,6 +100,9 @@ def main():
     if not handle:
         raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
 
+    memory = None if args.no_neuroplastic else MemoryStore(args.state_dir / "memories.sqlite")
+    router = None if args.no_neuroplastic else NeuroplasticRouter(memory, AdapterBank(args.state_dir))
+
     vocab_size = lib.evr_vocab_size(handle)
     logits = np.zeros((vocab_size,), dtype=np.float32)
     logits_ptr = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
@@ -98,7 +116,8 @@ def main():
     )
 
     def reply(user_text):
-        tokens = tok.encode("<|usr|>") + tok.encode_untrusted_text(user_text) + tok.encode("<|eom|><|evr|>")
+        routed_text, decision = prepare_prompt(user_text, router)
+        tokens = tok.encode("<|usr|>") + tok.encode_untrusted_text(routed_text) + tok.encode("<|eom|><|evr|>")
         t0 = time.perf_counter()
         for tid in tokens:
             if lib.evr_step(handle, tid, logits_ptr, vocab_size, None, None) != 0:
@@ -116,7 +135,8 @@ def main():
         dt = max(time.perf_counter() - t0, 1e-6)
         text = tok.decode(out_ids)
         tps = (len(tokens) + len(out_ids)) / dt
-        print(f"{text}\n[{len(out_ids)} tok, {tps:.1f} tok/s]")
+        route_tag = decision["target"] + (f":{decision['domain']}" if decision.get("domain") else "")
+        print(f"{text}\n[{len(out_ids)} tok, {tps:.1f} tok/s, route={route_tag}]")
 
     try:
         if args.prompt is not None:
@@ -134,6 +154,11 @@ def main():
                 if line == "/reset":
                     lib.evr_reset(handle)
                     print("[state reset]")
+                    continue
+                if line.startswith("/remember ") and memory is not None:
+                    fact = line[len("/remember "):].strip()
+                    row_id = memory.add(fact)
+                    print(f"[remembered id={row_id}]")
                     continue
                 reply(line)
     finally:

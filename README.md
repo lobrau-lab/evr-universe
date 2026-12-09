@@ -49,6 +49,14 @@ The gateway normalizes two provider contracts:
    stdin and writes one JSON response to stdout. This is the escape hatch for
    future games, experiments, and model runtimes without an HTTP server.
 
+Engram/Threadline is supported through the included `engram_provider.py`
+bridge when `ENGRAM_BIN` and `ENGRAM_VAULT` are set. Engram's built-in Apple
+Foundation Models path remains inside the Engram process; the bridge invokes
+its local `engram ask` command and does not expose the vault through `evrd`.
+StarNet is an orchestration harness rather than a standalone inference
+endpoint, so it is not registered as a model until a dedicated authenticated
+adapter for its `/api/run` contract is defined.
+
 Copy [providers.example.json](providers.example.json), edit the endpoints and
 commands, then start the server with:
 

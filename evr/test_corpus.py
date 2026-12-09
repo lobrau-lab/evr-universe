@@ -35,6 +35,22 @@ class CorpusTests(unittest.TestCase):
         tokenizer = ByteBPETokenizer().train(synthetic_corpus(), vocab_size=4096)
         self.assertEqual(tokenizer.vocab_size, 4096)
 
+    def test_english_only_filter_and_nova_curriculum(self):
+        from evr.corpus import english_nova_curriculum, generate_corpus, is_english_only_text
+
+        self.assertTrue(is_english_only_text("def hello(): return 'world' — 100%"))
+        self.assertFalse(is_english_only_text("こんにちは世界こんにちは世界"))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "guide.md").write_text("Use claw hud for Mission Control.", encoding="utf-8")
+            (root / "jp.txt").write_text("日本語のテストテキストです。", encoding="utf-8")
+            texts = generate_corpus(source_dirs=[root], english_only=True)
+            joined = "\n".join(texts)
+            self.assertIn("claw hud", joined)
+            self.assertNotIn("日本語", joined)
+            self.assertGreater(len(english_nova_curriculum()), 5)
+
 
 if __name__ == "__main__":
     unittest.main()

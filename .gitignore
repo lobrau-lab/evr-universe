@@ -26,10 +26,15 @@ dist/
 *.exe
 *.evrbin
 evr/corpus.generated.jsonl
+evr/corpus.en.jsonl
+evr/corpus.distilled.jsonl
 evr/verified_traces.jsonl
 evr/tokenizer.json
 evr/model.npz
 evr/*.npz
+evr/*.meta.json
+evr/*.metrics.jsonl
+evr/state/
 evr/test_kernel
 server_binary
 providers.json

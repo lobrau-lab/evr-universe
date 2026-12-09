@@ -7,23 +7,39 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import numpy as np
-from evr.train import MLX_AVAILABLE
+from evr.corpus import write_corpus
+from evr.train import MLX_AVAILABLE, EVRModel, TrainingRejected, rms_norm, train
 
-if not MLX_AVAILABLE:
-    raise unittest.SkipTest("MLX/Metal unavailable")
-
-try:
+if MLX_AVAILABLE:
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
     from mlx.utils import tree_flatten
-except ImportError as error:
-    raise unittest.SkipTest(f"MLX/Metal unavailable: {error}")
-
-from evr.corpus import write_corpus
-from evr.train import EVRModel, TrainingRejected, rms_norm, train
 
 
+class BurstTrainerUnitTests(unittest.TestCase):
+    def test_profiles_dtype_and_memory_budget(self):
+        from evr.train import MODEL_PROFILES, estimated_training_bytes, iter_corpus_texts, resolve_dtype
+
+        self.assertEqual(set(MODEL_PROFILES), {"27m", "200m", "385m", "385m-en", "500m-en"})
+        self.assertEqual(MODEL_PROFILES["385m-en"]["vocab_size"], 16384)
+        self.assertEqual(MODEL_PROFILES["385m-en"]["n_layers"], 18)
+        self.assertEqual(MODEL_PROFILES["500m-en"]["vocab_size"], 16384)
+        self.assertEqual(resolve_dtype("bfloat16"), "bf16")
+        with self.assertRaises(ValueError):
+            resolve_dtype("int4")
+
+        fp32_bytes = estimated_training_bytes(16384, 768, 12, 12, 256, batch_size=2, dtype="fp32")
+        bf16_bytes = estimated_training_bytes(16384, 768, 12, 12, 256, batch_size=2, dtype="bf16")
+        self.assertLess(bf16_bytes, fp32_bytes)
+
+        with tempfile.TemporaryDirectory() as directory:
+            corpus = Path(directory) / "corpus.jsonl"
+            write_corpus(["<|usr|>hello<|evr|>world", "<|usr|>second<|evr|>ok"], corpus)
+            self.assertEqual(len(list(iter_corpus_texts(corpus))), 2)
+
+
+@unittest.skipUnless(MLX_AVAILABLE, "MLX/Metal unavailable")
 class TrainingModelTests(unittest.TestCase):
     def test_forward_returns_finite_logits_for_each_input_token(self):
         model = EVRModel(vocab_size=16, hidden_size=4)
@@ -121,6 +137,44 @@ class TrainingModelTests(unittest.TestCase):
             )
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(train(args), 3)
+
+
+    def test_burst_resume_restores_step_optimizer_and_rotates_checkpoints(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus.jsonl"
+            weights = root / "model.npz"
+            tokenizer = root / "tokenizer.json"
+            write_corpus([
+                "<|usr|>Compute 2 + 2.<|evr|>4<|verify|>PASS",
+                "<|usr|>Compute 3 + 3.<|evr|>6<|verify|>PASS",
+            ], corpus)
+            args = SimpleNamespace(
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=262,
+                hidden_size=4, n_layers=1, n_heads=1, block_size=8, batch_size=1, epochs=1,
+                max_steps=2, eval_batches=1, learning_rate=1e-3, anchor_strength=0.0,
+                max_grad_norm=1.0, seed=7, force=False, resume=False,
+                max_loss_increase=1.0, dtype="bf16", memory_budget_gb=4.0,
+                save_every=2, keep_checkpoints=1,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(train(args), 2)
+            self.assertTrue(weights.with_suffix(".opt.npz").is_file())
+            self.assertTrue(weights.with_suffix(".meta.json").is_file())
+            self.assertTrue(weights.with_suffix(".metrics.jsonl").is_file())
+            self.assertTrue((root / "model.step-000002.npz").is_file())
+
+            args.resume = True
+            args.force = True
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(train(args), 4)
+            meta = _json.loads(weights.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["step"], 4)
+            self.assertEqual(meta["dtype"], "bf16")
+            self.assertFalse((root / "model.step-000002.npz").exists())
+            self.assertTrue((root / "model.step-000004.npz").is_file())
 
 
 if __name__ == "__main__":

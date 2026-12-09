@@ -202,3 +202,32 @@ func TestAuthenticatedActionEndpointReturnsConfirmationChallenge(t *testing.T) {
 		t.Fatalf("challenge status/body = %d %s", rec.Code, rec.Body)
 	}
 }
+
+func TestNeuroplasticEnrichmentInjectsMemoryAndAdapterContext(t *testing.T) {
+	dir := t.TempDir()
+	script := filepath.Join(dir, "fake_python.sh")
+	body := "#!/bin/sh\n" +
+		"case \"$*\" in\n" +
+		"  *port*) echo '{\"target\":\"memory\",\"domain\":\"coding\",\"memories\":[{\"text\":\"evrd listens on 8080\"}]}' ;;\n" +
+		"  *bug*) echo '{\"target\":\"adapter\",\"domain\":\"coding\"}' ;;\n" +
+		"  *) echo '{\"target\":\"core\",\"domain\":null}' ;;\n" +
+		"esac\n"
+	if err := os.WriteFile(script, []byte(body), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EVR_NEUROPLASTIC_STATE", dir)
+	t.Setenv("EVR_PYTHON", script)
+
+	memMsgs := enrichWithNeuroplastic(context.Background(), []Message{{Role: "user", Content: "which port?"}})
+	if len(memMsgs) != 2 || memMsgs[0].Role != "system" || !strings.Contains(memMsgs[0].Content, "evrd listens on 8080") {
+		t.Fatalf("memory enrichment = %+v", memMsgs)
+	}
+	adMsgs := enrichWithNeuroplastic(context.Background(), []Message{{Role: "user", Content: "fix bug"}})
+	if len(adMsgs) != 2 || !strings.Contains(adMsgs[0].Content, "[Domain Adapter: coding]") {
+		t.Fatalf("adapter enrichment = %+v", adMsgs)
+	}
+	coreMsgs := enrichWithNeuroplastic(context.Background(), []Message{{Role: "user", Content: "hello"}})
+	if len(coreMsgs) != 1 {
+		t.Fatalf("core enrichment unexpectedly modified messages: %+v", coreMsgs)
+	}
+}

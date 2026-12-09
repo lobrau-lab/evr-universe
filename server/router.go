@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"strings"
 	"sync"
 	"time"
@@ -189,6 +191,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		opts.RepetitionPenalty = *input.RepetitionPenalty
 	}
 
+	enriched := enrichWithNeuroplastic(req.Context(), input.Messages)
 	r.mu.Lock()
 	var content string
 	var err error
@@ -196,9 +199,9 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		if opts.Temperature < 0 {
 			opts.Temperature = 0.7
 		}
-		content, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(input.Messages), opts)
+		content, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(enriched), opts)
 	} else {
-		content, err = backend.Generate(req.Context(), applyInputPolicy(input.Messages))
+		content, err = backend.Generate(req.Context(), applyInputPolicy(enriched))
 	}
 	r.mu.Unlock()
 	if err != nil {
@@ -450,6 +453,73 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	encoder := json.NewEncoder(w)
 	encoder.SetEscapeHTML(false)
 	_ = encoder.Encode(value)
+}
+
+func enrichWithNeuroplastic(ctx context.Context, messages []Message) []Message {
+	stateDir := strings.TrimSpace(os.Getenv("EVR_NEUROPLASTIC_STATE"))
+	if stateDir == "" {
+		return messages
+	}
+	var query string
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" && strings.TrimSpace(messages[i].Content) != "" {
+			query = messages[i].Content
+			break
+		}
+	}
+	if query == "" {
+		return messages
+	}
+	pythonBin := strings.TrimSpace(os.Getenv("EVR_PYTHON"))
+	if pythonBin == "" {
+		pythonBin = "/opt/homebrew/bin/python3"
+	}
+	callCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(callCtx, pythonBin, "-m", "evr.neuroplastic", "--state-dir", stateDir, "route", query)
+	if root := strings.TrimSpace(os.Getenv("EVR_ROOT")); root != "" {
+		cmd.Dir = root
+	}
+	out, err := cmd.Output()
+	if err != nil {
+		return messages
+	}
+	var route struct {
+		Target   string `json:"target"`
+		Domain   string `json:"domain"`
+		Memories []struct {
+			Text string `json:"text"`
+		} `json:"memories"`
+	}
+	if err := json.Unmarshal(out, &route); err != nil {
+		return messages
+	}
+	var note string
+	switch route.Target {
+	case "memory":
+		if len(route.Memories) > 0 {
+			var lines []string
+			for _, m := range route.Memories {
+				if m.Text != "" {
+					lines = append(lines, "- "+m.Text)
+				}
+			}
+			if len(lines) > 0 {
+				note = "[Verified Memory Context]\n" + strings.Join(lines, "\n")
+			}
+		}
+	case "adapter":
+		if route.Domain != "" {
+			note = "[Domain Adapter: " + route.Domain + "]"
+		}
+	}
+	if note == "" {
+		return messages
+	}
+	outMessages := make([]Message, 0, len(messages)+1)
+	outMessages = append(outMessages, Message{Role: "system", Content: note})
+	outMessages = append(outMessages, messages...)
+	return outMessages
 }
 
 func writeError(w http.ResponseWriter, status int, message, code string) {

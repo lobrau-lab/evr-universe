@@ -15,13 +15,14 @@ try:
     import mlx.core as mx
     import mlx.nn as nn
     import mlx.optimizers as optim
-    from mlx.utils import tree_flatten, tree_map
+    from mlx.utils import tree_flatten, tree_map, tree_unflatten
 except ImportError as error:
     mx = None
     nn = None
     optim = None
     tree_flatten = None
     tree_map = None
+    tree_unflatten = None
     MLX_AVAILABLE = False
     MLX_IMPORT_ERROR = error
 else:
@@ -34,6 +35,16 @@ from evr.tokenizer import ByteBPETokenizer
 MAX_CORPUS_BYTES = 256 << 20
 MAX_CORPUS_RECORDS = 200000
 MAX_RECORD_BYTES = 64 << 10
+
+MODEL_PROFILES = {
+    "27m": {"vocab_size": 8192, "hidden_size": 384, "n_layers": 8, "n_heads": 8, "ffn_hidden_size": 1536},
+    "200m": {"vocab_size": 16384, "hidden_size": 768, "n_layers": 12, "n_heads": 12, "ffn_hidden_size": 3072},
+    "385m": {"vocab_size": 32768, "hidden_size": 1024, "n_layers": 16, "n_heads": 16, "ffn_hidden_size": 4096},
+    "385m-en": {"vocab_size": 16384, "hidden_size": 1024, "n_layers": 18, "n_heads": 16, "ffn_hidden_size": 4096},
+    "500m-en": {"vocab_size": 16384, "hidden_size": 1280, "n_layers": 16, "n_heads": 16, "ffn_hidden_size": 5120},
+}
+
+_DTYPE_ALIASES = {"fp32": "fp32", "float32": "fp32", "bf16": "bf16", "bfloat16": "bf16", "fp16": "fp16", "float16": "fp16"}
 
 
 _MLXModule = nn.Module if MLX_AVAILABLE else object
@@ -113,8 +124,9 @@ class EVRModel(_MLXModule):
             token_ids = token_ids[None, :]
         batch_size, seq_len = token_ids.shape
         embedded = self.embedding(token_ids)
-        states = [mx.zeros((batch_size, self.n_heads, self.head_size, self.head_size)) for _ in self.layers]
-        previous = [mx.zeros((batch_size, self.hidden_size)) for _ in self.layers]
+        compute_dtype = embedded.dtype
+        states = [mx.zeros((batch_size, self.n_heads, self.head_size, self.head_size), dtype=compute_dtype) for _ in self.layers]
+        previous = [mx.zeros((batch_size, self.hidden_size), dtype=compute_dtype) for _ in self.layers]
         hidden_steps = []
         for index in range(seq_len):
             current = embedded[:, index, :]
@@ -134,13 +146,33 @@ class TrainingRejected(ValueError):
     """The bounded resume update exceeded its accepted loss delta."""
 
 
-def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1, ffn_hidden_size=None):
+def resolve_dtype(name):
+    key = _DTYPE_ALIASES.get((name or "fp32").strip().lower())
+    if not key:
+        raise ValueError(f"unsupported dtype {name!r}; expected fp32, bf16, or fp16")
+    return key
+
+
+def _mlx_dtype(name):
+    require_mlx()
+    key = resolve_dtype(name)
+    if key == "bf16":
+        return mx.bfloat16
+    if key == "fp16":
+        return mx.float16
+    return mx.float32
+
+
+def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1, ffn_hidden_size=None, dtype="fp32"):
+    key = resolve_dtype(dtype)
     head_size = hidden_size // n_heads
     ffn = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
     layer_params = 7 * hidden_size * hidden_size + 7 * hidden_size + 3 * hidden_size * ffn
     parameters = 2 * vocab_size * hidden_size + n_layers * layer_params
     recurrent_activations = batch_size * block_size * n_layers * n_heads * head_size * head_size
-    return parameters * 16 + recurrent_activations * 8
+    bytes_per_param = 12 if key in ("bf16", "fp16") else 16
+    act_bytes = 4 if key in ("bf16", "fp16") else 8
+    return parameters * bytes_per_param + recurrent_activations * act_bytes
 
 
 def rms_norm(values):
@@ -164,48 +196,51 @@ def learning_rate_for_step(step, total_steps, base_lr, warmup_steps):
     return base_lr * (0.1 + 0.9 * cosine)
 
 
-def load_corpus(path):
+def iter_corpus_texts(path):
     path = Path(path)
     if path.stat().st_size > MAX_CORPUS_BYTES:
-        raise ValueError("corpus exceeds the 32 MiB limit")
-    texts = []
-    for line_number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-        if line_number > MAX_CORPUS_RECORDS:
-            raise ValueError("corpus exceeds the record limit")
-        if len(line.encode("utf-8")) > MAX_RECORD_BYTES:
-            raise ValueError(f"corpus record exceeds size limit at line {line_number}")
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-            text = row["text"]
-        except (json.JSONDecodeError, KeyError, TypeError) as error:
-            raise ValueError(f"invalid corpus record at line {line_number}") from error
-        if not isinstance(text, str) or not text:
-            raise ValueError(f"empty or non-text corpus record at line {line_number}")
-        if not is_safe_text(text):
-            raise ValueError(f"privacy filter rejected corpus record at line {line_number}")
-        texts.append(text)
-    if not texts:
+        raise ValueError("corpus exceeds the size limit")
+    count = 0
+    with path.open("r", encoding="utf-8") as handle:
+        for line_number, line in enumerate(handle, 1):
+            if line_number > MAX_CORPUS_RECORDS:
+                raise ValueError("corpus exceeds the record limit")
+            if len(line.encode("utf-8")) > MAX_RECORD_BYTES:
+                raise ValueError(f"corpus record exceeds size limit at line {line_number}")
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+                text = row["text"]
+            except (json.JSONDecodeError, KeyError, TypeError) as error:
+                raise ValueError(f"invalid corpus record at line {line_number}") from error
+            if not isinstance(text, str) or not text:
+                raise ValueError(f"empty or non-text corpus record at line {line_number}")
+            if not is_safe_text(text):
+                raise ValueError(f"privacy filter rejected corpus record at line {line_number}")
+            count += 1
+            yield text
+    if count == 0:
         raise ValueError("corpus has no usable records")
-    return texts
+
+
+def load_corpus(path):
+    return list(iter_corpus_texts(path))
 
 
 def make_batches(texts, tokenizer, block_size):
     require_mlx()
-    stream = []
-    for text in texts:
-        stream.extend(tokenizer.encode(text + "<|eom|>"))
-    if len(stream) < 2:
-        raise ValueError("corpus is too short to create a next-token training batch")
     batches = []
-    for start in range(0, len(stream) - 1, block_size):
-        stop = min(start + block_size, len(stream) - 1)
-        inputs = stream[start:stop]
-        targets = stream[start + 1:stop + 1]
-        if inputs and len(inputs) == len(targets):
-            if len(inputs) == block_size or not batches:
-                batches.append((mx.array(inputs, dtype=mx.int32), mx.array(targets, dtype=mx.int32)))
+    buf = []
+    for text in texts:
+        buf.extend(tokenizer.encode(text + "<|eom|>"))
+        while len(buf) >= block_size + 1:
+            inputs = buf[:block_size]
+            targets = buf[1:block_size + 1]
+            batches.append((mx.array(inputs, dtype=mx.int32), mx.array(targets, dtype=mx.int32)))
+            buf = buf[block_size:]
+    if not batches and len(buf) >= 2:
+        batches.append((mx.array(buf[:-1], dtype=mx.int32), mx.array(buf[1:], dtype=mx.int32)))
     if not batches:
         raise ValueError("corpus is too short to create a next-token training batch")
     return batches
@@ -234,16 +269,14 @@ def pack_minibatches(examples, batch_size):
     return minibatches
 
 
-def save_weights(model, path):
-    require_mlx()
-    weights = {name: np.asarray(value, dtype=np.float32) for name, value in tree_flatten(model.parameters())}
+def _atomic_save_npz(path, arrays):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = None
     try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".weights-", delete=False) as file:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.stem}-", delete=False) as file:
             temporary = Path(file.name)
-            np.savez(file, **weights)
+            np.savez(file, **arrays)
             file.flush()
             os.fsync(file.fileno())
         os.replace(temporary, path)
@@ -252,8 +285,110 @@ def save_weights(model, path):
             temporary.unlink()
 
 
+def _atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False, mode="w", encoding="utf-8") as file:
+            temporary = Path(file.name)
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
+
+
+def save_weights(model, path):
+    require_mlx()
+    weights = {name: np.asarray(value.astype(mx.float32), dtype=np.float32) for name, value in tree_flatten(model.parameters())}
+    _atomic_save_npz(path, weights)
+
+
+def _companion_paths(weights_path):
+    p = Path(weights_path)
+    return {
+        "opt": p.with_suffix(".opt.npz"),
+        "meta": p.with_suffix(".meta.json"),
+        "best": p.with_suffix(".best.npz"),
+        "metrics": p.with_suffix(".metrics.jsonl"),
+    }
+
+
+def save_optimizer_state(optimizer, path):
+    require_mlx()
+    flat = tree_flatten(optimizer.state)
+    arrays = {}
+    for key, val in flat:
+        if isinstance(val, mx.array):
+            arrays[key] = np.asarray(val.astype(mx.float32), dtype=np.float32)
+        elif isinstance(val, (int, float)):
+            arrays[key] = np.asarray(val, dtype=np.float32)
+    if arrays:
+        _atomic_save_npz(path, arrays)
+
+
+def load_optimizer_state(optimizer, path, target_dtype=None):
+    require_mlx()
+    p = Path(path)
+    if not p.is_file():
+        return False
+    with np.load(p, allow_pickle=False) as archive:
+        pairs = []
+        for name in archive.files:
+            arr = mx.array(archive[name])
+            if target_dtype is not None and arr.ndim > 0:
+                arr = arr.astype(target_dtype)
+            pairs.append((name, arr))
+    if not pairs:
+        return False
+    try:
+        optimizer.state = tree_unflatten(pairs)
+        return True
+    except Exception:
+        return False
+
+
+def rotate_checkpoints(weights_path, model, optimizer, step, meta, keep=3):
+    p = Path(weights_path)
+    step_path = p.with_name(f"{p.stem}.step-{step:06d}{p.suffix}")
+    save_weights(model, step_path)
+    save_optimizer_state(optimizer, step_path.with_suffix(".opt.npz"))
+    _atomic_write_text(step_path.with_suffix(".meta.json"), json.dumps(meta, indent=2))
+    if keep > 0:
+        pattern = f"{p.stem}.step-*{p.suffix}"
+        existing = sorted(
+            p for p in p.parent.glob(pattern)
+            if ".opt." not in p.name and ".meta." not in p.name
+        )
+        for old in existing[:-keep]:
+            old.unlink(missing_ok=True)
+            old.with_suffix(".opt.npz").unlink(missing_ok=True)
+            old.with_suffix(".meta.json").unlink(missing_ok=True)
+
+
+def append_metric(metrics_path, record):
+    path = Path(metrics_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(record) + "\n")
+
+
+def apply_profile(args):
+    profile_name = getattr(args, "profile", None)
+    if not profile_name:
+        return
+    if profile_name not in MODEL_PROFILES:
+        raise ValueError(f"unknown profile {profile_name!r}; expected one of {sorted(MODEL_PROFILES)}")
+    for k, v in MODEL_PROFILES[profile_name].items():
+        setattr(args, k, v)
+
+
 def train(args):
     require_mlx()
+    apply_profile(args)
     resume = getattr(args, "resume", False)
     n_layers = getattr(args, "n_layers", 1)
     n_heads = getattr(args, "n_heads", 1)
@@ -261,6 +396,13 @@ def train(args):
     ffn_hidden_size = getattr(args, "ffn_hidden_size", None)
     val_split = getattr(args, "val_split", 0.1)
     warmup_steps = getattr(args, "warmup_steps", None)
+    dtype_name = resolve_dtype(getattr(args, "dtype", "fp32"))
+    memory_budget_gb = float(getattr(args, "memory_budget_gb", 8.0))
+    save_every = int(getattr(args, "save_every", 0))
+    keep_checkpoints = int(getattr(args, "keep_checkpoints", 3))
+    companion = _companion_paths(args.weights)
+    metrics_path = getattr(args, "metrics_file", None) or companion["metrics"]
+
     if (not 1 <= args.hidden_size <= 4096 or not 1 <= n_layers <= 32 or
             not 1 <= n_heads <= args.hidden_size or args.hidden_size % n_heads):
         raise ValueError("hidden size must be divisible by positive layer/head counts")
@@ -274,25 +416,33 @@ def train(args):
         raise ValueError("requested vocabulary is outside the supported bound")
     if not 1 <= batch_size <= 64:
         raise ValueError("batch size is outside the supported bound")
+    if memory_budget_gb <= 0:
+        raise ValueError("memory_budget_gb must be positive")
+
     texts = load_corpus(args.corpus)
     tokenizer = ByteBPETokenizer.load(args.tokenizer) if resume else ByteBPETokenizer().train(texts, args.vocab_size)
     if not 262 <= tokenizer.vocab_size <= 1 << 20:
         raise ValueError("tokenizer vocabulary is outside the supported bound")
-    if estimated_training_bytes(
-        tokenizer.vocab_size, args.hidden_size, n_layers, n_heads, args.block_size, batch_size, ffn_hidden_size
-    ) > 8 << 30:
-        raise ValueError("estimated model and recurrent activations exceed the 8 GiB training budget")
+    est_bytes = estimated_training_bytes(
+        tokenizer.vocab_size, args.hidden_size, n_layers, n_heads, args.block_size, batch_size, ffn_hidden_size, dtype=dtype_name
+    )
+    if est_bytes > int(memory_budget_gb * (1 << 30)):
+        raise ValueError(f"estimated memory ({est_bytes / (1 << 30):.2f} GiB) exceeds the {memory_budget_gb:.1f} GiB training budget")
+
     all_batches = make_batches(texts, tokenizer, args.block_size)
     train_examples, val_examples = split_train_val(all_batches, val_split, args.seed)
     mx.random.seed(args.seed)
     randomizer = random.Random(args.seed)
 
     loaded_weights = None
+    prev_meta = {}
     if resume:
         with np.load(args.weights, allow_pickle=False) as archive:
             loaded_weights = [(name, mx.array(archive[name])) for name in archive.files]
             if ffn_hidden_size is None and "layers.0.mlp_gate.weight" in archive:
                 ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
+        if companion["meta"].is_file():
+            prev_meta = json.loads(companion["meta"].read_text(encoding="utf-8"))
 
     model = EVRModel(
         tokenizer.vocab_size, args.hidden_size,
@@ -300,32 +450,44 @@ def train(args):
     )
     if loaded_weights is not None:
         model.load_weights(loaded_weights, strict=True)
+    compute_dtype = _mlx_dtype(dtype_name)
+    if dtype_name != "fp32":
+        model.update(tree_map(lambda p: p.astype(compute_dtype), model.parameters()))
+
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
+    if resume:
+        load_optimizer_state(optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None)
+
     value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength))
     eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
 
+    start_step = int(prev_meta.get("step", 0)) if resume else 0
     steps_per_epoch = max(1, math.ceil(len(train_examples) / batch_size))
-    total_steps = args.max_steps if args.max_steps else args.epochs * steps_per_epoch
+    burst_steps = args.max_steps if args.max_steps else args.epochs * steps_per_epoch
+    target_step = start_step + burst_steps if args.max_steps else None
+    total_steps = max(int(prev_meta.get("total_steps", 0)), target_step or (start_step + burst_steps))
     grad_accum = getattr(args, "grad_accum", 1)
     if not 1 <= grad_accum <= 64:
         raise ValueError("grad_accum is outside the supported bound")
     if warmup_steps is None:
         warmup_steps = min(50, max(1, total_steps // 10)) if total_steps >= 10 else 0
 
-    best_val_loss = initial_loss if initial_loss is not None else float("inf")
+    best_val_loss = float(prev_meta.get("best_val_loss", initial_loss if initial_loss is not None else float("inf")))
+    if resume and initial_loss is not None and not math.isfinite(best_val_loss):
+        best_val_loss = initial_loss
     best_weights = None
-    step = 0
+    step = start_step
     epoch = 0
     accum_count = 0
     accum_loss = 0.0
     accum_grads = None
-    while (step < args.max_steps) if args.max_steps else (epoch < args.epochs):
+    while (step < target_step) if target_step is not None else (epoch < args.epochs):
         randomizer.shuffle(train_examples)
         for xs, ys in pack_minibatches(train_examples, batch_size):
             loss, gradients = value_and_grad(model, xs, ys)
-            loss_value = float(np.asarray(loss))
+            loss_value = float(np.asarray(loss.astype(mx.float32)))
             if not math.isfinite(loss_value):
                 raise FloatingPointError("training loss became non-finite; no checkpoint was written")
             mx.eval(loss, gradients)
@@ -346,21 +508,47 @@ def train(args):
             accum_loss = 0.0
             accum_grads = None
             step += 1
-            if step % 10 == 0 or step == 1:
+            if step % 10 == 0 or (not resume and step == start_step + 1):
                 val_loss = evaluate(model, eval_batches)
+                train_ppl = math.exp(min(mean_loss, 20))
+                val_ppl = math.exp(min(val_loss, 20))
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    best_weights = [(name, np.asarray(val, dtype=np.float32)) for name, val in tree_flatten(model.parameters())]
+                    best_weights = [(name, np.asarray(val.astype(mx.float32), dtype=np.float32)) for name, val in tree_flatten(model.parameters())]
+                    if save_every > 0:
+                        save_weights(model, companion["best"])
+                append_metric(metrics_path, {
+                    "step": step,
+                    "lr": float(optimizer.learning_rate),
+                    "train_loss": round(mean_loss, 6),
+                    "train_ppl": round(train_ppl, 4),
+                    "val_loss": round(val_loss, 6),
+                    "val_ppl": round(val_ppl, 4),
+                    "dtype": dtype_name,
+                })
                 print(
                     f"step={step} lr={float(optimizer.learning_rate):.2e} "
-                    f"train_loss={mean_loss:.4f} train_ppl={math.exp(min(mean_loss, 20)):.2f} "
-                    f"val_loss={val_loss:.4f} val_ppl={math.exp(min(val_loss, 20)):.2f}"
+                    f"train_loss={mean_loss:.4f} train_ppl={train_ppl:.2f} "
+                    f"val_loss={val_loss:.4f} val_ppl={val_ppl:.2f}"
                 )
-            if args.max_steps and step >= args.max_steps:
+            if save_every > 0 and step % save_every == 0:
+                meta_snap = {
+                    "step": step,
+                    "total_steps": total_steps,
+                    "best_val_loss": best_val_loss,
+                    "dtype": dtype_name,
+                    "vocab_size": tokenizer.vocab_size,
+                    "hidden_size": args.hidden_size,
+                    "n_layers": n_layers,
+                    "n_heads": n_heads,
+                    "ffn_hidden_size": model.ffn_hidden_size,
+                }
+                rotate_checkpoints(args.weights, model, optimizer, step, meta_snap, keep=keep_checkpoints)
+            if target_step is not None and step >= target_step:
                 break
         epoch += 1
 
-    if accum_count > 0 and (not args.max_steps or step < args.max_steps):
+    if accum_count > 0 and (target_step is None or step < target_step):
         optimizer.learning_rate = learning_rate_for_step(step, total_steps, args.learning_rate, warmup_steps)
         mean_grads = tree_map(lambda g: g / accum_count, accum_grads) if accum_count > 1 else accum_grads
         mean_grads, _ = optim.clip_grad_norm(mean_grads, args.max_grad_norm)
@@ -370,7 +558,7 @@ def train(args):
 
     final_loss = evaluate(model, eval_batches)
     if best_weights is not None and best_val_loss < final_loss and not resume:
-        model.load_weights([(name, mx.array(arr)) for name, arr in best_weights], strict=True)
+        model.load_weights([(name, mx.array(arr, dtype=compute_dtype)) for name, arr in best_weights], strict=True)
         final_loss = best_val_loss
     print(f"evaluation loss={final_loss:.4f} perplexity={math.exp(min(final_loss, 20)):.2f}")
     max_loss_increase = getattr(args, "max_loss_increase", None)
@@ -381,25 +569,39 @@ def train(args):
     if not resume:
         tokenizer.save(args.tokenizer)
     save_weights(model, args.weights)
+    if best_weights is not None and not resume:
+        save_weights(model, companion["best"])
+    save_optimizer_state(optimizer, companion["opt"])
+    _atomic_write_text(companion["meta"], json.dumps({
+        "step": step,
+        "total_steps": total_steps,
+        "best_val_loss": best_val_loss,
+        "dtype": dtype_name,
+        "vocab_size": tokenizer.vocab_size,
+        "hidden_size": args.hidden_size,
+        "n_layers": n_layers,
+        "n_heads": n_heads,
+        "ffn_hidden_size": model.ffn_hidden_size,
+    }, indent=2))
     origin = "resumed" if resume else "random-initialized prototype"
     print(f"saved {origin} weights to {args.weights}")
     return step
 
 
 def loss_for(model, inputs, targets, anchors, anchor_strength):
-    logits = model(inputs)
+    logits = model(inputs).astype(mx.float32)
     next_token_loss = nn.losses.cross_entropy(logits, targets, reduction="mean")
     if anchor_strength <= 0:
         return next_token_loss
     current = dict(tree_flatten(model.parameters()))
-    anchor_loss = sum(mx.sum((current[name] - initial) ** 2) for name, initial in anchors.items())
+    anchor_loss = sum(mx.sum((current[name].astype(mx.float32) - initial.astype(mx.float32)) ** 2) for name, initial in anchors.items())
     return next_token_loss + anchor_strength * anchor_loss / len(anchors)
 
 
 def evaluate(model, batches):
     losses = []
     for inputs, targets in batches:
-        loss = nn.losses.cross_entropy(model(inputs), targets, reduction="mean")
+        loss = nn.losses.cross_entropy(model(inputs).astype(mx.float32), targets, reduction="mean")
         mx.eval(loss)
         losses.append(float(np.asarray(loss)))
     return sum(losses) / len(losses)
@@ -407,14 +609,18 @@ def evaluate(model, batches):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--profile", choices=sorted(MODEL_PROFILES), default=None, help="named architecture preset (27m, 200m, 385m)")
     parser.add_argument("--corpus", type=Path, default=Path("evr/corpus.generated.jsonl"))
     parser.add_argument("--tokenizer", type=Path, default=Path("evr/tokenizer.json"))
     parser.add_argument("--weights", type=Path, default=Path("evr/model.npz"))
+    parser.add_argument("--metrics-file", type=Path, default=None)
     parser.add_argument("--vocab-size", type=int, default=4096)
     parser.add_argument("--hidden-size", type=int, default=256)
     parser.add_argument("--n-layers", type=int, default=6)
     parser.add_argument("--n-heads", type=int, default=8)
     parser.add_argument("--ffn-hidden-size", type=int, default=None)
+    parser.add_argument("--dtype", choices=("fp32", "bf16", "fp16"), default="fp32")
+    parser.add_argument("--memory-budget-gb", type=float, default=8.0)
     parser.add_argument("--block-size", type=int, default=128)
     parser.add_argument("--batch-size", type=int, default=4)
     parser.add_argument("--grad-accum", type=int, default=1)
@@ -423,6 +629,8 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--val-split", type=float, default=0.1)
     parser.add_argument("--eval-batches", type=int, default=4)
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--keep-checkpoints", type=int, default=3)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
     parser.add_argument("--anchor-strength", type=float, default=1e-5)
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
@@ -431,15 +639,16 @@ def main():
     parser.add_argument("--max-loss-increase", type=float, default=0.05)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
+    apply_profile(args)
     if (not 262 <= args.vocab_size <= 1 << 20 or not 1 <= args.hidden_size <= 4096 or
             not 1 <= args.n_layers <= 32 or not 1 <= args.n_heads <= args.hidden_size or
             args.hidden_size % args.n_heads or args.block_size <= 0 or args.epochs <= 0 or
             args.eval_batches <= 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
         parser.error("hidden size, block size, epochs, and eval batches must be positive; max steps cannot be negative")
-    if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase, args.val_split)):
+    if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase, args.val_split, args.memory_budget_gb)):
         parser.error("training rates must be finite")
-    if args.anchor_strength < 0 or args.learning_rate <= 0 or args.max_grad_norm <= 0 or args.max_loss_increase < 0 or not 0.0 <= args.val_split < 1.0:
-        parser.error("training rates and gradient bound must be positive")
+    if args.anchor_strength < 0 or args.learning_rate <= 0 or args.max_grad_norm <= 0 or args.max_loss_increase < 0 or not 0.0 <= args.val_split < 1.0 or args.memory_budget_gb <= 0:
+        parser.error("training rates, memory budget, and gradient bound must be positive")
     try:
         train(args)
     except (OSError, ValueError, FloatingPointError, FileExistsError) as error:
