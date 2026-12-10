@@ -88,8 +88,8 @@ class TrainingModelTests(unittest.TestCase):
         mx.eval(batched, single)
         self.assertEqual(batched.shape, (2, 4, 32))
         # Batched GEMM and unbatched GEMV can use different reduction orders
-        # on the CPU fallback; preserve a tight but backend-portable tolerance.
-        self.assertTrue(np.allclose(np.asarray(batched[0]), np.asarray(single), atol=1e-3, rtol=1e-5))
+        # across CPU/Metal backends; preserve a tight but backend-portable tolerance.
+        self.assertTrue(np.allclose(np.asarray(batched[0]), np.asarray(single), atol=5e-3, rtol=1e-4))
         self.assertLess(learning_rate_for_step(0, 100, 1e-3, 10), 1e-3)
         self.assertAlmostEqual(learning_rate_for_step(9, 100, 1e-3, 10), 1e-3, places=6)
         train_ex, val_ex = split_train_val(list(range(10)), 0.2, seed=7)
@@ -175,6 +175,32 @@ class TrainingModelTests(unittest.TestCase):
             self.assertEqual(meta["dtype"], "bf16")
             self.assertFalse((root / "model.step-000002.npz").exists())
             self.assertTrue((root / "model.step-000004.npz").is_file())
+
+
+    def test_scale_expansion_preserves_function_and_freezes_base_weights(self):
+        from evr.train import expand_model_width
+
+        model = EVRModel(vocab_size=32, hidden_size=8, n_layers=1, n_heads=2)
+        seq = mx.array([1, 2, 3, 4], dtype=mx.int32)
+        before_logits = model(seq)
+        mx.eval(before_logits)
+
+        expand_model_width(model, 1.5)
+        self.assertEqual(model.hidden_size, 12)
+        after_logits = model(seq)
+        mx.eval(after_logits)
+        self.assertTrue(np.allclose(np.asarray(before_logits), np.asarray(after_logits), atol=1e-5))
+
+        w_old_before = np.array(model.layers[0].query.w_old)
+        value_and_grad = nn.value_and_grad(
+            model, lambda m, x, y: nn.losses.cross_entropy(m(x, tbptt_chunk=2), y, reduction="mean")
+        )
+        loss, grads = value_and_grad(model, seq, mx.array([2, 3, 4, 5], dtype=mx.int32))
+        optimizer = optim.Adam(learning_rate=1e-2)
+        optimizer.update(model, grads)
+        mx.eval(loss, model.parameters(), optimizer.state)
+        self.assertTrue(np.isfinite(float(np.asarray(loss))))
+        self.assertTrue(np.allclose(np.asarray(model.layers[0].query.w_old), w_old_before))
 
 
 if __name__ == "__main__":

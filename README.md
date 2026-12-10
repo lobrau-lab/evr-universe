@@ -1,3 +1,16 @@
+---
+license: other
+license_name: evr-attribution-commercial-1.0
+license_link: LICENSE
+language:
+  - en
+tags:
+  - evr
+  - recurrent
+  - mlx
+  - apple-silicon
+---
+
 # EVR Universe
 
 EVR Universe is a private, local-first universal inference gateway and a

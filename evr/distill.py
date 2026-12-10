@@ -150,25 +150,36 @@ def distill(
             if isinstance(text, str) and text not in seen:
                 seen.add(text)
                 records.append(text)
-    for chunk in chunks:
+    target = min(max_examples, len(chunks) + len(records))
+    print(f"starting distillation: {len(chunks)} chunks, target {target} examples via {model}", flush=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    wrote_header = False
+    for idx, chunk in enumerate(chunks, 1):
         if len(records) >= max_examples:
             break
         try:
             example = parse_example(client.complete(chunk))
         except RuntimeError as error:
-            print(f"skip teacher response: {error}")
+            print(f"[{idx}/{len(chunks)}] skip teacher response: {error}", flush=True)
             continue
         if example is None:
-            print("skip teacher response: expected a safe JSON training example")
+            print(f"[{idx}/{len(chunks)}] skip teacher response: expected a safe JSON training example", flush=True)
             continue
         text = format_example(example)
         if text not in seen:
             seen.add(text)
             records.append(text)
+            if not wrote_header:
+                output.write_text("".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in records), encoding="utf-8")
+                wrote_header = True
+            else:
+                with output.open("a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+            print(f"[{len(records)}/{target}] wrote example (chunk {idx}/{len(chunks)})", flush=True)
     if not records:
         raise RuntimeError("teacher produced no usable examples")
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text("".join(json.dumps({"text": text}, ensure_ascii=False) + "\n" for text in records), encoding="utf-8")
+    if not wrote_header:
+        output.write_text("".join(json.dumps({"text": text}, ensure_ascii=False) + "\n" for text in records), encoding="utf-8")
     print(f"wrote {len(records)} examples to {output}")
     return len(records)
 

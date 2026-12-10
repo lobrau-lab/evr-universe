@@ -56,6 +56,7 @@ class EVRLayer(_MLXModule):
         super().__init__()
         self.n_heads = n_heads
         self.head_size = hidden_size // n_heads
+        self.base_hidden_size = None
         self.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
         self.query = nn.Linear(hidden_size, hidden_size)
         self.key = nn.Linear(hidden_size, hidden_size)
@@ -68,6 +69,12 @@ class EVRLayer(_MLXModule):
         self.mlp_up = nn.Linear(hidden_size, self.ffn_hidden_size, bias=False)
         self.mlp_down = nn.Linear(self.ffn_hidden_size, hidden_size, bias=False)
 
+    def _norm(self, x):
+        if self.base_hidden_size is None:
+            return rms_norm(x)
+        b = self.base_hidden_size
+        return mx.concatenate([rms_norm(x[..., :b]), rms_norm(x[..., b:])], axis=-1)
+
     def __call__(self, value, state, previous):
         unbatched = value.ndim == 1
         if unbatched:
@@ -76,13 +83,17 @@ class EVRLayer(_MLXModule):
             previous = previous[None, :]
         batch_size = value.shape[0]
         hidden_size = self.n_heads * self.head_size
-        normalized = rms_norm(value)
+        normalized = self._norm(value)
         shape = (batch_size, self.n_heads, self.head_size)
         query = self.query(normalized).reshape(shape)
         key = self.key(normalized).reshape(shape)
         candidate = self.value(normalized).reshape(shape)
         read = mx.sum(state * query[:, :, None, :], axis=-1)
-        surprise = mx.clip(mx.mean(mx.abs(normalized - previous), axis=-1, keepdims=True), 0.0, 1.0)
+        if self.base_hidden_size is None:
+            surprise = mx.clip(mx.mean(mx.abs(normalized - previous), axis=-1, keepdims=True), 0.0, 1.0)
+        else:
+            b = self.base_hidden_size
+            surprise = mx.clip(mx.mean(mx.abs(normalized[..., :b] - previous[..., :b]), axis=-1, keepdims=True), 0.0, 1.0)
         write = mx.sigmoid(self.write_gate(normalized)).reshape(shape) * (0.1 + 0.9 * surprise[:, :, None])
         tau = nn.softplus(self.time_constant(normalized)).reshape(shape) + 0.1
         decay = mx.exp(-1.0 / tau)
@@ -95,12 +106,94 @@ class EVRLayer(_MLXModule):
         )
         recurrent_out = self.output(read.reshape((batch_size, hidden_size)))
         residual = value + recurrent_out
-        mlp_in = rms_norm(residual)
+        mlp_in = self._norm(residual)
         mlp_out = self.mlp_down(nn.silu(self.mlp_gate(mlp_in)) * self.mlp_up(mlp_in))
         out = residual + mlp_out
         if unbatched:
             return out[0], next_state[0], normalized[0]
         return out, next_state, normalized
+
+
+class SCALELinear(_MLXModule):
+    """Function-preserving width-expanded linear layer: W and W12=0 frozen, W21/W22 trainable."""
+
+    def __init__(self, base_linear, in_new: int, out_new: int):
+        require_mlx()
+        super().__init__()
+        out_old, in_old = base_linear.weight.shape
+        self.in_old = in_old
+        self.out_old = out_old
+        self.in_new = in_new
+        self.out_new = out_new
+        dtype = base_linear.weight.dtype
+        self.w_old = base_linear.weight
+        self.w12 = mx.zeros((out_old, in_new), dtype=dtype)
+        scale = 0.02
+        self.w21 = mx.random.normal((out_new, in_old), dtype=dtype) * scale if out_new > 0 else mx.zeros((0, in_old), dtype=dtype)
+        self.w22 = mx.random.normal((out_new, in_new), dtype=dtype) * scale if (out_new > 0 and in_new > 0) else mx.zeros((out_new, in_new), dtype=dtype)
+        self.has_bias = hasattr(base_linear, "bias") and base_linear.bias is not None
+        if self.has_bias:
+            self.bias_old = base_linear.bias
+            self.bias_new = mx.zeros((out_new,), dtype=dtype)
+            self.freeze(keys=["w_old", "w12", "bias_old"], recurse=False)
+        else:
+            self.freeze(keys=["w_old", "w12"], recurse=False)
+
+    def __call__(self, x):
+        x_old = x[..., :self.in_old]
+        x_new = x[..., self.in_old:]
+        y_old = x_old @ mx.stop_gradient(self.w_old).T
+        if self.in_new > 0:
+            y_old = y_old + x_new @ mx.stop_gradient(self.w12).T
+        if self.has_bias:
+            y_old = y_old + mx.stop_gradient(self.bias_old)
+        if self.out_new == 0:
+            return y_old
+        y_new = x_old @ self.w21.T
+        if self.in_new > 0:
+            y_new = y_new + x_new @ self.w22.T
+        if self.has_bias:
+            y_new = y_new + self.bias_new
+        return mx.concatenate([y_old, y_new], axis=-1)
+
+
+def expand_model_width(model: "EVRModel", expand_factor: float) -> "EVRModel":
+    """Expands EVRModel hidden/FFN widths using SCALELinear while preserving exact initial outputs."""
+    require_mlx()
+    if expand_factor <= 1.0:
+        return model
+    old_h = model.hidden_size
+    head_size = model.head_size
+    new_heads = max(model.n_heads + 1, int(math.ceil(model.n_heads * expand_factor)))
+    new_h = new_heads * head_size
+    d_h = new_h - old_h
+    old_ffn = model.ffn_hidden_size
+    new_ffn = max(old_ffn + 1, int(round(old_ffn * expand_factor)))
+    d_ffn = new_ffn - old_ffn
+
+    old_emb = model.embedding.weight
+    pad_emb = mx.zeros((old_emb.shape[0], d_h), dtype=old_emb.dtype)
+    new_emb = nn.Embedding(old_emb.shape[0], new_h)
+    new_emb.weight = mx.concatenate([old_emb, pad_emb], axis=-1)
+    model.embedding = new_emb
+
+    for layer in model.layers:
+        for attr in ("query", "key", "value", "write_gate", "time_constant", "write_rate", "output"):
+            setattr(layer, attr, SCALELinear(getattr(layer, attr), d_h, d_h))
+        layer.mlp_gate = SCALELinear(layer.mlp_gate, d_h, d_ffn)
+        layer.mlp_up = SCALELinear(layer.mlp_up, d_h, d_ffn)
+        layer.mlp_down = SCALELinear(layer.mlp_down, d_ffn, d_h)
+        layer.base_hidden_size = old_h
+        layer.n_heads = new_heads
+        layer.head_size = head_size
+        layer.ffn_hidden_size = new_ffn
+
+    model.lm_head = SCALELinear(model.lm_head, d_h, 0)
+    model.hidden_size = new_h
+    model.n_heads = new_heads
+    model.head_size = head_size
+    model.ffn_hidden_size = new_ffn
+    return model
 
 
 class EVRModel(_MLXModule):
@@ -118,7 +211,7 @@ class EVRModel(_MLXModule):
         self.layers = [EVRLayer(hidden_size, n_heads, self.ffn_hidden_size) for _ in range(n_layers)]
         self.lm_head = nn.Linear(hidden_size, vocab_size)
 
-    def encode_hidden(self, token_ids):
+    def encode_hidden(self, token_ids, tbptt_chunk: int = 0):
         unbatched = token_ids.ndim == 1
         if unbatched:
             token_ids = token_ids[None, :]
@@ -129,6 +222,9 @@ class EVRModel(_MLXModule):
         previous = [mx.zeros((batch_size, self.hidden_size), dtype=compute_dtype) for _ in self.layers]
         hidden_steps = []
         for index in range(seq_len):
+            if tbptt_chunk > 0 and index > 0 and index % tbptt_chunk == 0:
+                states = [mx.stop_gradient(s) for s in states]
+                previous = [mx.stop_gradient(p) for p in previous]
             current = embedded[:, index, :]
             for layer_index, layer in enumerate(self.layers):
                 current, states[layer_index], previous[layer_index] = layer(
@@ -138,8 +234,8 @@ class EVRModel(_MLXModule):
         hidden = mx.stack(hidden_steps, axis=1)
         return hidden[0] if unbatched else hidden
 
-    def __call__(self, token_ids):
-        return self.lm_head(self.encode_hidden(token_ids))
+    def __call__(self, token_ids, tbptt_chunk: int = 0):
+        return self.lm_head(self.encode_hidden(token_ids, tbptt_chunk=tbptt_chunk))
 
 
 class TrainingRejected(ValueError):
@@ -450,16 +546,20 @@ def train(args):
     )
     if loaded_weights is not None:
         model.load_weights(loaded_weights, strict=True)
+    expand_factor = float(getattr(args, "expand_factor", 1.0))
+    tbptt_chunk = int(getattr(args, "tbptt_chunk", 0))
+    if expand_factor > 1.0:
+        model = expand_model_width(model, expand_factor)
     compute_dtype = _mlx_dtype(dtype_name)
     if dtype_name != "fp32":
         model.update(tree_map(lambda p: p.astype(compute_dtype), model.parameters()))
 
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
-    if resume:
+    if resume and expand_factor <= 1.0:
         load_optimizer_state(optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None)
 
-    value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength))
+    value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength, tbptt_chunk=tbptt_chunk))
     eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
 
@@ -588,8 +688,8 @@ def train(args):
     return step
 
 
-def loss_for(model, inputs, targets, anchors, anchor_strength):
-    logits = model(inputs).astype(mx.float32)
+def loss_for(model, inputs, targets, anchors, anchor_strength, tbptt_chunk: int = 0):
+    logits = model(inputs, tbptt_chunk=tbptt_chunk).astype(mx.float32)
     next_token_loss = nn.losses.cross_entropy(logits, targets, reduction="mean")
     if anchor_strength <= 0:
         return next_token_loss
@@ -636,6 +736,8 @@ def main():
     parser.add_argument("--max-grad-norm", type=float, default=1.0)
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--resume", action="store_true", help="continue from an existing matching checkpoint")
+    parser.add_argument("--expand-factor", type=float, default=1.0, help="SCALE width expansion factor (>1.0 freezes old W and W12=0)")
+    parser.add_argument("--tbptt-chunk", type=int, default=0, help="truncate BPTT gradients every N tokens (0 disables)")
     parser.add_argument("--max-loss-increase", type=float, default=0.05)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
