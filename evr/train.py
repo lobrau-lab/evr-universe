@@ -2,11 +2,13 @@
 """Train a small random-initialized EVRv2 recurrent model with Apple MLX."""
 
 import argparse
+import hashlib
 import json
 import math
 import os
 import random
 import tempfile
+import uuid
 from pathlib import Path
 
 import numpy as np
@@ -193,6 +195,22 @@ def expand_model_width(model: "EVRModel", expand_factor: float) -> "EVRModel":
     model.n_heads = new_heads
     model.head_size = head_size
     model.ffn_hidden_size = new_ffn
+    return model
+
+
+def expand_model_depth(model: "EVRModel", target_layers: int) -> "EVRModel":
+    """Adds residual-preserving EVRLayer blocks (zero-init output and mlp_down) up to target_layers."""
+    require_mlx()
+    if target_layers <= model.n_layers:
+        return model
+    for _ in range(target_layers - model.n_layers):
+        layer = EVRLayer(model.hidden_size, model.n_heads, model.ffn_hidden_size)
+        layer.output.weight = mx.zeros_like(layer.output.weight)
+        if hasattr(layer.output, "bias") and layer.output.bias is not None:
+            layer.output.bias = mx.zeros_like(layer.output.bias)
+        layer.mlp_down.weight = mx.zeros_like(layer.mlp_down.weight)
+        model.layers.append(layer)
+    model.n_layers = target_layers
     return model
 
 
@@ -397,10 +415,43 @@ def _atomic_write_text(path, text):
             temporary.unlink()
 
 
+def _file_sha256(path):
+    h = hashlib.sha256()
+    with Path(path).open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def dense_weights_dict(model):
+    """Flatten model parameters, materializing any SCALELinear blocks into dense weight/bias tensors."""
+    require_mlx()
+    raw = dict(tree_flatten(model.parameters()))
+    scale_groups = {}
+    out = {}
+    scale_keys = ("w_old", "w12", "w21", "w22", "bias_old", "bias_new")
+    for name, value in raw.items():
+        arr = np.asarray(value.astype(mx.float32), dtype=np.float32)
+        prefix, sep, leaf = name.rpartition(".")
+        if sep and leaf in scale_keys:
+            scale_groups.setdefault(prefix, {})[leaf] = arr
+        else:
+            out[name] = arr
+    for prefix, parts in scale_groups.items():
+        top = np.concatenate([parts["w_old"], parts["w12"]], axis=1) if parts["w12"].shape[1] > 0 else parts["w_old"]
+        if parts["w21"].shape[0] > 0:
+            bottom = np.concatenate([parts["w21"], parts["w22"]], axis=1) if parts["w22"].shape[1] > 0 else parts["w21"]
+            out[f"{prefix}.weight"] = np.concatenate([top, bottom], axis=0)
+        else:
+            out[f"{prefix}.weight"] = top
+        if "bias_old" in parts:
+            out[f"{prefix}.bias"] = np.concatenate([parts["bias_old"], parts["bias_new"]], axis=0) if parts["bias_new"].shape[0] > 0 else parts["bias_old"]
+    return out
+
+
 def save_weights(model, path):
     require_mlx()
-    weights = {name: np.asarray(value.astype(mx.float32), dtype=np.float32) for name, value in tree_flatten(model.parameters())}
-    _atomic_save_npz(path, weights)
+    _atomic_save_npz(path, dense_weights_dict(model))
 
 
 def _companion_paths(weights_path):
@@ -499,7 +550,10 @@ def train(args):
     companion = _companion_paths(args.weights)
     metrics_path = getattr(args, "metrics_file", None) or companion["metrics"]
 
-    if (not 1 <= args.hidden_size <= 4096 or not 1 <= n_layers <= 32 or
+    target_layers = getattr(args, "target_layers", None) or n_layers
+    expand_factor = float(getattr(args, "expand_factor", 1.0))
+    tbptt_chunk = int(getattr(args, "tbptt_chunk", 0))
+    if (not 1 <= args.hidden_size <= 4096 or not 1 <= n_layers <= 48 or not 1 <= target_layers <= 48 or
             not 1 <= n_heads <= args.hidden_size or args.hidden_size % n_heads):
         raise ValueError("hidden size must be divisible by positive layer/head counts")
     if ffn_hidden_size is not None and not 1 <= ffn_hidden_size <= 16384:
@@ -519,8 +573,32 @@ def train(args):
     tokenizer = ByteBPETokenizer.load(args.tokenizer) if resume else ByteBPETokenizer().train(texts, args.vocab_size)
     if not 262 <= tokenizer.vocab_size <= 1 << 20:
         raise ValueError("tokenizer vocabulary is outside the supported bound")
+
+    loaded_weights = None
+    prev_meta = {}
+    base_hidden_size = args.hidden_size
+    base_n_layers = n_layers
+    base_n_heads = n_heads
+    base_ffn = ffn_hidden_size
+    if resume:
+        if companion["meta"].is_file():
+            prev_meta = json.loads(companion["meta"].read_text(encoding="utf-8"))
+            base_hidden_size = int(prev_meta.get("hidden_size", base_hidden_size))
+            base_n_layers = int(prev_meta.get("n_layers", base_n_layers))
+            base_n_heads = int(prev_meta.get("n_heads", base_n_heads))
+            if base_ffn is None and "ffn_hidden_size" in prev_meta:
+                base_ffn = int(prev_meta["ffn_hidden_size"])
+        with np.load(args.weights, allow_pickle=False) as archive:
+            loaded_weights = [(name, mx.array(archive[name])) for name in archive.files]
+            if base_ffn is None and "layers.0.mlp_gate.weight" in archive:
+                base_ffn = int(archive["layers.0.mlp_gate.weight"].shape[0])
+
+    eff_ffn = base_ffn if base_ffn is not None else 4 * base_hidden_size
+    target_heads = max(base_n_heads + 1, int(math.ceil(base_n_heads * expand_factor))) if expand_factor > 1.0 else base_n_heads
+    target_h = target_heads * (base_hidden_size // base_n_heads) if expand_factor > 1.0 else base_hidden_size
+    target_ffn = max(eff_ffn + 1, int(round(eff_ffn * expand_factor))) if expand_factor > 1.0 else eff_ffn
     est_bytes = estimated_training_bytes(
-        tokenizer.vocab_size, args.hidden_size, n_layers, n_heads, args.block_size, batch_size, ffn_hidden_size, dtype=dtype_name
+        tokenizer.vocab_size, target_h, max(base_n_layers, target_layers), target_heads, args.block_size, batch_size, target_ffn, dtype=dtype_name
     )
     if est_bytes > int(memory_budget_gb * (1 << 30)):
         raise ValueError(f"estimated memory ({est_bytes / (1 << 30):.2f} GiB) exceeds the {memory_budget_gb:.1f} GiB training budget")
@@ -530,34 +608,28 @@ def train(args):
     mx.random.seed(args.seed)
     randomizer = random.Random(args.seed)
 
-    loaded_weights = None
-    prev_meta = {}
-    if resume:
-        with np.load(args.weights, allow_pickle=False) as archive:
-            loaded_weights = [(name, mx.array(archive[name])) for name in archive.files]
-            if ffn_hidden_size is None and "layers.0.mlp_gate.weight" in archive:
-                ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
-        if companion["meta"].is_file():
-            prev_meta = json.loads(companion["meta"].read_text(encoding="utf-8"))
-
     model = EVRModel(
-        tokenizer.vocab_size, args.hidden_size,
-        n_layers=n_layers, n_heads=n_heads, ffn_hidden_size=ffn_hidden_size,
+        tokenizer.vocab_size, base_hidden_size,
+        n_layers=base_n_layers, n_heads=base_n_heads, ffn_hidden_size=base_ffn,
     )
     if loaded_weights is not None:
         model.load_weights(loaded_weights, strict=True)
-    expand_factor = float(getattr(args, "expand_factor", 1.0))
-    tbptt_chunk = int(getattr(args, "tbptt_chunk", 0))
     if expand_factor > 1.0:
         model = expand_model_width(model, expand_factor)
+    if target_layers > model.n_layers:
+        model = expand_model_depth(model, target_layers)
     compute_dtype = _mlx_dtype(dtype_name)
     if dtype_name != "fp32":
         model.update(tree_map(lambda p: p.astype(compute_dtype), model.parameters()))
 
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
-    if resume and expand_factor <= 1.0:
+    if resume and expand_factor <= 1.0 and model.n_layers == base_n_layers:
         load_optimizer_state(optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None)
+
+    run_id = getattr(args, "run_id", None) or prev_meta.get("run_id") or uuid.uuid4().hex[:12]
+    stage_id = getattr(args, "stage_id", None) or prev_meta.get("stage_id")
+    corpus_sha = _file_sha256(args.corpus)
 
     value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength, tbptt_chunk=tbptt_chunk))
     eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
@@ -614,11 +686,13 @@ def train(args):
                 val_ppl = math.exp(min(val_loss, 20))
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    best_weights = [(name, np.asarray(val.astype(mx.float32), dtype=np.float32)) for name, val in tree_flatten(model.parameters())]
+                    best_weights = list(dense_weights_dict(model).items())
                     if save_every > 0:
                         save_weights(model, companion["best"])
                 append_metric(metrics_path, {
                     "step": step,
+                    "run_id": run_id,
+                    "stage_id": stage_id,
                     "lr": float(optimizer.learning_rate),
                     "train_loss": round(mean_loss, 6),
                     "train_ppl": round(train_ppl, 4),
@@ -638,10 +712,13 @@ def train(args):
                     "best_val_loss": best_val_loss,
                     "dtype": dtype_name,
                     "vocab_size": tokenizer.vocab_size,
-                    "hidden_size": args.hidden_size,
-                    "n_layers": n_layers,
-                    "n_heads": n_heads,
+                    "hidden_size": model.hidden_size,
+                    "n_layers": model.n_layers,
+                    "n_heads": model.n_heads,
                     "ffn_hidden_size": model.ffn_hidden_size,
+                    "run_id": run_id,
+                    "stage_id": stage_id,
+                    "corpus_sha256": corpus_sha,
                 }
                 rotate_checkpoints(args.weights, model, optimizer, step, meta_snap, keep=keep_checkpoints)
             if target_step is not None and step >= target_step:
@@ -668,6 +745,7 @@ def train(args):
     args.weights.parent.mkdir(parents=True, exist_ok=True)
     if not resume:
         tokenizer.save(args.tokenizer)
+    tokenizer_sha = _file_sha256(args.tokenizer)
     save_weights(model, args.weights)
     if best_weights is not None and not resume:
         save_weights(model, companion["best"])
@@ -676,12 +754,18 @@ def train(args):
         "step": step,
         "total_steps": total_steps,
         "best_val_loss": best_val_loss,
+        "final_val_loss": final_loss,
         "dtype": dtype_name,
         "vocab_size": tokenizer.vocab_size,
-        "hidden_size": args.hidden_size,
-        "n_layers": n_layers,
-        "n_heads": n_heads,
+        "hidden_size": model.hidden_size,
+        "n_layers": model.n_layers,
+        "n_heads": model.n_heads,
         "ffn_hidden_size": model.ffn_hidden_size,
+        "run_id": run_id,
+        "stage_id": stage_id,
+        "parent_checkpoint": str(args.weights) if resume else None,
+        "corpus_sha256": corpus_sha,
+        "tokenizer_sha256": tokenizer_sha,
     }, indent=2))
     origin = "resumed" if resume else "random-initialized prototype"
     print(f"saved {origin} weights to {args.weights}")
@@ -737,13 +821,16 @@ def main():
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--resume", action="store_true", help="continue from an existing matching checkpoint")
     parser.add_argument("--expand-factor", type=float, default=1.0, help="SCALE width expansion factor (>1.0 freezes old W and W12=0)")
+    parser.add_argument("--target-layers", type=int, default=None, help="residual-preserving depth expansion target layers")
+    parser.add_argument("--run-id", type=str, default=None, help="lineage run identifier")
+    parser.add_argument("--stage-id", type=str, default=None, help="lineage stage identifier")
     parser.add_argument("--tbptt-chunk", type=int, default=0, help="truncate BPTT gradients every N tokens (0 disables)")
     parser.add_argument("--max-loss-increase", type=float, default=0.05)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     apply_profile(args)
     if (not 262 <= args.vocab_size <= 1 << 20 or not 1 <= args.hidden_size <= 4096 or
-            not 1 <= args.n_layers <= 32 or not 1 <= args.n_heads <= args.hidden_size or
+            not 1 <= args.n_layers <= 48 or not 1 <= args.n_heads <= args.hidden_size or
             args.hidden_size % args.n_heads or args.block_size <= 0 or args.epochs <= 0 or
             args.eval_batches <= 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
         parser.error("hidden size, block size, epochs, and eval batches must be positive; max steps cannot be negative")

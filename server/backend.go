@@ -7,8 +7,11 @@ import (
 )
 
 type Message struct {
-	Role    string `json:"role"`
-	Content string `json:"content"`
+	Role       string          `json:"role"`
+	Content    string          `json:"content"`
+	Name       string          `json:"name,omitempty"`
+	ToolCallID string          `json:"tool_call_id,omitempty"`
+	ToolCalls  json.RawMessage `json:"tool_calls,omitempty"`
 }
 
 type GenerateOptions struct {
@@ -17,6 +20,11 @@ type GenerateOptions struct {
 	TopK              int
 	TopP              float64
 	RepetitionPenalty float64
+}
+
+type ChatResult struct {
+	Content   string          `json:"content,omitempty"`
+	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
 }
 
 type BackendEngine interface {
@@ -28,6 +36,10 @@ type BackendEngine interface {
 
 type SamplingBackend interface {
 	GenerateWithOptions(context.Context, []Message, GenerateOptions) (string, error)
+}
+
+type ToolBackend interface {
+	GenerateChat(context.Context, []Message, GenerateOptions, json.RawMessage) (ChatResult, error)
 }
 
 // EchoEngine is a deterministic placeholder; it does not execute actions.

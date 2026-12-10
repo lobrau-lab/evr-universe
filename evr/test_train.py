@@ -202,6 +202,75 @@ class TrainingModelTests(unittest.TestCase):
         self.assertTrue(np.isfinite(float(np.asarray(loss))))
         self.assertTrue(np.allclose(np.asarray(model.layers[0].query.w_old), w_old_before))
 
+    def test_depth_expansion_preserves_function_and_materializes_scale_weights(self):
+        import json as _json
+        from evr.export_evrbin import export_model, load_evrbin
+        from evr.train import dense_weights_dict, expand_model_depth, expand_model_width
+
+        model = EVRModel(vocab_size=32, hidden_size=8, n_layers=1, n_heads=2)
+        seq = mx.array([1, 2, 3, 4], dtype=mx.int32)
+        before_logits = model(seq)
+        mx.eval(before_logits)
+
+        expand_model_width(model, 1.5)
+        expand_model_depth(model, 3)
+        self.assertEqual(model.n_layers, 3)
+        after_logits = model(seq)
+        mx.eval(after_logits)
+        self.assertTrue(np.allclose(np.asarray(before_logits), np.asarray(after_logits), atol=1e-5))
+
+        dense = dense_weights_dict(model)
+        self.assertIn("layers.0.query.weight", dense)
+        self.assertIn("layers.2.mlp_down.weight", dense)
+        self.assertEqual(dense["layers.0.query.weight"].shape, (12, 12))
+        self.assertEqual(dense["lm_head.weight"].shape, (32, 12))
+
+        reloaded = EVRModel(vocab_size=32, hidden_size=12, n_layers=3, n_heads=3)
+        reloaded.load_weights([(k, mx.array(v)) for k, v in dense.items()], strict=True)
+        reloaded_logits = reloaded(seq)
+        mx.eval(reloaded_logits)
+        self.assertTrue(np.allclose(np.asarray(after_logits), np.asarray(reloaded_logits), atol=1e-5))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus.jsonl"
+            weights = root / "model.npz"
+            tokenizer = root / "tokenizer.json"
+            write_corpus([
+                "<|usr|>Compute 2 + 2.<|evr|>4<|verify|>PASS",
+                "<|usr|>Compute 3 + 3.<|evr|>6<|verify|>PASS",
+            ], corpus)
+            args = SimpleNamespace(
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=262,
+                hidden_size=4, n_layers=1, n_heads=1, block_size=8, batch_size=1, epochs=1,
+                max_steps=1, eval_batches=1, learning_rate=1e-3, anchor_strength=0.0,
+                max_grad_norm=1.0, seed=7, force=False, resume=False,
+                max_loss_increase=1.0, dtype="fp32", memory_budget_gb=4.0,
+                save_every=0, keep_checkpoints=1, run_id="run-1", stage_id="stage-1",
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                train(args)
+            args.resume = True
+            args.force = True
+            args.expand_factor = 2.0
+            args.target_layers = 2
+            args.stage_id = "stage-2"
+            with contextlib.redirect_stdout(io.StringIO()):
+                train(args)
+            meta = _json.loads(weights.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["hidden_size"], 8)
+            self.assertEqual(meta["n_layers"], 2)
+            self.assertEqual(meta["n_heads"], 2)
+            self.assertEqual(meta["run_id"], "run-1")
+            self.assertEqual(meta["stage_id"], "stage-2")
+            self.assertTrue(meta["corpus_sha256"])
+            self.assertTrue(meta["tokenizer_sha256"])
+            evrbin = root / "model.evrbin"
+            export_model(weights, tokenizer, evrbin, 8, 2 * 2 * 4 * 4, 2, 2, force=True)
+            loaded = load_evrbin(evrbin)
+            self.assertEqual(loaded["header"]["hidden_size"], 8)
+            self.assertEqual(loaded["header"]["num_layers"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

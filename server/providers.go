@@ -183,26 +183,41 @@ func NewOpenAIHTTPBackend(spec ProviderSpec) (*OpenAIHTTPBackend, error) {
 }
 
 func (b *OpenAIHTTPBackend) Generate(ctx context.Context, messages []Message) (string, error) {
+	res, err := b.GenerateChat(ctx, messages, GenerateOptions{Temperature: -1}, nil)
+	return res.Content, err
+}
+
+func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage) (ChatResult, error) {
 	request := map[string]any{"model": b.model, "messages": messages, "stream": false}
+	if opts.MaxTokens > 0 {
+		request["max_tokens"] = opts.MaxTokens
+	}
+	if opts.Temperature >= 0 {
+		request["temperature"] = opts.Temperature
+	}
+	if len(tools) > 0 && string(tools) != "null" {
+		request["tools"] = tools
+	}
 	var response struct {
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content   string          `json:"content"`
+				ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
 			} `json:"message"`
 			Text string `json:"text"`
 		} `json:"choices"`
 	}
 	if err := b.postJSON(ctx, b.chatPath, request, &response); err != nil {
-		return "", err
+		return ChatResult{}, err
 	}
 	if len(response.Choices) == 0 {
-		return "", errors.New("provider returned no choices")
+		return ChatResult{}, errors.New("provider returned no choices")
 	}
 	content := response.Choices[0].Message.Content
 	if content == "" {
 		content = response.Choices[0].Text
 	}
-	return content, nil
+	return ChatResult{Content: content, ToolCalls: response.Choices[0].Message.ToolCalls}, nil
 }
 
 func (b *OpenAIHTTPBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
@@ -292,16 +307,20 @@ func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
 }
 
 type commandRequest struct {
-	Operation string    `json:"operation"`
-	Model     string    `json:"model,omitempty"`
-	Messages  []Message `json:"messages,omitempty"`
-	Inputs    []string  `json:"inputs,omitempty"`
+	Operation   string          `json:"operation"`
+	Model       string          `json:"model,omitempty"`
+	Messages    []Message       `json:"messages,omitempty"`
+	Inputs      []string        `json:"inputs,omitempty"`
+	Tools       json.RawMessage `json:"tools,omitempty"`
+	MaxTokens   int             `json:"max_tokens,omitempty"`
+	Temperature *float64        `json:"temperature,omitempty"`
 }
 
 type commandResponse struct {
-	Content   string      `json:"content,omitempty"`
-	Embedding []float32   `json:"embedding,omitempty"`
-	Data      [][]float32 `json:"data,omitempty"`
+	Content   string          `json:"content,omitempty"`
+	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+	Embedding []float32       `json:"embedding,omitempty"`
+	Data      [][]float32     `json:"data,omitempty"`
 }
 
 func (b *CommandBackend) call(ctx context.Context, request commandRequest) (commandResponse, error) {
@@ -333,6 +352,16 @@ func (b *CommandBackend) call(ctx context.Context, request commandRequest) (comm
 func (b *CommandBackend) Generate(ctx context.Context, messages []Message) (string, error) {
 	response, err := b.call(ctx, commandRequest{Operation: "chat", Messages: messages})
 	return response.Content, err
+}
+
+func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage) (ChatResult, error) {
+	req := commandRequest{Operation: "chat", Messages: messages, Tools: tools, MaxTokens: opts.MaxTokens}
+	if opts.Temperature >= 0 {
+		temp := opts.Temperature
+		req.Temperature = &temp
+	}
+	response, err := b.call(ctx, req)
+	return ChatResult{Content: response.Content, ToolCalls: response.ToolCalls}, err
 }
 
 func (b *CommandBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {

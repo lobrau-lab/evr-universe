@@ -3,6 +3,7 @@
 
 import argparse
 import ctypes
+import re
 import time
 from pathlib import Path
 
@@ -77,6 +78,27 @@ def prepare_prompt(user_text, router):
     return user_text, decision
 
 
+_CONTROL_TOKEN_RE = re.compile(r"<\|(?:sys|usr|evr|verify|act|eom|endoftext)\|>")
+
+
+def stop_token_ids(tok):
+    ids = set()
+    for marker in ("<|eom|>", "<|verify|>", "<|endoftext|>"):
+        enc = tok.encode(marker)
+        if len(enc) == 1:
+            ids.add(enc[0])
+    return ids
+
+
+def clean_generated_text(text: str) -> str:
+    if text.startswith("<|evr|>"):
+        text = text[len("<|evr|>"):]
+    for marker in ("<|eom|>", "<|verify|>", "<|endoftext|>", "<|usr|>", "<|sys|>"):
+        if marker in text:
+            text = text.split(marker, 1)[0]
+    return _CONTROL_TOKEN_RE.sub("", text).strip()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, default=Path("evr/model.evrbin"))
@@ -106,7 +128,7 @@ def main():
     vocab_size = lib.evr_vocab_size(handle)
     logits = np.zeros((vocab_size,), dtype=np.float32)
     logits_ptr = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-    eom_id = tok.encode("<|eom|>")[0]
+    stops = stop_token_ids(tok)
     rng = np.random.default_rng(args.seed)
     arch = meta["architecture"]
     print(
@@ -126,14 +148,14 @@ def main():
         seen = set()
         for _ in range(args.max_tokens):
             nxt = sample_next(logits, seen, args.temperature, args.top_k, args.top_p, args.repetition_penalty, rng)
-            if nxt == eom_id:
+            if nxt in stops:
                 break
             out_ids.append(nxt)
             seen.add(nxt)
             if lib.evr_step(handle, nxt, logits_ptr, vocab_size, None, None) != 0:
                 raise RuntimeError("evr_step failed on generation")
         dt = max(time.perf_counter() - t0, 1e-6)
-        text = tok.decode(out_ids)
+        text = clean_generated_text(tok.decode(out_ids))
         tps = (len(tokens) + len(out_ids)) / dt
         route_tag = decision["target"] + (f":{decision['domain']}" if decision.get("domain") else "")
         print(f"{text}\n[{len(out_ids)} tok, {tps:.1f} tok/s, route={route_tag}]")

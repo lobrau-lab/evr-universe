@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import http.client
 import json
 import os
 import shutil
 import sys
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Tuple
 
 
 ADAPTER_DIR = Path(__file__).resolve().parent
@@ -139,6 +140,102 @@ def collect_ollama_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
     return found
 
 
+def collect_gguf_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
+    roots = [models_dir, Path.home() / "models"]
+    for env_key in ("LLAMA_MODELS_DIR", "LMSTUDIO_MODELS_DIR", "LEMONADE_MODELS_DIR", "NOVA_MODELS_DIR"):
+        val = os.getenv(env_key, "").strip()
+        if val:
+            roots.append(Path(val).expanduser())
+    found: List[Dict[str, Any]] = []
+    seen = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for gguf in sorted(root.rglob("*.gguf")):
+            if not gguf.is_file() or gguf.parent.name.startswith("ollama--"):
+                continue
+            low = gguf.name.lower()
+            if any(tok in low for tok in ("embed", "bge-", "mmproj", "whisper", "tts")):
+                continue
+            resolved = str(gguf.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            dest = models_dir / f"llamacpp--{gguf.stem}" / gguf.name
+            if root != models_dir:
+                _place_file(gguf, dest, mode)
+            found.append({"id": f"llamacpp/{gguf.stem}", "path": dest})
+    return found
+
+
+def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
+    roots = [REPO_ROOT / "evr", models_dir]
+    evr_dir = os.getenv("EVR_MODELS_DIR", "").strip()
+    if evr_dir:
+        roots.append(Path(evr_dir).expanduser())
+    found: List[Dict[str, Any]] = []
+    seen = set()
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for evrbin in sorted(root.rglob("*.evrbin")):
+            if not evrbin.is_file():
+                continue
+            resolved = str(evrbin.resolve())
+            if resolved in seen:
+                continue
+            seen.add(resolved)
+            found.append({"id": f"evr/{evrbin.stem}", "path": evrbin})
+    return found
+
+
+LIVE_HTTP_ENDPOINTS: List[Tuple[str, str, int, str]] = [
+    ("ollama-live", "127.0.0.1", 11434, "/api/tags"),
+    ("omlx", "127.0.0.1", 8000, "/v1/models"),
+    ("llamacpp-live", "127.0.0.1", 8081, "/v1/models"),
+    ("mlx-server", "127.0.0.1", 8082, "/v1/models"),
+    ("lmstudio", "127.0.0.1", 1234, "/v1/models"),
+    ("lemonade", "127.0.0.1", 8020, "/v1/models"),
+]
+
+
+def collect_live_http_models(timeout: float = 0.25) -> List[Dict[str, Any]]:
+    """Probe live local OpenAI/Ollama servers and return provider specs."""
+    found: List[Dict[str, Any]] = []
+    for prefix, host, port, path in LIVE_HTTP_ENDPOINTS:
+        conn = None
+        try:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.request("GET", path)
+            resp = conn.getresponse()
+            if resp.status != 200:
+                continue
+            payload = json.loads(resp.read(1 << 20).decode("utf-8")) or {}
+        except Exception:
+            continue
+        finally:
+            if conn is not None:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+        if path == "/api/tags":
+            items = [str(m.get("name") or "").strip() for m in payload.get("models", []) if isinstance(m, dict)]
+        else:
+            items = [str(m.get("id") or "").strip() for m in payload.get("data", []) if isinstance(m, dict)]
+        for mid in items:
+            if not mid:
+                continue
+            found.append({
+                "id": f"{prefix}/{mid}",
+                "kind": "openai",
+                "base_url": f"http://{host}:{port}",
+                "model": mid,
+                "timeout_seconds": 300,
+            })
+    return found
+
+
 def sync_models(
     models_dir: Path,
     providers_file: Path,
@@ -146,12 +243,40 @@ def sync_models(
     mode: str = "symlink",
 ) -> Dict[str, Any]:
     models_dir.mkdir(parents=True, exist_ok=True)
+    evr_models = collect_evr_models(models_dir)
     mlx_models = collect_hf_and_mlx_models(models_dir, mode=mode)
+    gguf_models = collect_gguf_models(models_dir, mode=mode)
     ollama_models = collect_ollama_models(models_dir, mode=mode)
+    live_http_models = collect_live_http_models()
+    gguf_adapter = ADAPTER_DIR / "gguf_provider.py"
+    evr_adapter = ADAPTER_DIR / "evr_model_provider.py"
 
     providers: List[Dict[str, Any]] = []
+    seen_ids = set()
+
+    def _add(spec: Dict[str, Any]) -> None:
+        if spec["id"] not in seen_ids:
+            seen_ids.add(spec["id"])
+            providers.append(spec)
+
+    nova_adapter = PROJECTS_ROOT / "Nova-Claw" / "scripts" / "evr_provider.py"
+    if nova_adapter.is_file():
+        _add({"id": "nova-claw", "kind": "command", "command": python_bin, "args": [str(nova_adapter)], "timeout_seconds": 300})
+    engram_adapter = ADAPTER_DIR / "engram_provider.py"
+    if engram_adapter.is_file():
+        _add({"id": "engram-threadline", "kind": "command", "command": "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").is_file() else python_bin, "args": [str(engram_adapter)], "timeout_seconds": 300})
+
+    for item in evr_models:
+        _add({
+            "id": item["id"],
+            "kind": "command",
+            "command": python_bin,
+            "args": [str(evr_adapter), "--model", str(item["path"])],
+            "timeout_seconds": 300,
+        })
+
     for item in mlx_models:
-        providers.append({
+        _add({
             "id": item["id"],
             "kind": "command",
             "command": python_bin,
@@ -159,13 +284,27 @@ def sync_models(
             "timeout_seconds": 300,
         })
 
+    for item in ollama_models + gguf_models:
+        _add({
+            "id": item["id"],
+            "kind": "command",
+            "command": python_bin,
+            "args": [str(gguf_adapter), "--model", str(item["path"])],
+            "timeout_seconds": 300,
+        })
+
+    for item in live_http_models:
+        _add(item)
+
     payload = {"providers": providers}
     providers_file.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     return {
         "models_dir": str(models_dir),
         "providers_file": str(providers_file),
         "mode": mode,
+        "evr_models_registered": [m["id"] for m in evr_models],
         "mlx_models_registered": [m["id"] for m in mlx_models],
+        "gguf_models_registered": [m["id"] for m in gguf_models],
         "ollama_gguf_collected": [m["id"] for m in ollama_models],
     }
 

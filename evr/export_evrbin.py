@@ -36,7 +36,7 @@ def load_evrbin(path):
     if (magic != b"EVR\x01" or header_size != HEADER.size or flags != 0 or
             vocab_size < 262 or vocab_size > 1 << 20 or hidden_size <= 0 or hidden_size > 4096 or
             merge_count > vocab_size - 262 or tensor_count == 0 or tensor_count > 4096 or
-            layers <= 0 or layers > 32 or metadata_size > MAX_METADATA_BYTES):
+            layers <= 0 or layers > 48 or metadata_size > MAX_METADATA_BYTES):
         raise ValueError("invalid .evrbin header")
     metadata_end = header_size + metadata_size
     if metadata_end > len(data):
@@ -118,7 +118,7 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     if output_file.exists() and not force:
         raise FileExistsError(f"{output_file} exists; pass --force to replace it")
     tokenizer = ByteBPETokenizer.load(tokenizer_file)
-    if (not 0 < hidden_size <= 0xFFFFFFFF or not 1 <= num_layers <= 32 or
+    if (not 0 < hidden_size <= 0xFFFFFFFF or not 1 <= num_layers <= 48 or
             not 1 <= num_heads <= hidden_size or hidden_size % num_heads):
         raise ValueError("hidden size must be divisible by positive layer/head counts")
     head_size = hidden_size // num_heads

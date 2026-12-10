@@ -34,14 +34,15 @@ type Router struct {
 }
 
 type chatRequest struct {
-	Model             string    `json:"model"`
-	Messages          []Message `json:"messages"`
-	Stream            bool      `json:"stream"`
-	MaxTokens         *int      `json:"max_tokens,omitempty"`
-	Temperature       *float64  `json:"temperature,omitempty"`
-	TopK              *int      `json:"top_k,omitempty"`
-	TopP              *float64  `json:"top_p,omitempty"`
-	RepetitionPenalty *float64  `json:"repetition_penalty,omitempty"`
+	Model             string          `json:"model"`
+	Messages          []Message       `json:"messages"`
+	Tools             json.RawMessage `json:"tools,omitempty"`
+	Stream            bool            `json:"stream"`
+	MaxTokens         *int            `json:"max_tokens,omitempty"`
+	Temperature       *float64        `json:"temperature,omitempty"`
+	TopK              *int            `json:"top_k,omitempty"`
+	TopP              *float64        `json:"top_p,omitempty"`
+	RepetitionPenalty *float64        `json:"repetition_penalty,omitempty"`
 }
 
 type embeddingRequest struct {
@@ -194,8 +195,14 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	enriched := enrichWithNeuroplastic(req.Context(), input.Messages)
 	r.mu.Lock()
 	var content string
+	var toolCalls json.RawMessage
 	var err error
-	if sampler, ok := backend.(SamplingBackend); ok && (input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil || input.TopP != nil || input.RepetitionPenalty != nil) {
+	if tb, ok := backend.(ToolBackend); ok {
+		var res ChatResult
+		res, err = tb.GenerateChat(req.Context(), applyInputPolicy(enriched), opts, input.Tools)
+		content = res.Content
+		toolCalls = res.ToolCalls
+	} else if sampler, ok := backend.(SamplingBackend); ok && (input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil || input.TopP != nil || input.RepetitionPenalty != nil) {
 		if opts.Temperature < 0 {
 			opts.Temperature = 0.7
 		}
@@ -219,10 +226,16 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
 		return
 	}
+	finishReason := "stop"
+	if len(toolCalls) > 0 && string(toolCalls) != "null" && string(toolCalls) != "[]" {
+		finishReason = "tool_calls"
+	} else {
+		toolCalls = nil
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": input.Model,
 		"choices": []any{map[string]any{
-			"index": 0, "message": Message{Role: "assistant", Content: content}, "finish_reason": "stop",
+			"index": 0, "message": Message{Role: "assistant", Content: content, ToolCalls: toolCalls}, "finish_reason": finishReason,
 		}},
 	})
 }
