@@ -13,7 +13,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from evr.corpus import is_english_only_text, is_safe_text
+from evr.corpus import is_english_only_text, is_safe_text, iter_repo_files
 from evr.distill import TeacherClient, source_chunks
 
 ROUTES = ("chat", "code")
@@ -198,6 +198,28 @@ def _parse_route_json(raw: str) -> Optional[Dict[str, str]]:
     return {"prompt": prompt, "route": route}
 
 
+def _collect_router_chunks(sources: Sequence[Path], max_chars: int = 1800) -> List[str]:
+    chunks: List[str] = []
+    non_jsonl: List[Path] = []
+    for path in sources:
+        if path.suffix.lower() == ".jsonl" and path.is_file():
+            for raw in path.read_text(encoding="utf-8").splitlines():
+                if not raw.strip():
+                    continue
+                try:
+                    item = json.loads(raw).get("text", "")
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(item, str) and item.strip() and is_safe_text(item) and is_english_only_text(item):
+                    chunks.append(item.strip()[:max_chars])
+        else:
+            non_jsonl.append(path)
+    if non_jsonl:
+        chunks.extend(source_chunks(non_jsonl, max_chars=max_chars))
+    random.Random(7).shuffle(chunks)
+    return chunks
+
+
 def distill_routing_dataset(
     sources: Sequence[Path],
     output: Path,
@@ -208,9 +230,9 @@ def distill_routing_dataset(
     max_chars: int = 1800,
 ) -> int:
     """Use a teacher model to label (prompt, route) training pairs from local English sources."""
-    chunks = list(source_chunks(sources, max_chars=max_chars))
+    chunks = _collect_router_chunks(sources, max_chars=max_chars)
     if not chunks:
-        return 0
+        raise RuntimeError("no safe English source chunks found for routing distillation")
     client = TeacherClient(base_url=base_url, model=model, api_key=api_key)
     written = 0
     seen = set()
@@ -220,7 +242,7 @@ def distill_routing_dataset(
             if written >= max_examples:
                 break
             try:
-                raw = client.complete(f"{ROUTER_TEACHER_SYSTEM}\n\nSOURCE:\n{chunk}")
+                raw = client.complete(f"SOURCE:\n{chunk}", system=ROUTER_TEACHER_SYSTEM)
             except Exception:
                 continue
             parsed = _parse_route_json(raw)
@@ -229,6 +251,8 @@ def distill_routing_dataset(
             seen.add(parsed["prompt"])
             fh.write(json.dumps({**parsed, "provenance": "teacher_distillation"}, ensure_ascii=False) + "\n")
             written += 1
+    if written == 0:
+        raise RuntimeError(f"teacher {model!r} at {base_url} produced 0 valid routing examples")
     return written
 
 
@@ -251,7 +275,8 @@ def main() -> int:
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     dist_p = sub.add_parser("distill", help="Distill routing labels from a teacher endpoint")
-    dist_p.add_argument("--source", action="append", type=Path, required=True)
+    dist_p.add_argument("--source", action="append", type=Path, default=[])
+    dist_p.add_argument("--source-dir", action="append", type=Path, default=[])
     dist_p.add_argument("--output", type=Path, default=Path("evr/router.dataset.jsonl"))
     dist_p.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:11434/v1"))
     dist_p.add_argument("--model", required=True)
@@ -270,7 +295,12 @@ def main() -> int:
 
     args = parser.parse_args()
     if args.cmd == "distill":
-        n = distill_routing_dataset(args.source, args.output, args.base_url, args.model, args.token, args.max_examples)
+        sources = list(args.source)
+        for d in args.source_dir:
+            sources.extend(iter_repo_files(d))
+        if not sources:
+            parser.error("provide at least one --source or --source-dir")
+        n = distill_routing_dataset(sources, args.output, args.base_url, args.model, args.token, args.max_examples)
         print(json.dumps({"output": str(args.output), "written": n}, indent=2))
         return 0
     if args.cmd == "train":

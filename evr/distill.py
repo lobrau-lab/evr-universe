@@ -54,13 +54,13 @@ class TeacherClient:
         self.api_key = api_key
         self.timeout = timeout
 
-    def complete(self, source: str) -> str:
+    def complete(self, source: str, system: str = DEFAULT_SYSTEM) -> str:
         request_body = {
             "model": self.model,
             "temperature": 0.2,
             "max_tokens": 512,
             "messages": [
-                {"role": "system", "content": DEFAULT_SYSTEM},
+                {"role": "system", "content": system},
                 {"role": "user", "content": f"SOURCE EXCERPT:\n\n{source}"},
             ],
         }
