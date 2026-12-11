@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -36,6 +37,11 @@ func main() {
 		log.Printf("EVR_MODEL_PATH is unset; using deterministic placeholder backend")
 	}
 	registry := NewProviderRegistry("evr-local", backend)
+	if budgetMB := os.Getenv("EVR_RESIDENCY_BUDGET_MB"); budgetMB != "" {
+		if mb, err := strconv.Atoi(budgetMB); err == nil && mb > 0 {
+			registry.SetResidencyBudgetMB(mb)
+		}
+	}
 	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
 		if err := LoadProviderConfig(providersPath, registry); err != nil {
 			log.Fatal(err)

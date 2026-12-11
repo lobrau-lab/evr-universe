@@ -236,6 +236,22 @@ def collect_live_http_models(timeout: float = 0.25) -> List[Dict[str, Any]]:
     return found
 
 
+def _residency_mb(path) -> int:
+    """Estimate resident memory (MB) from on-disk weights + 10% overhead."""
+    p = Path(path)
+    total = 0
+    try:
+        if p.is_dir():
+            total = sum(f.stat().st_size for f in p.rglob("*.safetensors"))
+        elif p.is_file():
+            total = p.stat().st_size
+    except OSError:
+        return 0
+    if total <= 0:
+        return 0
+    return int(total * 1.10 / 1_000_000) + 64
+
+
 def sync_models(
     models_dir: Path,
     providers_file: Path,
@@ -304,6 +320,8 @@ def sync_models(
             "command": python_bin,
             "args": [str(MLX_ADAPTER), "--model", str(item["path"])],
             "timeout_seconds": 300,
+            "persistent": True,
+            "memory_mb": _residency_mb(item["path"]),
         })
 
     for item in ollama_models + gguf_models:
@@ -313,6 +331,8 @@ def sync_models(
             "command": python_bin,
             "args": [str(gguf_adapter), "--model", str(item["path"])],
             "timeout_seconds": 300,
+            "persistent": True,
+            "memory_mb": _residency_mb(item["path"]),
         })
 
     for item in live_http_models:

@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -70,4 +73,96 @@ func TestProviderRegistryListsAndSelectsModels(t *testing.T) {
 	if err := registry.SetDefault("two"); err != nil || registry.DefaultID() != "two" {
 		t.Fatalf("default model=%q err=%v", registry.DefaultID(), err)
 	}
+}
+
+const fakePersistentWorker = `
+import json, sys
+counter = 0
+if "--persistent" in sys.argv:
+    print(json.dumps({"ready": True}), flush=True)
+    for line in sys.stdin:
+        if not line.strip():
+            continue
+        counter += 1
+        print(json.dumps({"content": str(counter)}), flush=True)
+else:
+    print(json.dumps({"content": "1"}))
+`
+
+func writeFakeWorker(t *testing.T) (python, script string) {
+	t.Helper()
+	python, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 not available")
+	}
+	script = filepath.Join(t.TempDir(), "fake_worker.py")
+	if err := os.WriteFile(script, []byte(fakePersistentWorker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return python, script
+}
+
+func TestPersistentWorkerReusesProcess(t *testing.T) {
+	python, script := writeFakeWorker(t)
+	backend, err := NewCommandBackend(ProviderSpec{
+		ID: "fake", Kind: "command", Command: python,
+		Args: []string{script}, Persistent: true, MemoryMB: 10,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.stopWorkerIfIdle()
+	ctx := context.Background()
+	msgs := []Message{{Role: "user", Content: "hi"}}
+	first, err := backend.Generate(ctx, msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := backend.Generate(ctx, msgs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first != "1" || second != "2" {
+		t.Fatalf("persistent counter = %q then %q, want 1 then 2 (same process)", first, second)
+	}
+}
+
+func TestResidencyEvictsIdleWorker(t *testing.T) {
+	python, script := writeFakeWorker(t)
+	registry := NewProviderRegistry("evr-local", EchoEngine{})
+	registry.SetResidencyBudgetMB(100)
+	makeBackend := func(id string) *CommandBackend {
+		backend, err := NewCommandBackend(ProviderSpec{
+			ID: id, Kind: "command", Command: python,
+			Args: []string{script}, Persistent: true, MemoryMB: 60,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		backend.registry = registry
+		if err := registry.Register(id, "test", backend); err != nil {
+			t.Fatal(err)
+		}
+		return backend
+	}
+	a := makeBackend("a")
+	b := makeBackend("b")
+	ctx := context.Background()
+	msgs := []Message{{Role: "user", Content: "hi"}}
+
+	if got, err := a.Generate(ctx, msgs); err != nil || got != "1" {
+		t.Fatalf("a first = %q err=%v, want 1", got, err)
+	}
+	// Starting b (60MB) with a budget of 100MB must evict idle a (60MB).
+	if got, err := b.Generate(ctx, msgs); err != nil || got != "1" {
+		t.Fatalf("b first = %q err=%v, want 1", got, err)
+	}
+	// a was evicted, so its counter restarts at 1 (and its restart evicts b).
+	if got, err := a.Generate(ctx, msgs); err != nil || got != "1" {
+		t.Fatalf("a after eviction = %q err=%v, want 1 (restarted)", got, err)
+	}
+	if got, err := a.Generate(ctx, msgs); err != nil || got != "2" {
+		t.Fatalf("a second = %q err=%v, want 2 (resident again)", got, err)
+	}
+	_ = b
 }

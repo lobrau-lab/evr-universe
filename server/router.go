@@ -24,13 +24,15 @@ const maxTextBytes = 64 << 10
 const snapshotLimit = 32
 
 type Router struct {
-	registry  *ProviderRegistry
-	token     string
-	origins   map[string]bool
-	mu        sync.Mutex
-	snapshots map[string][]byte
-	order     []string
-	executor  *ActionExecutor
+	registry     *ProviderRegistry
+	token        string
+	origins      map[string]bool
+	mu           sync.Mutex // guards snapshots/order only; never held during generation
+	modelLocksMu sync.Mutex
+	modelLocks   map[string]*sync.Mutex
+	snapshots    map[string][]byte
+	order        []string
+	executor     *ActionExecutor
 }
 
 type chatRequest struct {
@@ -61,11 +63,12 @@ func NewRouterWithExecutor(backend BackendEngine, token string, allowedOrigins [
 
 func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor) http.Handler {
 	r := &Router{
-		registry:  registry,
-		token:     token,
-		origins:   make(map[string]bool, len(allowedOrigins)),
-		snapshots: make(map[string][]byte),
-		executor:  executor,
+		registry:   registry,
+		token:      token,
+		origins:    make(map[string]bool, len(allowedOrigins)),
+		modelLocks: make(map[string]*sync.Mutex),
+		snapshots:  make(map[string][]byte),
+		executor:   executor,
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -80,6 +83,28 @@ func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrig
 	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
 	mux.Handle("POST /v1/actions", r.authenticate(http.HandlerFunc(r.actions)))
 	return r.headers(r.cors(mux))
+}
+
+// lockModel serializes requests per model ID instead of globally: unrelated
+// models (and re-entrant callbacks into a different model, e.g. Nova-Claw
+// calling back into evrd) can proceed concurrently, while a stateful native
+// backend is never driven re-entrantly for the same model.
+func (r *Router) lockModel(id string) func() {
+	if id == "" {
+		id = r.registry.DefaultID()
+	}
+	r.modelLocksMu.Lock()
+	if r.modelLocks == nil {
+		r.modelLocks = make(map[string]*sync.Mutex)
+	}
+	lock, ok := r.modelLocks[id]
+	if !ok {
+		lock = &sync.Mutex{}
+		r.modelLocks[id] = lock
+	}
+	r.modelLocksMu.Unlock()
+	lock.Lock()
+	return lock.Unlock
 }
 
 func (r *Router) authenticate(next http.Handler) http.Handler {
@@ -193,7 +218,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 
 	enriched := enrichWithNeuroplastic(req.Context(), input.Messages)
-	r.mu.Lock()
+	unlockModel := r.lockModel(input.Model)
 	var content string
 	var toolCalls json.RawMessage
 	var err error
@@ -210,7 +235,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else {
 		content, err = backend.Generate(req.Context(), applyInputPolicy(enriched))
 	}
-	r.mu.Unlock()
+	unlockModel()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
 		return
@@ -322,9 +347,9 @@ func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	r.mu.Lock()
+	unlockModel := r.lockModel(input.Model)
 	vectors, err := backend.Embed(req.Context(), texts)
-	r.mu.Unlock()
+	unlockModel()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
 		return
@@ -344,25 +369,25 @@ func (r *Router) snapshot(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON request", "invalid_request_error")
 		return
 	}
-	r.mu.Lock()
 	backend, ok := r.registry.Get(r.registry.DefaultID())
 	if !ok {
-		r.mu.Unlock()
 		writeError(w, http.StatusInternalServerError, "default backend unavailable", "server_error")
 		return
 	}
+	unlockModel := r.lockModel(r.registry.DefaultID())
 	state, err := backend.Snapshot()
 	if err != nil {
-		r.mu.Unlock()
+		unlockModel()
 		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
 		return
 	}
 	id, err := requestID()
 	if err != nil {
-		r.mu.Unlock()
+		unlockModel()
 		writeError(w, http.StatusInternalServerError, "could not create snapshot ID", "server_error")
 		return
 	}
+	r.mu.Lock()
 	r.snapshots[id] = bytes.Clone(state)
 	r.order = append(r.order, id)
 	if len(r.order) > snapshotLimit {
@@ -370,6 +395,7 @@ func (r *Router) snapshot(w http.ResponseWriter, req *http.Request) {
 		r.order = r.order[1:]
 	}
 	r.mu.Unlock()
+	unlockModel()
 	writeJSON(w, http.StatusOK, map[string]string{"id": id})
 }
 
@@ -383,19 +409,19 @@ func (r *Router) rollback(w http.ResponseWriter, req *http.Request) {
 	}
 	r.mu.Lock()
 	state, ok := r.snapshots[input.SnapshotID]
+	r.mu.Unlock()
 	if !ok {
-		r.mu.Unlock()
 		writeError(w, http.StatusNotFound, "snapshot not found", "snapshot_not_found")
 		return
 	}
 	backend, ok := r.registry.Get(r.registry.DefaultID())
 	if !ok {
-		r.mu.Unlock()
 		writeError(w, http.StatusInternalServerError, "default backend unavailable", "server_error")
 		return
 	}
+	unlockModel := r.lockModel(r.registry.DefaultID())
 	err := backend.Restore(bytes.Clone(state))
-	r.mu.Unlock()
+	unlockModel()
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "snapshot could not be restored", "invalid_snapshot")
 		return

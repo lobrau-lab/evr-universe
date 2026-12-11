@@ -111,35 +111,96 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
     return tool_calls
 
 
-def _generate_mlx_lm(model_path: str, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> str:
-    from mlx_lm import generate, load
-
-    model, tokenizer = load(model_path)
-    prompt = _format_prompt(tokenizer, messages)
-    kwargs: Dict[str, Any] = {"prompt": prompt, "max_tokens": max_tokens, "verbose": False}
+def _load_model(model_path: str):
+    """Load an MLX model once; returns (kind, model, tokenizer_or_processor)."""
     try:
-        from mlx_lm.sample_utils import make_sampler
-        kwargs["sampler"] = make_sampler(temp=temp)
+        from mlx_lm import load
+
+        model, tokenizer = load(model_path)
+        return ("lm", model, tokenizer)
     except Exception:
-        pass
-    return str(generate(model, tokenizer, **kwargs)).strip()
+        from mlx_vlm import load
+
+        model, processor = load(model_path)
+        return ("vlm", model, processor)
+
+
+def _generate_loaded(loaded, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> str:
+    kind, model, tok = loaded
+    if kind == "lm":
+        from mlx_lm import generate
+
+        prompt = _format_prompt(tok, messages)
+        kwargs: Dict[str, Any] = {"prompt": prompt, "max_tokens": max_tokens, "verbose": False}
+        try:
+            from mlx_lm.sample_utils import make_sampler
+            kwargs["sampler"] = make_sampler(temp=temp)
+        except Exception:
+            pass
+        return str(generate(model, tok, **kwargs)).strip()
+    from mlx_vlm import generate
+    from mlx_vlm.prompt_utils import apply_chat_template
+
+    prompt = apply_chat_template(tok, model.config, messages, num_images=0)
+    out = generate(model, tok, prompt, max_tokens=max_tokens, temperature=temp, verbose=False)
+    return str(getattr(out, "text", out)).strip()
+
+
+def _generate_mlx_lm(model_path: str, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> str:
+    return _generate_loaded(_load_model(model_path), messages, max_tokens, temp)
 
 
 def _generate_mlx_vlm(model_path: str, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> str:
-    from mlx_vlm import generate, load
-    from mlx_vlm.prompt_utils import apply_chat_template
+    return _generate_loaded(_load_model(model_path), messages, max_tokens, temp)
 
-    model, processor = load(model_path)
-    prompt = apply_chat_template(processor, model.config, messages, num_images=0)
-    out = generate(model, processor, prompt, max_tokens=max_tokens, temperature=temp, verbose=False)
-    return str(getattr(out, "text", out)).strip()
+
+def _respond(loaded, req: Dict[str, Any], default_max_tokens: int) -> Dict[str, Any]:
+    if req.get("operation") != "chat":
+        return {"error": f"unsupported operation: {req.get('operation')}"}
+    max_tokens = int(req.get("max_tokens") or default_max_tokens)
+    temp = float(req["temperature"]) if req.get("temperature") is not None else 0.2
+    messages = _inject_tools(req.get("messages") or [], req.get("tools"))
+    raw_output = _generate_loaded(loaded, messages, max_tokens, temp)
+    cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
+    content = cleaned or raw_output.strip()
+    tool_calls = _extract_tool_calls(content)
+    resp: Dict[str, Any] = {"content": "" if tool_calls else content}
+    if tool_calls:
+        resp["tool_calls"] = tool_calls
+    return resp
 
 
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", required=True, help="Local MLX model path or HF repo ID")
     parser.add_argument("--max-tokens", type=int, default=1536)
+    parser.add_argument("--persistent", action="store_true",
+                        help="load once and serve JSON-lines requests until stdin EOF (evrd-managed worker)")
     args = parser.parse_args()
+
+    if args.persistent:
+        import contextlib
+
+        try:
+            with contextlib.redirect_stdout(sys.stderr):
+                loaded = _load_model(args.model)
+        except Exception as exc:
+            print(f"mlx load failed for {args.model}: {exc}", file=sys.stderr)
+            return 1
+        sys.stdout.write(json.dumps({"ready": True}) + "\n")
+        sys.stdout.flush()
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+                resp = _respond(loaded, req, args.max_tokens)
+            except Exception as exc:
+                resp = {"error": f"mlx generation failed: {exc}"}
+            sys.stdout.write(json.dumps(resp) + "\n")
+            sys.stdout.flush()
+        return 0
 
     try:
         req = json.loads(sys.stdin.read() or "{}")
@@ -151,25 +212,15 @@ def main() -> int:
         print(f"unsupported operation: {req.get('operation')}", file=sys.stderr)
         return 1
 
-    max_tokens = int(req.get("max_tokens") or args.max_tokens)
-    temp = float(req["temperature"]) if req.get("temperature") is not None else 0.2
-    messages = _inject_tools(req.get("messages") or [], req.get("tools"))
-
     try:
-        raw_output = _generate_mlx_lm(args.model, messages, max_tokens, temp)
-    except Exception:
-        try:
-            raw_output = _generate_mlx_vlm(args.model, messages, max_tokens, temp)
-        except Exception as exc:
-            print(f"mlx generation failed for {args.model}: {exc}", file=sys.stderr)
-            return 1
-
-    cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
-    content = cleaned or raw_output.strip()
-    tool_calls = _extract_tool_calls(content)
-    resp: Dict[str, Any] = {"content": "" if tool_calls else content}
-    if tool_calls:
-        resp["tool_calls"] = tool_calls
+        loaded = _load_model(args.model)
+        resp = _respond(loaded, req, args.max_tokens)
+    except Exception as exc:
+        print(f"mlx generation failed for {args.model}: {exc}", file=sys.stderr)
+        return 1
+    if resp.get("error"):
+        print(resp["error"], file=sys.stderr)
+        return 1
     print(json.dumps(resp))
     return 0
 

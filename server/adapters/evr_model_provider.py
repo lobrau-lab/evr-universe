@@ -56,6 +56,11 @@ def select_model_path(
     if decision.get("override"):
         _, _, rest = user_text.strip().partition(" ")
         cleaned = rest.strip() or user_text
+    if decision.get("route") not in ("chat", "code"):
+        raise ValueError(
+            f"router confidence {decision.get('confidence')} is below threshold; "
+            "prefix the prompt with /chat or /code to choose a model explicitly"
+        )
     chosen = Path(code_model if decision["route"] == "code" else chat_model)
     return chosen, cleaned, decision
 

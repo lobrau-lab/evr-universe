@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 )
 
 type testBackend struct {
@@ -229,5 +232,113 @@ func TestNeuroplasticEnrichmentInjectsMemoryAndAdapterContext(t *testing.T) {
 	coreMsgs := enrichWithNeuroplastic(context.Background(), []Message{{Role: "user", Content: "hello"}})
 	if len(coreMsgs) != 1 {
 		t.Fatalf("core enrichment unexpectedly modified messages: %+v", coreMsgs)
+	}
+}
+
+// nestedBackend simulates Nova-Claw behind evrd: while serving model "outer"
+// it calls back into the same evrd for a different model ("inner"). A single
+// global generation lock deadlocks this; per-model locks must not.
+type nestedBackend struct {
+	handler http.Handler
+}
+
+func (b *nestedBackend) Generate(_ context.Context, _ []Message) (string, error) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"inner","messages":[{"role":"user","content":"ping"}]}`))
+	req.Header.Set("Authorization", "Bearer test-secret")
+	rec := httptest.NewRecorder()
+	b.handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		return "", fmt.Errorf("inner status %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Choices []struct {
+			Message Message `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || len(resp.Choices) != 1 {
+		return "", fmt.Errorf("inner response invalid: %s", rec.Body.String())
+	}
+	return "outer+" + resp.Choices[0].Message.Content, nil
+}
+
+func (b *nestedBackend) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, fmt.Errorf("unsupported")
+}
+
+func (b *nestedBackend) Snapshot() ([]byte, error) { return nil, fmt.Errorf("unsupported") }
+func (b *nestedBackend) Restore([]byte) error      { return fmt.Errorf("unsupported") }
+
+func TestNestedDifferentModelCallDoesNotDeadlock(t *testing.T) {
+	nested := &nestedBackend{}
+	registry := NewProviderRegistry("outer", nested)
+	if err := registry.Register("inner", "test", &testBackend{}); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewRouterWithRegistry(registry, "test-secret", nil, nil)
+	nested.handler = handler
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+			`{"model":"outer","messages":[{"role":"user","content":"start"}]}`, true)
+	}()
+	select {
+	case rec := <-done:
+		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "outer+ping") {
+			t.Fatalf("nested response = %d %s, want outer+ping", rec.Code, rec.Body.String())
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("outer request deadlocked waiting for inner model callback")
+	}
+}
+
+type probeBackend struct {
+	mu  sync.Mutex
+	cur int
+	max int
+}
+
+func (b *probeBackend) Generate(_ context.Context, _ []Message) (string, error) {
+	b.mu.Lock()
+	b.cur++
+	if b.cur > b.max {
+		b.max = b.cur
+	}
+	b.mu.Unlock()
+	time.Sleep(120 * time.Millisecond)
+	b.mu.Lock()
+	b.cur--
+	b.mu.Unlock()
+	return "ok", nil
+}
+
+func (b *probeBackend) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, fmt.Errorf("unsupported")
+}
+
+func (b *probeBackend) Snapshot() ([]byte, error) { return nil, fmt.Errorf("unsupported") }
+func (b *probeBackend) Restore([]byte) error      { return fmt.Errorf("unsupported") }
+
+func TestSameModelRequestsRemainSerialized(t *testing.T) {
+	probe := &probeBackend{}
+	handler := NewRouter(probe, "test-secret", nil)
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+				`{"model":"evr-local","messages":[{"role":"user","content":"hi"}]}`, true)
+			if rec.Code != http.StatusOK {
+				t.Errorf("status = %d, body = %s", rec.Code, rec.Body.String())
+			}
+		}()
+	}
+	wg.Wait()
+	probe.mu.Lock()
+	defer probe.mu.Unlock()
+	if probe.max != 1 {
+		t.Fatalf("max concurrent same-model generations = %d, want 1", probe.max)
 	}
 }

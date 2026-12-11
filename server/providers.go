@@ -5,6 +5,7 @@ package main
 // registered without importing its SDK or embedding its model code here.
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -41,10 +43,24 @@ type ProviderSpec struct {
 	Command        string            `json:"command"`
 	Args           []string          `json:"args"`
 	TimeoutSeconds int               `json:"timeout_seconds"`
+	// Persistent keeps one adapter worker process alive per model (model
+	// loaded once, JSON-lines protocol) instead of cold-starting per request.
+	Persistent bool `json:"persistent,omitempty"`
+	// MemoryMB is the residency-manager estimate of the worker's resident
+	// memory, used for LRU eviction under the registry budget.
+	MemoryMB int `json:"memory_mb,omitempty"`
 }
 
 type providerConfig struct {
 	Providers []ProviderSpec `json:"providers"`
+}
+
+const defaultResidencyBudgetMB = 24576
+
+type residentWorker struct {
+	memoryMB int
+	lastUsed time.Time
+	stop     func() bool
 }
 
 type ProviderRegistry struct {
@@ -52,10 +68,15 @@ type ProviderRegistry struct {
 	models    map[string]BackendEngine
 	owners    map[string]string
 	defaultID string
+
+	residencyMu       sync.Mutex
+	residencyBudgetMB int
+	residents         map[string]*residentWorker
 }
 
 func NewProviderRegistry(defaultID string, defaultBackend BackendEngine) *ProviderRegistry {
-	r := &ProviderRegistry{models: make(map[string]BackendEngine), owners: make(map[string]string), defaultID: defaultID}
+	r := &ProviderRegistry{models: make(map[string]BackendEngine), owners: make(map[string]string), defaultID: defaultID,
+		residencyBudgetMB: defaultResidencyBudgetMB, residents: make(map[string]*residentWorker)}
 	if defaultBackend != nil {
 		r.Register(defaultID, "builtin", defaultBackend)
 	}
@@ -113,6 +134,74 @@ func (r *ProviderRegistry) Models() []ModelInfo {
 	return models
 }
 
+// SetResidencyBudgetMB caps total estimated resident worker memory.
+// A single worker larger than the budget is allowed to run alone.
+func (r *ProviderRegistry) SetResidencyBudgetMB(mb int) {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	r.residencyBudgetMB = mb
+}
+
+func (r *ProviderRegistry) touchResident(id string) {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	if w, ok := r.residents[id]; ok {
+		w.lastUsed = time.Now()
+	}
+}
+
+func (r *ProviderRegistry) releaseResident(id string) {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	delete(r.residents, id)
+}
+
+// reserveResident registers a worker about to start, evicting
+// least-recently-used idle workers until the new worker fits the budget
+// (when possible). Busy workers (stop reports false) are left resident.
+func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() bool) {
+	type candidate struct {
+		id       string
+		memoryMB int
+		lastUsed time.Time
+		stop     func() bool
+	}
+	r.residencyMu.Lock()
+	if r.residents == nil {
+		r.residents = make(map[string]*residentWorker)
+	}
+	if _, ok := r.residents[id]; ok {
+		r.residents[id].lastUsed = time.Now()
+		r.residencyMu.Unlock()
+		return
+	}
+	r.residents[id] = &residentWorker{memoryMB: memoryMB, lastUsed: time.Now(), stop: stop}
+	total := 0
+	var candidates []candidate
+	for residentID, w := range r.residents {
+		total += w.memoryMB
+		if residentID != id {
+			candidates = append(candidates, candidate{residentID, w.memoryMB, w.lastUsed, w.stop})
+		}
+	}
+	budget := r.residencyBudgetMB
+	r.residencyMu.Unlock()
+
+	if budget <= 0 || total <= budget {
+		return
+	}
+	sort.Slice(candidates, func(i, j int) bool { return candidates[i].lastUsed.Before(candidates[j].lastUsed) })
+	for _, c := range candidates {
+		if total <= budget {
+			break
+		}
+		if c.stop != nil && c.stop() {
+			total -= c.memoryMB
+			r.releaseResident(c.id)
+		}
+	}
+}
+
 func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 	if path == "" {
 		return nil
@@ -129,6 +218,9 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 		backend, err := NewProviderBackend(spec)
 		if err != nil {
 			return fmt.Errorf("provider %q: %w", spec.ID, err)
+		}
+		if cb, ok := backend.(*CommandBackend); ok {
+			cb.registry = registry
 		}
 		if err := registry.Register(spec.ID, spec.ID, backend); err != nil {
 			return err
@@ -289,10 +381,44 @@ func (b *OpenAIHTTPBackend) Restore([]byte) error {
 	return errors.New("HTTP providers do not expose snapshots")
 }
 
+type commandWorker struct {
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	scanner *bufio.Scanner
+}
+
+func (w *commandWorker) readLine(ctx context.Context) (string, error) {
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		if w.scanner.Scan() {
+			ch <- result{line: w.scanner.Text()}
+		} else {
+			ch <- result{err: io.EOF}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case r := <-ch:
+		return r.line, r.err
+	}
+}
+
 type CommandBackend struct {
-	command string
-	args    []string
-	timeout time.Duration
+	command    string
+	args       []string
+	timeout    time.Duration
+	persistent bool
+	memoryMB   int
+	specID     string
+	registry   *ProviderRegistry
+
+	workerMu sync.Mutex // serializes worker lifecycle and requests
+	worker   *commandWorker
 }
 
 func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
@@ -303,7 +429,12 @@ func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
 	if spec.TimeoutSeconds > 0 {
 		timeout = time.Duration(spec.TimeoutSeconds) * time.Second
 	}
-	return &CommandBackend{command: spec.Command, args: append([]string(nil), spec.Args...), timeout: timeout}, nil
+	args := append([]string(nil), spec.Args...)
+	if spec.Persistent {
+		args = append(args, "--persistent")
+	}
+	return &CommandBackend{command: spec.Command, args: args, timeout: timeout,
+		persistent: spec.Persistent, memoryMB: spec.MemoryMB, specID: spec.ID}, nil
 }
 
 type commandRequest struct {
@@ -321,9 +452,131 @@ type commandResponse struct {
 	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
 	Embedding []float32       `json:"embedding,omitempty"`
 	Data      [][]float32     `json:"data,omitempty"`
+	Error     string          `json:"error,omitempty"`
+}
+
+func (b *CommandBackend) killWorkerLocked() {
+	if b.worker == nil {
+		return
+	}
+	if b.worker.stdin != nil {
+		b.worker.stdin.Close()
+	}
+	if b.worker.cmd != nil && b.worker.cmd.Process != nil {
+		b.worker.cmd.Process.Kill()
+		b.worker.cmd.Wait()
+	}
+	b.worker = nil
+	if b.registry != nil {
+		b.registry.releaseResident(b.specID)
+	}
+}
+
+// stopWorkerIfIdle is the residency manager's eviction hook: it only stops
+// the worker when no request is in flight (workerMu is held per request).
+func (b *CommandBackend) stopWorkerIfIdle() bool {
+	if !b.workerMu.TryLock() {
+		return false
+	}
+	defer b.workerMu.Unlock()
+	b.killWorkerLocked()
+	return true
+}
+
+func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
+	if b.worker != nil {
+		return nil
+	}
+	if b.registry != nil {
+		b.registry.reserveResident(b.specID, b.memoryMB, b.stopWorkerIfIdle)
+	}
+	cmd := exec.Command(b.command, b.args...)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	cmd.Stderr = os.Stderr
+	if err := cmd.Start(); err != nil {
+		if b.registry != nil {
+			b.registry.releaseResident(b.specID)
+		}
+		return fmt.Errorf("start persistent worker: %w", err)
+	}
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64<<10), maxProviderResponseBytes+1)
+	b.worker = &commandWorker{cmd: cmd, stdin: stdin, scanner: scanner}
+	line, err := b.worker.readLine(ctx)
+	if err != nil {
+		b.killWorkerLocked()
+		return fmt.Errorf("persistent worker startup: %w", err)
+	}
+	if !strings.Contains(line, `"ready"`) {
+		b.killWorkerLocked()
+		return fmt.Errorf("persistent worker startup: unexpected greeting %q", line)
+	}
+	return nil
+}
+
+func (b *CommandBackend) callPersistent(ctx context.Context, request commandRequest) (commandResponse, error) {
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+	body, err := json.Marshal(request)
+	if err != nil {
+		return commandResponse{}, err
+	}
+	body = append(body, '\n')
+	b.workerMu.Lock()
+	defer b.workerMu.Unlock()
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if b.worker == nil {
+			if err := b.startWorkerLocked(ctx); err != nil {
+				return commandResponse{}, err
+			}
+		}
+		worker := b.worker
+		if _, err := worker.stdin.Write(body); err != nil {
+			lastErr = err
+			b.killWorkerLocked()
+			continue
+		}
+		line, err := worker.readLine(ctx)
+		if err != nil {
+			lastErr = err
+			b.killWorkerLocked()
+			if ctx.Err() != nil {
+				return commandResponse{}, ctx.Err()
+			}
+			continue
+		}
+		if len(line) > maxProviderResponseBytes {
+			b.killWorkerLocked()
+			return commandResponse{}, errors.New("provider worker response exceeded size limit")
+		}
+		var response commandResponse
+		if err := json.Unmarshal([]byte(line), &response); err != nil {
+			b.killWorkerLocked()
+			return commandResponse{}, fmt.Errorf("decode provider worker response: %w", err)
+		}
+		if response.Error != "" {
+			return commandResponse{}, fmt.Errorf("provider worker: %s", response.Error)
+		}
+		if b.registry != nil {
+			b.registry.touchResident(b.specID)
+		}
+		return response, nil
+	}
+	return commandResponse{}, fmt.Errorf("provider worker request: %w", lastErr)
 }
 
 func (b *CommandBackend) call(ctx context.Context, request commandRequest) (commandResponse, error) {
+	if b.persistent {
+		return b.callPersistent(ctx, request)
+	}
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
 	body, err := json.Marshal(request)
