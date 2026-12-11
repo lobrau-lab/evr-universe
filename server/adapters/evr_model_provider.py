@@ -18,6 +18,7 @@ if str(EVR_ROOT) not in sys.path:
 from evr.chat import clean_generated_text, load_lib, prepare_prompt, sample_next, stop_token_ids
 from evr.export_evrbin import load_evrbin
 from evr.neuroplastic import AdapterBank, MemoryStore, NeuroplasticRouter
+from evr.router import EVRRouteClassifier
 from evr.tokenizer import ByteBPETokenizer
 
 
@@ -35,9 +36,36 @@ def _extract_user_prompt(messages: List[Dict[str, Any]]) -> str:
     return parts[-1] if parts else ""
 
 
+def select_model_path(
+    user_text: str,
+    *,
+    model: str | None = None,
+    chat_model: str | None = None,
+    code_model: str | None = None,
+    router_path: str | None = None,
+) -> tuple[Path, str, Dict[str, Any] | None]:
+    if model:
+        return Path(model), user_text, None
+    if not chat_model or not code_model or not router_path:
+        raise ValueError("provide --model or all of --chat-model, --code-model, and --router")
+    r_path = Path(router_path)
+    if not r_path.is_file():
+        raise FileNotFoundError(f"missing EVR router weights ({r_path}); train with `python -m evr.router train`")
+    decision = EVRRouteClassifier.load(r_path).predict(user_text)
+    cleaned = user_text
+    if decision.get("override"):
+        _, _, rest = user_text.strip().partition(" ")
+        cleaned = rest.strip() or user_text
+    chosen = Path(code_model if decision["route"] == "code" else chat_model)
+    return chosen, cleaned, decision
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", required=True, help="Path to .evrbin file")
+    parser.add_argument("--model", help="Path to single .evrbin file")
+    parser.add_argument("--chat-model", help="Path to Model A (chat/story/lyrics) .evrbin file")
+    parser.add_argument("--code-model", help="Path to Model B (code/app-dev/system) .evrbin file")
+    parser.add_argument("--router", default=str(EVR_ROOT / "evr" / "router.npz"), help="Path to router.npz")
     parser.add_argument("--lib", default=str(EVR_ROOT / "evr" / "libevr.dylib"))
     parser.add_argument("--state-dir", default=str(EVR_ROOT / "evr" / "state"))
     parser.add_argument("--max-tokens", type=int, default=192)
@@ -53,16 +81,27 @@ def main() -> int:
         print(f"unsupported operation: {req.get('operation')}", file=sys.stderr)
         return 1
 
-    model_path = Path(args.model)
-    lib_path = Path(args.lib)
-    if not model_path.is_file() or not lib_path.is_file():
-        print(f"missing EVR model ({model_path}) or lib ({lib_path})", file=sys.stderr)
-        return 1
-
     user_text = _extract_user_prompt(req.get("messages") or [])
     if not user_text:
         print(json.dumps({"content": ""}))
         return 0
+
+    try:
+        model_path, user_text, _ = select_model_path(
+            user_text,
+            model=args.model,
+            chat_model=args.chat_model,
+            code_model=args.code_model,
+            router_path=args.router,
+        )
+    except Exception as exc:
+        print(str(exc), file=sys.stderr)
+        return 1
+
+    lib_path = Path(args.lib)
+    if not model_path.is_file() or not lib_path.is_file():
+        print(f"missing EVR model ({model_path}) or lib ({lib_path})", file=sys.stderr)
+        return 1
 
     max_tokens = int(req.get("max_tokens") or args.max_tokens)
     temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.7

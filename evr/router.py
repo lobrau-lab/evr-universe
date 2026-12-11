@@ -1,0 +1,291 @@
+#!/usr/bin/env python3
+"""Tiny teacher-distilled neural decision model for routing prompts between Model A (chat/story/lyrics) and Model B (code/app-dev/macOS system)."""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import random
+import re
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import numpy as np
+
+from evr.corpus import is_english_only_text, is_safe_text
+from evr.distill import TeacherClient, source_chunks
+
+ROUTES = ("chat", "code")
+ROUTE_TO_BLUEPRINT = {"chat": "model-a", "code": "model-b"}
+
+ROUTER_TEACHER_SYSTEM = (
+    "You are a routing-dataset labeler for a dual-model local AI system. "
+    "Classify or generate English user prompts into one of two routes:\n"
+    '- "chat": casual conversation, Q&A, brainstorming, story writing, creative writing, lyric writing.\n'
+    '- "code": programming, debugging, scripting, app development, Swift/Metal/Python, macOS system settings, CLI tools, or system changes.\n'
+    'Given the source excerpt, return JSON: {"prompt": "<realistic user prompt>", "route": "chat" or "code"}.'
+)
+
+
+def _hash_feature(token: str, num_buckets: int) -> int:
+    digest = hashlib.blake2b(token.encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "little") % num_buckets
+
+
+def featurize(text: str, num_buckets: int = 4096) -> np.ndarray:
+    """Extract hashed word unigrams/bigrams and char 3-5-grams into bucket indices."""
+    norm = " ".join(text.lower().split())
+    if not norm:
+        return np.array([0], dtype=np.int32)
+    feats: List[int] = []
+    words = re.findall(r"[a-z0-9_./:-]+|[^\w\s]", norm)
+    for w in words:
+        feats.append(_hash_feature(f"w:{w}", num_buckets))
+    for i in range(len(words) - 1):
+        feats.append(_hash_feature(f"b:{words[i]}_{words[i + 1]}", num_buckets))
+    padded = f" {norm} "
+    for n in (3, 4, 5):
+        for i in range(max(0, len(padded) - n + 1)):
+            feats.append(_hash_feature(f"c{n}:{padded[i:i + n]}", num_buckets))
+    return np.array(feats or [0], dtype=np.int32)
+
+
+class EVRRouteClassifier:
+    """Compact ~530K-parameter neural classifier (hashed embedding + 2-layer MLP) for <1 ms routing."""
+
+    def __init__(self, num_buckets: int = 4096, embed_dim: int = 128, hidden_dim: int = 64, seed: int = 7):
+        self.num_buckets = num_buckets
+        self.embed_dim = embed_dim
+        self.hidden_dim = hidden_dim
+        rng = np.random.default_rng(seed)
+        self.emb = (rng.normal(0.0, 0.05, (num_buckets, embed_dim))).astype(np.float32)
+        self.w1 = (rng.normal(0.0, np.sqrt(2.0 / embed_dim), (embed_dim, hidden_dim))).astype(np.float32)
+        self.b1 = np.zeros((hidden_dim,), dtype=np.float32)
+        self.w2 = (rng.normal(0.0, np.sqrt(2.0 / hidden_dim), (hidden_dim, 2))).astype(np.float32)
+        self.b2 = np.zeros((2,), dtype=np.float32)
+
+    def _forward(self, idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        x = self.emb[idx].mean(axis=0)
+        z1 = x @ self.w1 + self.b1
+        h1 = np.maximum(0.0, z1)
+        logits = h1 @ self.w2 + self.b2
+        shifted = logits - np.max(logits)
+        exp = np.exp(shifted)
+        probs = exp / np.sum(exp)
+        return x, z1, h1, probs
+
+    def predict(self, text: str) -> Dict[str, Any]:
+        stripped = text.strip()
+        low = stripped.lower()
+        if low.startswith("/chat "):
+            return {"route": "chat", "blueprint": "model-a", "p_chat": 1.0, "p_code": 0.0, "confidence": 1.0, "override": True}
+        if low.startswith("/code "):
+            return {"route": "code", "blueprint": "model-b", "p_chat": 0.0, "p_code": 1.0, "confidence": 1.0, "override": True}
+        idx = featurize(stripped, self.num_buckets)
+        _, _, _, probs = self._forward(idx)
+        p_chat, p_code = float(probs[0]), float(probs[1])
+        route = "code" if p_code >= p_chat else "chat"
+        return {
+            "route": route,
+            "blueprint": ROUTE_TO_BLUEPRINT[route],
+            "p_chat": round(p_chat, 6),
+            "p_code": round(p_code, 6),
+            "confidence": round(max(p_chat, p_code), 6),
+            "override": False,
+        }
+
+    def fit(self, records: Sequence[Tuple[str, int]], epochs: int = 25, lr: float = 5e-3, l2: float = 1e-4, seed: int = 7) -> Dict[str, float]:
+        if not records:
+            raise ValueError("routing training records must not be empty")
+        rng = random.Random(seed)
+        samples = [(featurize(text, self.num_buckets), label) for text, label in records]
+
+        params = [self.emb, self.w1, self.b1, self.w2, self.b2]
+        m = [np.zeros_like(p) for p in params]
+        v = [np.zeros_like(p) for p in params]
+        beta1, beta2, eps = 0.9, 0.999, 1e-8
+        step = 0
+        last_loss = 0.0
+
+        for _ in range(epochs):
+            rng.shuffle(samples)
+            total_loss = 0.0
+            for idx, label in samples:
+                step += 1
+                x, z1, h1, probs = self._forward(idx)
+                total_loss += -float(np.log(max(probs[label], 1e-12)))
+
+                dlogits = probs.copy()
+                dlogits[label] -= 1.0
+                dw2 = np.outer(h1, dlogits) + l2 * self.w2
+                db2 = dlogits
+                dh1 = dlogits @ self.w2.T
+                dz1 = dh1 * (z1 > 0.0)
+                dw1 = np.outer(x, dz1) + l2 * self.w1
+                db1 = dz1
+                dx = dz1 @ self.w1.T
+                demb_rows = dx / float(len(idx))
+
+                for p_i, (p, g) in enumerate(zip(params[1:], (dw1, db1, dw2, db2), strict=True), start=1):
+                    m[p_i] = beta1 * m[p_i] + (1.0 - beta1) * g
+                    v[p_i] = beta2 * v[p_i] + (1.0 - beta2) * (g * g)
+                    m_hat = m[p_i] / (1.0 - beta1 ** step)
+                    v_hat = v[p_i] / (1.0 - beta2 ** step)
+                    p -= lr * m_hat / (np.sqrt(v_hat) + eps)
+
+                uniq, counts = np.unique(idx, return_counts=True)
+                g_emb = np.outer(counts.astype(np.float32), demb_rows) + l2 * self.emb[uniq]
+                m[0][uniq] = beta1 * m[0][uniq] + (1.0 - beta1) * g_emb
+                v[0][uniq] = beta2 * v[0][uniq] + (1.0 - beta2) * (g_emb * g_emb)
+                m_hat = m[0][uniq] / (1.0 - beta1 ** step)
+                v_hat = v[0][uniq] / (1.0 - beta2 ** step)
+                self.emb[uniq] -= lr * m_hat / (np.sqrt(v_hat) + eps)
+
+            last_loss = total_loss / len(samples)
+
+        correct = sum(1 for idx, label in samples if int(np.argmax(self._forward(idx)[3])) == label)
+        return {"loss": round(last_loss, 6), "accuracy": round(correct / len(samples), 6), "samples": len(samples)}
+
+    def save(self, path: Path) -> Path:
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        np.savez(
+            path,
+            meta=np.array([self.num_buckets, self.embed_dim, self.hidden_dim], dtype=np.int32),
+            emb=self.emb,
+            w1=self.w1,
+            b1=self.b1,
+            w2=self.w2,
+            b2=self.b2,
+        )
+        return path
+
+    @classmethod
+    def load(cls, path: Path) -> "EVRRouteClassifier":
+        with np.load(Path(path), allow_pickle=False) as archive:
+            num_buckets, embed_dim, hidden_dim = [int(v) for v in archive["meta"]]
+            obj = cls(num_buckets=num_buckets, embed_dim=embed_dim, hidden_dim=hidden_dim)
+            obj.emb = np.asarray(archive["emb"], dtype=np.float32)
+            obj.w1 = np.asarray(archive["w1"], dtype=np.float32)
+            obj.b1 = np.asarray(archive["b1"], dtype=np.float32)
+            obj.w2 = np.asarray(archive["w2"], dtype=np.float32)
+            obj.b2 = np.asarray(archive["b2"], dtype=np.float32)
+        return obj
+
+
+def _parse_route_json(raw: str) -> Optional[Dict[str, str]]:
+    candidate = raw.strip()
+    fenced = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", candidate, re.DOTALL | re.IGNORECASE)
+    if fenced:
+        candidate = fenced.group(1)
+    else:
+        start, end = candidate.find("{"), candidate.rfind("}")
+        if start >= 0 and end > start:
+            candidate = candidate[start : end + 1]
+    try:
+        data = json.loads(candidate)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(data, dict):
+        return None
+    prompt = str(data.get("prompt", "")).strip()
+    route = str(data.get("route", "")).strip().lower()
+    if not prompt or route not in ROUTES:
+        return None
+    if not is_safe_text(prompt) or not is_english_only_text(prompt):
+        return None
+    return {"prompt": prompt, "route": route}
+
+
+def distill_routing_dataset(
+    sources: Sequence[Path],
+    output: Path,
+    base_url: str,
+    model: str,
+    api_key: str = "",
+    max_examples: int = 200,
+    max_chars: int = 1800,
+) -> int:
+    """Use a teacher model to label (prompt, route) training pairs from local English sources."""
+    chunks = list(source_chunks(sources, max_chars=max_chars))
+    if not chunks:
+        return 0
+    client = TeacherClient(base_url=base_url, model=model, api_key=api_key)
+    written = 0
+    seen = set()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    with output.open("a", encoding="utf-8") as fh:
+        for chunk in chunks:
+            if written >= max_examples:
+                break
+            try:
+                raw = client.complete(f"{ROUTER_TEACHER_SYSTEM}\n\nSOURCE:\n{chunk}")
+            except Exception:
+                continue
+            parsed = _parse_route_json(raw)
+            if parsed is None or parsed["prompt"] in seen:
+                continue
+            seen.add(parsed["prompt"])
+            fh.write(json.dumps({**parsed, "provenance": "teacher_distillation"}, ensure_ascii=False) + "\n")
+            written += 1
+    return written
+
+
+def load_routing_dataset(path: Path) -> List[Tuple[str, int]]:
+    records: List[Tuple[str, int]] = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        prompt = str(row["prompt"]).strip()
+        route = str(row["route"]).strip().lower()
+        if route not in ROUTES or not prompt:
+            continue
+        records.append((prompt, ROUTES.index(route)))
+    return records
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    dist_p = sub.add_parser("distill", help="Distill routing labels from a teacher endpoint")
+    dist_p.add_argument("--source", action="append", type=Path, required=True)
+    dist_p.add_argument("--output", type=Path, default=Path("evr/router.dataset.jsonl"))
+    dist_p.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:11434/v1"))
+    dist_p.add_argument("--model", required=True)
+    dist_p.add_argument("--token", default="")
+    dist_p.add_argument("--max-examples", type=int, default=200)
+
+    train_p = sub.add_parser("train", help="Train EVRRouteClassifier on a labeled routing JSONL")
+    train_p.add_argument("--dataset", type=Path, required=True)
+    train_p.add_argument("--output", type=Path, default=Path("evr/router.npz"))
+    train_p.add_argument("--epochs", type=int, default=25)
+    train_p.add_argument("--lr", type=float, default=5e-3)
+
+    route_p = sub.add_parser("route", help="Classify a prompt into chat (model-a) or code (model-b)")
+    route_p.add_argument("--router", type=Path, default=Path("evr/router.npz"))
+    route_p.add_argument("--prompt", required=True)
+
+    args = parser.parse_args()
+    if args.cmd == "distill":
+        n = distill_routing_dataset(args.source, args.output, args.base_url, args.model, args.token, args.max_examples)
+        print(json.dumps({"output": str(args.output), "written": n}, indent=2))
+        return 0
+    if args.cmd == "train":
+        records = load_routing_dataset(args.dataset)
+        clf = EVRRouteClassifier()
+        metrics = clf.fit(records, epochs=args.epochs, lr=args.lr)
+        clf.save(args.output)
+        print(json.dumps({"router": str(args.output), **metrics}, indent=2))
+        return 0
+    if args.cmd == "route":
+        clf = EVRRouteClassifier.load(args.router)
+        print(json.dumps(clf.predict(args.prompt), indent=2))
+        return 0
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

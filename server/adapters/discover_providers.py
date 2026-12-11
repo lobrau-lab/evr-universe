@@ -275,6 +275,28 @@ def sync_models(
             "timeout_seconds": 300,
         })
 
+    by_id = {item["id"]: item["path"] for item in evr_models}
+    chat_bin = by_id.get("evr/evr-model-a-chat")
+    code_bin = by_id.get("evr/evr-model-b-code")
+    router_candidates = [REPO_ROOT / "evr" / "router.npz", models_dir / "evr-router.npz"]
+    router_bin = next((p for p in router_candidates if p.is_file()), None)
+    if chat_bin and code_bin and router_bin:
+        _add({
+            "id": "evr/auto",
+            "kind": "command",
+            "command": python_bin,
+            "args": [
+                str(evr_adapter),
+                "--chat-model",
+                str(chat_bin),
+                "--code-model",
+                str(code_bin),
+                "--router",
+                str(router_bin),
+            ],
+            "timeout_seconds": 300,
+        })
+
     for item in mlx_models:
         _add({
             "id": item["id"],
