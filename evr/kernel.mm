@@ -25,7 +25,7 @@
 
 namespace {
 
-constexpr uint64_t kMaxModelBytes = 8ULL * 1024 * 1024 * 1024;
+constexpr uint64_t kMaxModelBytes = 32ULL * 1024 * 1024 * 1024;
 constexpr uint64_t kMaxMetadataBytes = 64ULL * 1024 * 1024;
 constexpr uint32_t kMaxVocabSize = 1U << 20;
 constexpr uint32_t kMaxHiddenSize = 4096;
@@ -52,6 +52,8 @@ uint64_t align64(uint64_t value) {
 struct Tensor {
   std::vector<uint32_t> dimensions;
   std::vector<float> values;
+  std::vector<int8_t> i8Values;
+  bool isI8 = false;
 };
 
 struct ModelData {
@@ -123,7 +125,7 @@ ModelData loadModel(const char *path) {
   const uint64_t payloadBytes = readU64(file.data() + 44);
   if (headerBytes != EVR_BIN_HEADER_SIZE || flags != 0 || vocabulary < 262 ||
       vocabulary > kMaxVocabSize || hidden == 0 || hidden > kMaxHiddenSize ||
-      mergeCount > vocabulary - 262 || layers == 0 || layers > 32 ||
+      mergeCount > vocabulary - 262 || layers == 0 || layers > 48 ||
       tensorCount == 0 || tensorCount > 4096 || metadataBytes > kMaxMetadataBytes) {
     throw std::runtime_error("invalid .evrbin dimensions or header");
   }
@@ -179,7 +181,8 @@ ModelData loadModel(const char *path) {
     const uint32_t rank = readU32(entry + 36);
     const uint64_t offset = readU64(entry + 56);
     const uint64_t bytes = readU64(entry + 64);
-    if (dtype != EVR_BIN_DTYPE_F32 || rank == 0 || rank > EVR_BIN_MAX_RANK ||
+    if ((dtype != EVR_BIN_DTYPE_F32 && dtype != EVR_BIN_DTYPE_I8) ||
+        rank == 0 || rank > EVR_BIN_MAX_RANK ||
         offset % EVR_BIN_ALIGNMENT != 0 || offset < payloadStart ||
         offset > fileSize || bytes > fileSize - offset) {
       throw std::runtime_error("invalid tensor entry");
@@ -198,19 +201,26 @@ ModelData loadModel(const char *path) {
         throw std::runtime_error("nonzero unused tensor dimension");
       }
     }
-    if (elements > std::numeric_limits<uint64_t>::max() / sizeof(float) ||
-        bytes != elements * sizeof(float)) {
+    const size_t elemSize = (dtype == EVR_BIN_DTYPE_I8) ? sizeof(int8_t) : sizeof(float);
+    if (elements > std::numeric_limits<uint64_t>::max() / elemSize ||
+        bytes != elements * elemSize) {
       throw std::runtime_error("tensor byte length does not match shape");
     }
     ranges.emplace_back(offset, offset + bytes);
     Tensor tensor;
     tensor.dimensions = std::move(dimensions);
-    tensor.values.resize(elements);
-    for (uint64_t i = 0; i < elements; ++i) {
-      const uint32_t bits = readU32(file.data() + offset + i * sizeof(float));
-      std::memcpy(&tensor.values[i], &bits, sizeof(bits));
-      if (!std::isfinite(tensor.values[i])) {
-        throw std::runtime_error("tensor contains non-finite values");
+    if (dtype == EVR_BIN_DTYPE_I8) {
+      tensor.isI8 = true;
+      tensor.i8Values.resize(elements);
+      std::memcpy(tensor.i8Values.data(), file.data() + offset, elements);
+    } else {
+      tensor.values.resize(elements);
+      for (uint64_t i = 0; i < elements; ++i) {
+        const uint32_t bits = readU32(file.data() + offset + i * sizeof(float));
+        std::memcpy(&tensor.values[i], &bits, sizeof(bits));
+        if (!std::isfinite(tensor.values[i])) {
+          throw std::runtime_error("tensor contains non-finite values");
+        }
       }
     }
     if (!model.tensors.emplace(name, std::move(tensor)).second) {
@@ -251,16 +261,37 @@ const Tensor &tensor(const ModelData &model, const std::string &name,
   return found->second;
 }
 
+std::string scaleTensorName(const std::string &weightName) {
+  const std::string suffix = ".weight";
+  if (weightName.size() > suffix.size() &&
+      weightName.compare(weightName.size() - suffix.size(), suffix.size(), suffix) == 0) {
+    return weightName.substr(0, weightName.size() - suffix.size()) + ".s";
+  }
+  return weightName + ".s";
+}
+
 std::vector<float> project(const ModelData &model, const std::string &name,
                            const std::vector<float> &input, uint32_t outputs,
                            bool withBias = true) {
   const uint32_t inputs = static_cast<uint32_t>(input.size());
   const auto &weights = tensor(model, name + ".weight", {outputs, inputs});
   std::vector<float> result(outputs);
-  cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(outputs),
-              static_cast<int>(inputs), 1.0f, weights.values.data(),
-              static_cast<int>(inputs), input.data(), 1, 0.0f,
-              result.data(), 1);
+  if (weights.isI8) {
+    const auto &scales = tensor(model, name + ".s", {outputs});
+    for (uint32_t r = 0; r < outputs; ++r) {
+      const size_t rowOffset = static_cast<size_t>(r) * inputs;
+      float acc = 0.0f;
+      for (uint32_t c = 0; c < inputs; ++c) {
+        acc += static_cast<float>(weights.i8Values[rowOffset + c]) * input[c];
+      }
+      result[r] = acc * scales.values[r];
+    }
+  } else {
+    cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(outputs),
+                static_cast<int>(inputs), 1.0f, weights.values.data(),
+                static_cast<int>(inputs), input.data(), 1, 0.0f,
+                result.data(), 1);
+  }
   if (withBias) {
     const auto &bias = tensor(model, name + ".bias", {outputs});
     for (uint32_t i = 0; i < outputs; ++i) {
@@ -300,15 +331,18 @@ float softplus(float value) {
 
 class MetalUpdater {
  public:
+  struct WeightBuf {
+    id<MTLBuffer> w = nil;
+    id<MTLBuffer> scale = nil;
+    bool isI8 = false;
+    bool valid() const { return w != nil && (!isI8 || scale != nil); }
+  };
+
   struct LayerBuffers {
-    id<MTLBuffer> queryW = nil, queryB = nil;
-    id<MTLBuffer> keyW = nil, keyB = nil;
-    id<MTLBuffer> valueW = nil, valueB = nil;
-    id<MTLBuffer> writeGateW = nil, writeGateB = nil;
-    id<MTLBuffer> timeConstW = nil, timeConstB = nil;
-    id<MTLBuffer> writeRateW = nil, writeRateB = nil;
-    id<MTLBuffer> outputW = nil, outputB = nil;
-    id<MTLBuffer> mlpGateW = nil, mlpUpW = nil, mlpDownW = nil;
+    WeightBuf queryW, keyW, valueW, writeGateW, timeConstW, writeRateW, outputW;
+    WeightBuf mlpGateW, mlpUpW, mlpDownW;
+    id<MTLBuffer> queryB = nil, keyB = nil, valueB = nil;
+    id<MTLBuffer> writeGateB = nil, timeConstB = nil, writeRateB = nil, outputB = nil;
   };
 
   bool initialize(const ModelData &model) {
@@ -335,19 +369,39 @@ class MetalUpdater {
     statePipeline_ = makePipeline(@"evr_outer_update");
     rmsNormPipeline_ = makePipeline(@"evr_rmsnorm");
     gemvPipeline_ = makePipeline(@"evr_gemv");
+    gemvI8Pipeline_ = makePipeline(@"evr_gemv_i8");
     swigluPipeline_ = makePipeline(@"evr_swiglu");
     residualAddPipeline_ = makePipeline(@"evr_residual_add");
     queue_ = [device_ newCommandQueue];
-    if (!statePipeline_ || !rmsNormPipeline_ || !gemvPipeline_ ||
+    if (!statePipeline_ || !rmsNormPipeline_ || !gemvPipeline_ || !gemvI8Pipeline_ ||
         !swigluPipeline_ || !residualAddPipeline_ || !queue_) {
       return false;
     }
 
-    auto makeWeightBuf = [&](const std::string &name, std::vector<uint32_t> shape) -> id<MTLBuffer> {
+    auto makeBiasBuf = [&](const std::string &name, std::vector<uint32_t> shape) -> id<MTLBuffer> {
       const auto &t = tensor(model, name, std::move(shape));
       return [device_ newBufferWithBytes:t.values.data()
                                  length:t.values.size() * sizeof(float)
                                 options:MTLResourceStorageModeShared];
+    };
+    auto makeWeightBuf = [&](const std::string &name, std::vector<uint32_t> shape) -> WeightBuf {
+      WeightBuf wb;
+      const auto &t = tensor(model, name, shape);
+      if (t.isI8) {
+        wb.isI8 = true;
+        wb.w = [device_ newBufferWithBytes:t.i8Values.data()
+                                    length:t.i8Values.size()
+                                   options:MTLResourceStorageModeShared];
+        const auto &sc = tensor(model, scaleTensorName(name), {shape[0]});
+        wb.scale = [device_ newBufferWithBytes:sc.values.data()
+                                        length:sc.values.size() * sizeof(float)
+                                       options:MTLResourceStorageModeShared];
+      } else {
+        wb.w = [device_ newBufferWithBytes:t.values.data()
+                                    length:t.values.size() * sizeof(float)
+                                   options:MTLResourceStorageModeShared];
+      }
+      return wb;
     };
 
     vocabulary_ = model.vocabulary;
@@ -358,8 +412,8 @@ class MetalUpdater {
 
     const std::string head = model.legacy ? "output" : "lm_head";
     outputWeights_ = makeWeightBuf(head + ".weight", {vocabulary_, hidden_});
-    outputBias_ = makeWeightBuf(head + ".bias", {vocabulary_});
-    if (!outputWeights_ || !outputBias_) {
+    outputBias_ = makeBiasBuf(head + ".bias", {vocabulary_});
+    if (!outputWeights_.valid() || !outputBias_) {
       return false;
     }
 
@@ -368,26 +422,26 @@ class MetalUpdater {
       const std::string p = model.legacy ? "" : "layers." + std::to_string(l) + ".";
       auto &lb = layerBuffers_[l];
       lb.queryW = makeWeightBuf(p + "query.weight", {hidden_, hidden_});
-      lb.queryB = makeWeightBuf(p + "query.bias", {hidden_});
+      lb.queryB = makeBiasBuf(p + "query.bias", {hidden_});
       lb.keyW = makeWeightBuf(p + "key.weight", {hidden_, hidden_});
-      lb.keyB = makeWeightBuf(p + "key.bias", {hidden_});
+      lb.keyB = makeBiasBuf(p + "key.bias", {hidden_});
       lb.valueW = makeWeightBuf(p + "value.weight", {hidden_, hidden_});
-      lb.valueB = makeWeightBuf(p + "value.bias", {hidden_});
+      lb.valueB = makeBiasBuf(p + "value.bias", {hidden_});
       lb.writeGateW = makeWeightBuf(p + "write_gate.weight", {hidden_, hidden_});
-      lb.writeGateB = makeWeightBuf(p + "write_gate.bias", {hidden_});
+      lb.writeGateB = makeBiasBuf(p + "write_gate.bias", {hidden_});
       lb.timeConstW = makeWeightBuf(p + "time_constant.weight", {hidden_, hidden_});
-      lb.timeConstB = makeWeightBuf(p + "time_constant.bias", {hidden_});
+      lb.timeConstB = makeBiasBuf(p + "time_constant.bias", {hidden_});
       lb.writeRateW = makeWeightBuf(p + "write_rate.weight", {hidden_, hidden_});
-      lb.writeRateB = makeWeightBuf(p + "write_rate.bias", {hidden_});
-      if (!lb.queryW || !lb.queryB || !lb.keyW || !lb.keyB || !lb.valueW || !lb.valueB ||
-          !lb.writeGateW || !lb.writeGateB || !lb.timeConstW || !lb.timeConstB ||
-          !lb.writeRateW || !lb.writeRateB) {
+      lb.writeRateB = makeBiasBuf(p + "write_rate.bias", {hidden_});
+      if (!lb.queryW.valid() || !lb.queryB || !lb.keyW.valid() || !lb.keyB ||
+          !lb.valueW.valid() || !lb.valueB || !lb.writeGateW.valid() || !lb.writeGateB ||
+          !lb.timeConstW.valid() || !lb.timeConstB || !lb.writeRateW.valid() || !lb.writeRateB) {
         return false;
       }
       if (!model.legacy) {
         lb.outputW = makeWeightBuf(p + "output.weight", {hidden_, hidden_});
-        lb.outputB = makeWeightBuf(p + "output.bias", {hidden_});
-        if (!lb.outputW || !lb.outputB) {
+        lb.outputB = makeBiasBuf(p + "output.bias", {hidden_});
+        if (!lb.outputW.valid() || !lb.outputB) {
           return false;
         }
       }
@@ -395,7 +449,7 @@ class MetalUpdater {
         lb.mlpGateW = makeWeightBuf(p + "mlp_gate.weight", {ffnHidden_, hidden_});
         lb.mlpUpW = makeWeightBuf(p + "mlp_up.weight", {ffnHidden_, hidden_});
         lb.mlpDownW = makeWeightBuf(p + "mlp_down.weight", {hidden_, ffnHidden_});
-        if (!lb.mlpGateW || !lb.mlpUpW || !lb.mlpDownW) {
+        if (!lb.mlpGateW.valid() || !lb.mlpUpW.valid() || !lb.mlpDownW.valid()) {
           return false;
         }
       }
@@ -464,19 +518,34 @@ class MetalUpdater {
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-    auto encodeGemv = [&](id<MTLBuffer> wBuf, id<MTLBuffer> bBuf, id<MTLBuffer> outBuf) {
+    auto encodeGemv = [&](const WeightBuf &wb, id<MTLBuffer> bBuf, id<MTLBuffer> outBuf) {
       const uint32_t hasBias = 1;
-      [enc setComputePipelineState:gemvPipeline_];
-      [enc setBuffer:wBuf offset:0 atIndex:0];
-      [enc setBuffer:bBuf offset:0 atIndex:1];
-      [enc setBuffer:normBuf_ offset:0 atIndex:2];
-      [enc setBuffer:outBuf offset:0 atIndex:3];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
-      [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
-      const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
-      [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+      if (wb.isI8) {
+        [enc setComputePipelineState:gemvI8Pipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:wb.scale offset:0 atIndex:1];
+        [enc setBuffer:bBuf offset:0 atIndex:2];
+        [enc setBuffer:normBuf_ offset:0 atIndex:3];
+        [enc setBuffer:outBuf offset:0 atIndex:4];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:6];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:7];
+        const NSUInteger width = std::min<NSUInteger>(256, gemvI8Pipeline_.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+      } else {
+        [enc setComputePipelineState:gemvPipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:bBuf offset:0 atIndex:1];
+        [enc setBuffer:normBuf_ offset:0 atIndex:2];
+        [enc setBuffer:outBuf offset:0 atIndex:3];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
+        const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+        [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+      }
     };
 
     encodeGemv(lb.queryW, lb.queryB, qBuf_);
@@ -542,21 +611,37 @@ class MetalUpdater {
     [enc dispatchThreads:MTLSizeMake(total, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(stateWidth, 1, 1)];
 
-    if (v2_) {
-      const uint32_t hasBias = 1;
-      const uint32_t noBias = 0;
-      const NSUInteger gemvWidth = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+    auto dispatchGemv = [&](const WeightBuf &wb, id<MTLBuffer> bBuf, id<MTLBuffer> inBuf,
+                            id<MTLBuffer> outBuf, uint32_t inSize, uint32_t outSize, uint32_t hasBias) {
+      if (wb.isI8) {
+        const NSUInteger w = std::min<NSUInteger>(256, gemvI8Pipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvI8Pipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:wb.scale offset:0 atIndex:1];
+        [enc setBuffer:bBuf offset:0 atIndex:2];
+        [enc setBuffer:inBuf offset:0 atIndex:3];
+        [enc setBuffer:outBuf offset:0 atIndex:4];
+        [enc setBytes:&inSize length:sizeof(inSize) atIndex:5];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:6];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      } else {
+        const NSUInteger w = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvPipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:bBuf offset:0 atIndex:1];
+        [enc setBuffer:inBuf offset:0 atIndex:2];
+        [enc setBuffer:outBuf offset:0 atIndex:3];
+        [enc setBytes:&inSize length:sizeof(inSize) atIndex:4];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:5];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      }
+    };
 
-      [enc setComputePipelineState:gemvPipeline_];
-      [enc setBuffer:lb.outputW offset:0 atIndex:0];
-      [enc setBuffer:lb.outputB offset:0 atIndex:1];
-      [enc setBuffer:readBuf_ offset:0 atIndex:2];
-      [enc setBuffer:outBuf_ offset:0 atIndex:3];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
-      [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
-      [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+    if (v2_) {
+      const NSUInteger gemvWidth = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+      dispatchGemv(lb.outputW, lb.outputB, readBuf_, outBuf_, hidden_, hidden_, 1);
 
       [enc setComputePipelineState:residualAddPipeline_];
       [enc setBuffer:inputBuf_ offset:0 atIndex:0];
@@ -573,26 +658,8 @@ class MetalUpdater {
       [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
 
-      [enc setComputePipelineState:gemvPipeline_];
-      [enc setBuffer:lb.mlpGateW offset:0 atIndex:0];
-      [enc setBuffer:dummyBiasBuf_ offset:0 atIndex:1];
-      [enc setBuffer:mlpNormBuf_ offset:0 atIndex:2];
-      [enc setBuffer:mlpGateBuf_ offset:0 atIndex:3];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
-      [enc setBytes:&ffnHidden_ length:sizeof(ffnHidden_) atIndex:5];
-      [enc setBytes:&noBias length:sizeof(noBias) atIndex:6];
-      [enc dispatchThreads:MTLSizeMake(ffnHidden_, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
-
-      [enc setBuffer:lb.mlpUpW offset:0 atIndex:0];
-      [enc setBuffer:dummyBiasBuf_ offset:0 atIndex:1];
-      [enc setBuffer:mlpNormBuf_ offset:0 atIndex:2];
-      [enc setBuffer:mlpUpBuf_ offset:0 atIndex:3];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
-      [enc setBytes:&ffnHidden_ length:sizeof(ffnHidden_) atIndex:5];
-      [enc setBytes:&noBias length:sizeof(noBias) atIndex:6];
-      [enc dispatchThreads:MTLSizeMake(ffnHidden_, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+      dispatchGemv(lb.mlpGateW, dummyBiasBuf_, mlpNormBuf_, mlpGateBuf_, hidden_, ffnHidden_, 0);
+      dispatchGemv(lb.mlpUpW, dummyBiasBuf_, mlpNormBuf_, mlpUpBuf_, hidden_, ffnHidden_, 0);
 
       [enc setComputePipelineState:swigluPipeline_];
       [enc setBuffer:mlpGateBuf_ offset:0 atIndex:0];
@@ -602,16 +669,7 @@ class MetalUpdater {
       [enc dispatchThreads:MTLSizeMake(ffnHidden_, 1, 1)
           threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
 
-      [enc setComputePipelineState:gemvPipeline_];
-      [enc setBuffer:lb.mlpDownW offset:0 atIndex:0];
-      [enc setBuffer:dummyBiasBuf_ offset:0 atIndex:1];
-      [enc setBuffer:mlpActBuf_ offset:0 atIndex:2];
-      [enc setBuffer:mlpDownBuf_ offset:0 atIndex:3];
-      [enc setBytes:&ffnHidden_ length:sizeof(ffnHidden_) atIndex:4];
-      [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
-      [enc setBytes:&noBias length:sizeof(noBias) atIndex:6];
-      [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1)
-          threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+      dispatchGemv(lb.mlpDownW, dummyBiasBuf_, mlpActBuf_, mlpDownBuf_, ffnHidden_, hidden_, 0);
 
       [enc setComputePipelineState:residualAddPipeline_];
       [enc setBuffer:resBuf_ offset:0 atIndex:0];
@@ -645,17 +703,32 @@ class MetalUpdater {
     const uint32_t hasBias = 1;
     id<MTLCommandBuffer> command = [queue_ commandBuffer];
     id<MTLComputeCommandEncoder> encoder = [command computeCommandEncoder];
-    [encoder setComputePipelineState:gemvPipeline_];
-    [encoder setBuffer:outputWeights_ offset:0 atIndex:0];
-    [encoder setBuffer:outputBias_ offset:0 atIndex:1];
-    [encoder setBuffer:inputBuf_ offset:0 atIndex:2];
-    [encoder setBuffer:logitsBuf_ offset:0 atIndex:3];
-    [encoder setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
-    [encoder setBytes:&vocabulary_ length:sizeof(vocabulary_) atIndex:5];
-    [encoder setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
-    const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
-    [encoder dispatchThreads:MTLSizeMake(vocabulary_, 1, 1)
-       threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    if (outputWeights_.isI8) {
+      [encoder setComputePipelineState:gemvI8Pipeline_];
+      [encoder setBuffer:outputWeights_.w offset:0 atIndex:0];
+      [encoder setBuffer:outputWeights_.scale offset:0 atIndex:1];
+      [encoder setBuffer:outputBias_ offset:0 atIndex:2];
+      [encoder setBuffer:inputBuf_ offset:0 atIndex:3];
+      [encoder setBuffer:logitsBuf_ offset:0 atIndex:4];
+      [encoder setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
+      [encoder setBytes:&vocabulary_ length:sizeof(vocabulary_) atIndex:6];
+      [encoder setBytes:&hasBias length:sizeof(hasBias) atIndex:7];
+      const NSUInteger width = std::min<NSUInteger>(256, gemvI8Pipeline_.maxTotalThreadsPerThreadgroup);
+      [encoder dispatchThreads:MTLSizeMake(vocabulary_, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    } else {
+      [encoder setComputePipelineState:gemvPipeline_];
+      [encoder setBuffer:outputWeights_.w offset:0 atIndex:0];
+      [encoder setBuffer:outputBias_ offset:0 atIndex:1];
+      [encoder setBuffer:inputBuf_ offset:0 atIndex:2];
+      [encoder setBuffer:logitsBuf_ offset:0 atIndex:3];
+      [encoder setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
+      [encoder setBytes:&vocabulary_ length:sizeof(vocabulary_) atIndex:5];
+      [encoder setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
+      const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+      [encoder dispatchThreads:MTLSizeMake(vocabulary_, 1, 1)
+         threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+    }
     [encoder endEncoding];
     [command commit];
     [command waitUntilCompleted];
@@ -672,10 +745,11 @@ class MetalUpdater {
   id<MTLComputePipelineState> statePipeline_ = nil;
   id<MTLComputePipelineState> rmsNormPipeline_ = nil;
   id<MTLComputePipelineState> gemvPipeline_ = nil;
+  id<MTLComputePipelineState> gemvI8Pipeline_ = nil;
   id<MTLComputePipelineState> swigluPipeline_ = nil;
   id<MTLComputePipelineState> residualAddPipeline_ = nil;
   id<MTLCommandQueue> queue_ = nil;
-  id<MTLBuffer> outputWeights_ = nil;
+  WeightBuf outputWeights_;
   id<MTLBuffer> outputBias_ = nil;
   std::vector<LayerBuffers> layerBuffers_;
   id<MTLBuffer> inputBuf_ = nil, normBuf_ = nil;
@@ -773,7 +847,16 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
     const uint32_t headSize = handle->model.headSize;
     const auto &embedding = tensor(handle->model, "embedding.weight", {vocabulary, hidden});
     std::vector<float> current(hidden);
-    std::copy_n(embedding.values.data() + static_cast<size_t>(token_id) * hidden, hidden, current.data());
+    if (embedding.isI8) {
+      const auto &embScale = tensor(handle->model, "embedding.s", {vocabulary});
+      const size_t rowOffset = static_cast<size_t>(token_id) * hidden;
+      const float s = embScale.values[token_id];
+      for (uint32_t i = 0; i < hidden; ++i) {
+        current[i] = static_cast<float>(embedding.i8Values[rowOffset + i]) * s;
+      }
+    } else {
+      std::copy_n(embedding.values.data() + static_cast<size_t>(token_id) * hidden, hidden, current.data());
+    }
     auto nextState = handle->state;
     auto nextPrevious = handle->previous;
     for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
@@ -882,15 +965,9 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
       std::copy(normalized.begin(), normalized.end(), nextPrevious.begin() + previousOffset);
     }
     const std::string headName = handle->model.legacy ? "output" : "lm_head";
-    const auto &outputWeights = tensor(handle->model, headName + ".weight", {vocabulary, hidden});
-    const auto &outputBias = tensor(handle->model, headName + ".bias", {vocabulary});
     if (!handle->metal.gemvOutput(current, logits)) {
-      cblas_sgemv(CblasRowMajor, CblasNoTrans, vocabulary, hidden, 1.0f,
-                  outputWeights.values.data(), hidden, current.data(), 1,
-                  0.0f, logits, 1);
-      for (uint32_t i = 0; i < vocabulary; ++i) {
-        logits[i] += outputBias.values[i];
-      }
+      auto projected = project(handle->model, headName, current, vocabulary);
+      std::copy(projected.begin(), projected.end(), logits);
     }
     float maximum = -std::numeric_limits<float>::infinity();
     for (uint32_t i = 0; i < vocabulary; ++i) {

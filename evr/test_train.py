@@ -33,6 +33,11 @@ class BurstTrainerUnitTests(unittest.TestCase):
         bf16_bytes = estimated_training_bytes(16384, 768, 12, 12, 256, batch_size=2, dtype="bf16")
         self.assertLess(bf16_bytes, fp32_bytes)
 
+        stage5_full = estimated_training_bytes(32768, 4096, 42, 32, 8, batch_size=1, dtype="bf16")
+        stage5_last1 = estimated_training_bytes(32768, 4096, 42, 32, 8, batch_size=1, dtype="bf16", train_last_layers=1)
+        self.assertLess(stage5_last1, stage5_full)
+        self.assertLess(stage5_last1, 31 * (1 << 30))
+
         with tempfile.TemporaryDirectory() as directory:
             corpus = Path(directory) / "corpus.jsonl"
             write_corpus(["<|usr|>hello<|evr|>world", "<|usr|>second<|evr|>ok"], corpus)

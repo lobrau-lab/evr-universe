@@ -277,16 +277,23 @@ def _mlx_dtype(name):
     return mx.float32
 
 
-def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1, ffn_hidden_size=None, dtype="fp32"):
+def estimated_training_bytes(vocab_size, hidden_size, n_layers, n_heads, block_size, batch_size=1, ffn_hidden_size=None, dtype="fp32", train_last_layers=0):
     key = resolve_dtype(dtype)
     head_size = hidden_size // n_heads
     ffn = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
     layer_params = 7 * hidden_size * hidden_size + 7 * hidden_size + 3 * hidden_size * ffn
-    parameters = 2 * vocab_size * hidden_size + n_layers * layer_params
+    if train_last_layers and 0 < train_last_layers < n_layers:
+        frozen_layers = n_layers - train_last_layers
+        frozen_params = vocab_size * hidden_size + frozen_layers * layer_params
+        trainable_params = vocab_size * hidden_size + train_last_layers * layer_params
+    else:
+        frozen_params = 0
+        trainable_params = 2 * vocab_size * hidden_size + n_layers * layer_params
     recurrent_activations = batch_size * block_size * n_layers * n_heads * head_size * head_size
+    weight_bytes = 2 if key in ("bf16", "fp16") else 4
     bytes_per_param = 12 if key in ("bf16", "fp16") else 16
     act_bytes = 4 if key in ("bf16", "fp16") else 8
-    return parameters * bytes_per_param + recurrent_activations * act_bytes
+    return frozen_params * weight_bytes + trainable_params * bytes_per_param + recurrent_activations * act_bytes
 
 
 def rms_norm(values):
@@ -423,15 +430,16 @@ def _file_sha256(path):
     return h.hexdigest()
 
 
-def dense_weights_dict(model):
+def dense_weights_dict(model, dtype_name="fp32"):
     """Flatten model parameters, materializing any SCALELinear blocks into dense weight/bias tensors."""
     require_mlx()
+    np_dtype = np.float16 if resolve_dtype(dtype_name) != "fp32" else np.float32
     raw = dict(tree_flatten(model.parameters()))
     scale_groups = {}
     out = {}
     scale_keys = ("w_old", "w12", "w21", "w22", "bias_old", "bias_new")
     for name, value in raw.items():
-        arr = np.asarray(value.astype(mx.float32), dtype=np.float32)
+        arr = np.asarray(value.astype(mx.float32), dtype=np_dtype)
         prefix, sep, leaf = name.rpartition(".")
         if sep and leaf in scale_keys:
             scale_groups.setdefault(prefix, {})[leaf] = arr
@@ -449,9 +457,9 @@ def dense_weights_dict(model):
     return out
 
 
-def save_weights(model, path):
+def save_weights(model, path, dtype_name="fp32"):
     require_mlx()
-    _atomic_save_npz(path, dense_weights_dict(model))
+    _atomic_save_npz(path, dense_weights_dict(model, dtype_name=dtype_name))
 
 
 def _companion_paths(weights_path):
@@ -553,6 +561,7 @@ def train(args):
     target_layers = getattr(args, "target_layers", None) or n_layers
     expand_factor = float(getattr(args, "expand_factor", 1.0))
     tbptt_chunk = int(getattr(args, "tbptt_chunk", 0))
+    train_last_layers = int(getattr(args, "train_last_layers", 0))
     if (not 1 <= args.hidden_size <= 4096 or not 1 <= n_layers <= 48 or not 1 <= target_layers <= 48 or
             not 1 <= n_heads <= args.hidden_size or args.hidden_size % n_heads):
         raise ValueError("hidden size must be divisible by positive layer/head counts")
@@ -598,7 +607,7 @@ def train(args):
     target_h = target_heads * (base_hidden_size // base_n_heads) if expand_factor > 1.0 else base_hidden_size
     target_ffn = max(eff_ffn + 1, int(round(eff_ffn * expand_factor))) if expand_factor > 1.0 else eff_ffn
     est_bytes = estimated_training_bytes(
-        tokenizer.vocab_size, target_h, max(base_n_layers, target_layers), target_heads, args.block_size, batch_size, target_ffn, dtype=dtype_name
+        tokenizer.vocab_size, target_h, max(base_n_layers, target_layers), target_heads, args.block_size, batch_size, target_ffn, dtype=dtype_name, train_last_layers=train_last_layers
     )
     if est_bytes > int(memory_budget_gb * (1 << 30)):
         raise ValueError(f"estimated memory ({est_bytes / (1 << 30):.2f} GiB) exceeds the {memory_budget_gb:.1f} GiB training budget")
@@ -621,6 +630,10 @@ def train(args):
     compute_dtype = _mlx_dtype(dtype_name)
     if dtype_name != "fp32":
         model.update(tree_map(lambda p: p.astype(compute_dtype), model.parameters()))
+    if train_last_layers > 0 and train_last_layers < model.n_layers:
+        model.embedding.freeze(recurse=True)
+        for layer in model.layers[:-train_last_layers]:
+            layer.freeze(recurse=True)
 
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
@@ -748,9 +761,9 @@ def train(args):
     if not resume:
         tokenizer.save(args.tokenizer)
     tokenizer_sha = _file_sha256(args.tokenizer)
-    save_weights(model, args.weights)
+    save_weights(model, args.weights, dtype_name=dtype_name)
     if best_weights is not None and not resume:
-        save_weights(model, companion["best"])
+        save_weights(model, companion["best"], dtype_name=dtype_name)
     save_optimizer_state(optimizer, companion["opt"])
     _atomic_write_text(companion["meta"], json.dumps({
         "step": step,
@@ -827,6 +840,7 @@ def main():
     parser.add_argument("--run-id", type=str, default=None, help="lineage run identifier")
     parser.add_argument("--stage-id", type=str, default=None, help="lineage stage identifier")
     parser.add_argument("--tbptt-chunk", type=int, default=0, help="truncate BPTT gradients every N tokens (0 disables)")
+    parser.add_argument("--train-last-layers", type=int, default=0, help="freeze embedding and earlier layers, training only the last N layers + lm_head (0 trains all)")
     parser.add_argument("--max-loss-increase", type=float, default=0.05)
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()

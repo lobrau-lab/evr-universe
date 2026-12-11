@@ -9,6 +9,7 @@
 #define EVR_BIN_TENSOR_NAME_SIZE 32u
 #define EVR_BIN_ALIGNMENT 64u
 #define EVR_BIN_DTYPE_F32 1u
+#define EVR_BIN_DTYPE_I8 2u
 #define EVR_BIN_MAX_RANK 4u
 
 #pragma pack(push, 1)

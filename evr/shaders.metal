@@ -49,6 +49,27 @@ kernel void evr_gemv(
   output[row] = value;
 }
 
+kernel void evr_gemv_i8(
+    device const char *weights [[buffer(0)]],
+    device const float *scales [[buffer(1)]],
+    device const float *bias [[buffer(2)]],
+    device const float *input [[buffer(3)]],
+    device float *output [[buffer(4)]],
+    constant uint &input_size [[buffer(5)]],
+    constant uint &output_size [[buffer(6)]],
+    constant uint &has_bias [[buffer(7)]],
+    uint row [[thread_position_in_grid]]) {
+  if (row >= output_size) {
+    return;
+  }
+  float acc = 0.0f;
+  const uint row_offset = row * input_size;
+  for (uint column = 0; column < input_size; ++column) {
+    acc += float(weights[row_offset + column]) * input[column];
+  }
+  output[row] = acc * scales[row] + (has_bias ? bias[row] : 0.0f);
+}
+
 kernel void evr_swiglu(
     device const float *gate [[buffer(0)]],
     device const float *up [[buffer(1)]],

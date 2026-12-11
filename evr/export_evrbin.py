@@ -16,8 +16,10 @@ from evr.tokenizer import ByteBPETokenizer
 HEADER = struct.Struct("<4s8I2Q")
 TENSOR = struct.Struct("<32sII4IQQ")
 ALIGNMENT = 64
-MAX_EVRBIN_BYTES = 8 << 30
+MAX_EVRBIN_BYTES = 32 << 30
 MAX_METADATA_BYTES = 64 << 20
+DTYPE_F32 = 1
+DTYPE_I8 = 2
 
 
 def align(value):
@@ -64,16 +66,20 @@ def load_evrbin(path):
         name = name.decode("ascii")
         shape = tuple(dimensions[:rank])
         elements = math.prod(shape)
-        if (not name or name in tensors or dtype != 1 or rank < 1 or rank > 4 or
+        elem_size = 1 if dtype == DTYPE_I8 else 4
+        if (not name or name in tensors or dtype not in (DTYPE_F32, DTYPE_I8) or rank < 1 or rank > 4 or
                 any(dimension <= 0 for dimension in shape) or
-                any(dimensions[rank:]) or byte_count != elements * 4 or
+                any(dimensions[rank:]) or byte_count != elements * elem_size or
                 offset % ALIGNMENT or offset < payload_start or
                 offset + byte_count > len(data)):
             raise ValueError("invalid .evrbin tensor entry")
         ranges.append((offset, offset + byte_count))
-        array = np.frombuffer(data, dtype="<f4", count=elements, offset=offset).copy().reshape(shape)
-        if not np.isfinite(array).all():
-            raise ValueError(f"non-finite values in tensor {name}")
+        if dtype == DTYPE_I8:
+            array = np.frombuffer(data, dtype=np.int8, count=elements, offset=offset).copy().reshape(shape)
+        else:
+            array = np.frombuffer(data, dtype="<f4", count=elements, offset=offset).copy().reshape(shape)
+            if not np.isfinite(array).all():
+                raise ValueError(f"non-finite values in tensor {name}")
         tensors[name] = array
     ranges.sort()
     if any(ranges[i][0] < ranges[i - 1][1] for i in range(1, len(ranges))):
@@ -113,10 +119,12 @@ def load_evrbin(path):
     }
 
 
-def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_size, num_layers=1, num_heads=1, force=False):
+def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_size, num_layers=1, num_heads=1, force=False, quantize="fp32"):
     weights_file, tokenizer_file, output_file = map(Path, (weights_file, tokenizer_file, output_file))
     if output_file.exists() and not force:
         raise FileExistsError(f"{output_file} exists; pass --force to replace it")
+    if quantize not in ("fp32", "int8"):
+        raise ValueError(f"unsupported quantize mode {quantize!r}; expected 'fp32' or 'int8'")
     tokenizer = ByteBPETokenizer.load(tokenizer_file)
     if (not 0 < hidden_size <= 0xFFFFFFFF or not 1 <= num_layers <= 48 or
             not 1 <= num_heads <= hidden_size or hidden_size % num_heads):
@@ -139,8 +147,22 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
                 raise ValueError(f"unsupported tensor shape for {name}: {array.shape}")
             if not np.isfinite(array).all():
                 raise ValueError(f"non-finite values in tensor {name}")
-            dimensions = tuple(array.shape) + (0,) * (4 - array.ndim)
-            tensors.append((name, dimensions, array.tobytes(order="C")))
+            if quantize == "int8" and array.ndim >= 2:
+                base_name = name[:-7] if name.endswith(".weight") else name
+                scale_name = f"{base_name}.s"
+                if len(scale_name.encode("ascii", errors="strict")) > 31:
+                    raise ValueError(f"scale tensor name exceeds 31 ASCII bytes: {scale_name!r}")
+                max_abs = np.max(np.abs(array), axis=-1, keepdims=True)
+                scale = np.where(max_abs > 0, max_abs / 127.0, 1.0).astype("<f4")
+                q = np.clip(np.round(array / scale), -127, 127).astype(np.int8)
+                q_dims = tuple(q.shape) + (0,) * (4 - q.ndim)
+                scale_1d = np.ascontiguousarray(scale.reshape(-1), dtype="<f4")
+                s_dims = (scale_1d.shape[0], 0, 0, 0)
+                tensors.append((name, DTYPE_I8, q_dims, q.tobytes(order="C")))
+                tensors.append((scale_name, DTYPE_F32, s_dims, scale_1d.tobytes(order="C")))
+            else:
+                dimensions = tuple(array.shape) + (0,) * (4 - array.ndim)
+                tensors.append((name, DTYPE_F32, dimensions, array.tobytes(order="C")))
     if not tensors:
         raise ValueError("weights archive contains no tensors")
 
@@ -152,6 +174,7 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
         "num_layers": num_layers,
         "num_heads": num_heads,
         "head_size": head_size,
+        "quantize": quantize,
     }
     if ffn_hidden_size is not None:
         arch_meta["ffn_hidden_size"] = ffn_hidden_size
@@ -160,7 +183,7 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
         "format": "evrbin-v1",
         "architecture": arch_meta,
         "tokenizer": tokenizer.to_dict(),
-        "tensor_names": [name for name, _, _ in tensors],
+        "tensor_names": [name for name, _, _, _ in tensors],
     }, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     directory_start = align(HEADER.size + len(metadata))
     payload_start = align(directory_start + len(tensors) * TENSOR.size)
@@ -168,12 +191,12 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     entries = []
     payload = bytearray()
     cursor = payload_start
-    for name, dimensions, data in tensors:
+    for name, dtype_code, dimensions, data in tensors:
         offset = align(cursor)
         payload.extend(b"\0" * (offset - cursor))
         entries.append(TENSOR.pack(
             name.encode("ascii") + b"\0",
-            1,
+            dtype_code,
             sum(dimension != 0 for dimension in dimensions),
             *dimensions,
             offset,
@@ -218,6 +241,7 @@ def main():
     parser.add_argument("--state-size", type=int)
     parser.add_argument("--num-layers", type=int, default=6)
     parser.add_argument("--num-heads", type=int, default=8)
+    parser.add_argument("--quantize", choices=("fp32", "int8"), default="fp32")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     head_size = args.hidden_size // args.num_heads if args.num_heads > 0 else 0
@@ -225,7 +249,7 @@ def main():
     try:
         output = export_model(
             args.weights, args.tokenizer, args.output, args.hidden_size,
-            state_size, args.num_layers, args.num_heads, args.force,
+            state_size, args.num_layers, args.num_heads, args.force, quantize=args.quantize,
         )
     except (OSError, ValueError) as error:
         parser.error(str(error))

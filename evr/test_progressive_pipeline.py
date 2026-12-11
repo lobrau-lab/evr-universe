@@ -184,6 +184,47 @@ class ProgressivePipelineTests(unittest.TestCase):
             evr_ids = [p["id"] for p in data["providers"] if p["id"] == "evr/demo"]
             self.assertEqual(len(evr_ids), 1)
 
+    def test_int8_evrbin_export_and_native_kernel(self):
+        import subprocess
+        from evr.export_evrbin import export_model
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            w_path = tmp_path / "model.npz"
+            t_path = tmp_path / "tokenizer.json"
+            fp32_bin = tmp_path / "model_fp32.evrbin"
+            i8_bin = tmp_path / "model_i8.evrbin"
+
+            tok = ByteBPETokenizer().train(["Swift 6 and Apple Metal on macOS Tahoe."], vocab_size=262)
+            tok.save(t_path)
+            rng = np.random.default_rng(7)
+            h, ffn, v = 16, 32, tok.vocab_size
+            arrays = {
+                "embedding.weight": rng.normal(0, 0.05, (v, h)).astype(np.float32),
+                "lm_head.weight": rng.normal(0, 0.05, (v, h)).astype(np.float32),
+                "lm_head.bias": np.zeros((v,), dtype=np.float32),
+            }
+            for name in ("query", "key", "value", "write_gate", "time_constant", "write_rate", "output"):
+                arrays[f"layers.0.{name}.weight"] = rng.normal(0, 0.05, (h, h)).astype(np.float32)
+                arrays[f"layers.0.{name}.bias"] = np.zeros((h,), dtype=np.float32)
+            arrays["layers.0.mlp_gate.weight"] = rng.normal(0, 0.05, (ffn, h)).astype(np.float32)
+            arrays["layers.0.mlp_up.weight"] = rng.normal(0, 0.05, (ffn, h)).astype(np.float32)
+            arrays["layers.0.mlp_down.weight"] = rng.normal(0, 0.05, (h, ffn)).astype(np.float32)
+            np.savez(w_path, **arrays)
+
+            export_model(w_path, t_path, fp32_bin, h, 1 * 2 * 8 * 8, 1, 2, force=True, quantize="fp32")
+            export_model(w_path, t_path, i8_bin, h, 1 * 2 * 8 * 8, 1, 2, force=True, quantize="int8")
+            self.assertLess(i8_bin.stat().st_size, fp32_bin.stat().st_size)
+
+            loaded = load_evrbin(i8_bin)
+            self.assertEqual(loaded["tensors"]["layers.0.query.weight"].dtype, np.int8)
+            self.assertEqual(loaded["tensors"]["layers.0.query.s"].dtype, np.float32)
+
+            test_kernel = Path(__file__).resolve().parent / "test_kernel"
+            if test_kernel.is_file():
+                proc = subprocess.run([str(test_kernel), str(i8_bin)], capture_output=True, text=True, timeout=15)
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

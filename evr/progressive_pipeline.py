@@ -292,9 +292,11 @@ def run_progressive_stage(
     memory_budget_gb: float = 24.0,
     learning_rate: float = 1e-4,
     max_loss_increase: Optional[float] = None,
+    train_last_layers: int = 0,
     run_id: Optional[str] = None,
     stage_id: Optional[str] = None,
     export_evrbin: bool = True,
+    quantize_evrbin: str = "fp32",
 ) -> Dict[str, Any]:
     """Train progressively over disk-streamed corpus chunks, optionally expanding width/depth and exporting .evrbin."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -348,6 +350,7 @@ def run_progressive_stage(
             resume=is_resume,
             expand_factor=expand_factor if (apply_growth and expand_factor > 1.0) else 1.0,
             tbptt_chunk=tbptt_chunk,
+            train_last_layers=train_last_layers,
             max_loss_increase=max_loss_increase,
             run_id=eff_run_id,
             stage_id=stage_id,
@@ -379,9 +382,13 @@ def run_progressive_stage(
         "quantized": q_info,
     }
     if export_evrbin:
-        export_model(weights_path, tok_path, evrbin_path, final_h, state_size, final_l, final_heads, force=True)
+        export_model(
+            weights_path, tok_path, evrbin_path, final_h, state_size, final_l, final_heads,
+            force=True, quantize=quantize_evrbin,
+        )
         out["evrbin"] = str(evrbin_path)
         out["evrbin_bytes"] = evrbin_path.stat().st_size
+        out["evrbin_quantize"] = quantize_evrbin
     return out
 
 
@@ -420,6 +427,16 @@ def run_growth_schedule(
                 if src.is_file():
                     shutil.copy2(src, backup_dir / src.name)
 
+        stage_opts = dict(stage_kwargs)
+        if spec["stage"] >= 4:
+            stage_opts.setdefault("dtype", "bf16")
+            stage_opts.setdefault("memory_budget_gb", 30.0 if spec["stage"] == 4 else 31.0)
+            stage_opts.setdefault("train_last_layers", 4 if spec["stage"] == 4 else 1)
+        if spec["stage"] == 5:
+            stage_opts.setdefault("batch_size", 1)
+            stage_opts.setdefault("block_size", 8)
+        if s_idx == end_stage - 1 and end_stage >= 4:
+            stage_opts.setdefault("quantize_evrbin", "int8")
         try:
             res = run_progressive_stage(
                 bp,
@@ -434,7 +451,7 @@ def run_growth_schedule(
                 run_id=run_id,
                 stage_id=f"stage-{spec['stage']}",
                 export_evrbin=(s_idx == end_stage - 1),
-                **stage_kwargs,
+                **stage_opts,
             )
             stage_results.append(res)
         except Exception as exc:
