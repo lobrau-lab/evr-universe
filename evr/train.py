@@ -485,7 +485,7 @@ def save_optimizer_state(optimizer, path):
         _atomic_save_npz(path, arrays)
 
 
-def load_optimizer_state(optimizer, path, target_dtype=None):
+def load_optimizer_state(optimizer, path, target_dtype=None, model=None):
     require_mlx()
     p = Path(path)
     if not p.is_file():
@@ -499,6 +499,18 @@ def load_optimizer_state(optimizer, path, target_dtype=None):
             pairs.append((name, arr))
     if not pairs:
         return False
+    if model is not None:
+        trainable = dict(tree_flatten(model.trainable_parameters()))
+        loaded_params = set()
+        for name, arr in pairs:
+            if name in ("step", "learning_rate"):
+                continue
+            param_name, sep, _ = name.rpartition(".")
+            if not sep or param_name not in trainable or tuple(arr.shape) != tuple(trainable[param_name].shape):
+                return False
+            loaded_params.add(param_name)
+        if loaded_params != set(trainable.keys()):
+            return False
     try:
         optimizer.state = tree_unflatten(pairs)
         return True
@@ -638,7 +650,9 @@ def train(args):
     anchors = dict(tree_flatten(model.parameters()))
     optimizer = optim.Adam(learning_rate=args.learning_rate)
     if resume and expand_factor <= 1.0 and model.n_layers == base_n_layers:
-        load_optimizer_state(optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None)
+        load_optimizer_state(
+            optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None, model=model
+        )
 
     run_id = getattr(args, "run_id", None) or prev_meta.get("run_id") or uuid.uuid4().hex[:12]
     stage_id = getattr(args, "stage_id", None) or prev_meta.get("stage_id")

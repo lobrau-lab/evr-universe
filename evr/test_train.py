@@ -283,5 +283,33 @@ class TrainingModelTests(unittest.TestCase):
             self.assertEqual(loaded["header"]["num_layers"], 2)
 
 
+    def test_load_optimizer_state_rejects_mismatched_model_shape_or_layers(self):
+        from evr.train import load_optimizer_state, save_optimizer_state
+
+        with tempfile.TemporaryDirectory() as directory:
+            opt_path = Path(directory) / "model.opt.npz"
+            small = EVRModel(vocab_size=32, hidden_size=8, n_layers=1, n_heads=2)
+            opt = optim.Adam(learning_rate=1e-3)
+            loss_fn = lambda m, x, y: nn.losses.cross_entropy(m(x), y, reduction="mean")
+            _, grads = nn.value_and_grad(small, loss_fn)(
+                small, mx.array([1, 2], dtype=mx.int32), mx.array([2, 3], dtype=mx.int32)
+            )
+            opt.update(small, grads)
+            mx.eval(small.parameters(), opt.state)
+            save_optimizer_state(opt, opt_path)
+
+            larger = EVRModel(vocab_size=32, hidden_size=8, n_layers=2, n_heads=2)
+            fresh_opt = optim.Adam(learning_rate=1e-3)
+            self.assertFalse(load_optimizer_state(fresh_opt, opt_path, model=larger))
+
+            frozen = EVRModel(vocab_size=32, hidden_size=8, n_layers=2, n_heads=2)
+            frozen.embedding.freeze(recurse=True)
+            frozen.layers[0].freeze(recurse=True)
+            self.assertFalse(load_optimizer_state(fresh_opt, opt_path, model=frozen))
+
+            matching = EVRModel(vocab_size=32, hidden_size=8, n_layers=1, n_heads=2)
+            self.assertTrue(load_optimizer_state(fresh_opt, opt_path, model=matching))
+
+
 if __name__ == "__main__":
     unittest.main()
