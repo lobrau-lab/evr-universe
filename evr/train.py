@@ -592,6 +592,8 @@ def train(args):
 
     texts = load_corpus(args.corpus)
     tokenizer = ByteBPETokenizer.load(args.tokenizer) if resume else ByteBPETokenizer().train(texts, args.vocab_size)
+    if not resume and getattr(args, "strict_vocab", False) and tokenizer.vocab_size != args.vocab_size:
+        raise ValueError(f"tokenizer produced {tokenizer.vocab_size} tokens; expected {args.vocab_size}")
     if not 262 <= tokenizer.vocab_size <= 1 << 20:
         raise ValueError("tokenizer vocabulary is outside the supported bound")
 
@@ -856,6 +858,7 @@ def main():
     parser.add_argument("--tbptt-chunk", type=int, default=0, help="truncate BPTT gradients every N tokens (0 disables)")
     parser.add_argument("--train-last-layers", type=int, default=0, help="freeze embedding and earlier layers, training only the last N layers + lm_head (0 trains all)")
     parser.add_argument("--max-loss-increase", type=float, default=0.05)
+    parser.add_argument("--strict-vocab", action="store_true", help="fail early if tokenizer does not reach --vocab-size")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
     apply_profile(args)

@@ -278,9 +278,9 @@ def main() -> int:
     dist_p.add_argument("--source", action="append", type=Path, default=[])
     dist_p.add_argument("--source-dir", action="append", type=Path, default=[])
     dist_p.add_argument("--output", type=Path, default=Path("evr/router.dataset.jsonl"))
-    dist_p.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:11434/v1"))
+    dist_p.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:8080/v1"))
     dist_p.add_argument("--model", required=True)
-    dist_p.add_argument("--token", default="")
+    dist_p.add_argument("--token", default=os.environ.get("EVR_AUTH_TOKEN", ""))
     dist_p.add_argument("--max-examples", type=int, default=200)
 
     train_p = sub.add_parser("train", help="Train EVRRouteClassifier on a labeled routing JSONL")
@@ -300,7 +300,12 @@ def main() -> int:
             sources.extend(iter_repo_files(d))
         if not sources:
             parser.error("provide at least one --source or --source-dir")
-        n = distill_routing_dataset(sources, args.output, args.base_url, args.model, args.token, args.max_examples)
+        token = args.token
+        if not token:
+            auth_file = Path.home() / ".evr" / "auth_token"
+            if auth_file.is_file():
+                token = auth_file.read_text(encoding="utf-8").strip()
+        n = distill_routing_dataset(sources, args.output, args.base_url, args.model, token, args.max_examples)
         print(json.dumps({"output": str(args.output), "written": n}, indent=2))
         return 0
     if args.cmd == "train":

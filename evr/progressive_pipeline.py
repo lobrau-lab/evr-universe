@@ -44,10 +44,10 @@ MODEL_A_CHAT = ModelBlueprint(
     vocab_size=24576,
     seed_hidden_size=384,
     seed_layers=8,
-    seed_heads=8,
+    seed_heads=6,
     target_hidden_size=4096,
     target_layers=42,
-    target_heads=32,
+    target_heads=64,
     target_ffn_size=14336,
 )
 
@@ -57,21 +57,21 @@ MODEL_B_CODE = ModelBlueprint(
     vocab_size=32768,
     seed_hidden_size=384,
     seed_layers=8,
-    seed_heads=8,
+    seed_heads=6,
     target_hidden_size=4096,
     target_layers=42,
-    target_heads=32,
+    target_heads=64,
     target_ffn_size=14336,
 )
 
 BLUEPRINTS = {"model-a": MODEL_A_CHAT, "model-b": MODEL_B_CODE}
 
 GROWTH_STAGES: tuple[Dict[str, int], ...] = (
-    {"stage": 1, "hidden_size": 384, "n_layers": 8, "n_heads": 8},
+    {"stage": 1, "hidden_size": 384, "n_layers": 8, "n_heads": 6},
     {"stage": 2, "hidden_size": 768, "n_layers": 12, "n_heads": 12},
-    {"stage": 3, "hidden_size": 1536, "n_layers": 20, "n_heads": 16},
-    {"stage": 4, "hidden_size": 3072, "n_layers": 32, "n_heads": 24},
-    {"stage": 5, "hidden_size": 4096, "n_layers": 42, "n_heads": 32},
+    {"stage": 3, "hidden_size": 1536, "n_layers": 20, "n_heads": 24},
+    {"stage": 4, "hidden_size": 3072, "n_layers": 32, "n_heads": 48},
+    {"stage": 5, "hidden_size": 4096, "n_layers": 42, "n_heads": 64},
 )
 
 
@@ -297,6 +297,7 @@ def run_progressive_stage(
     stage_id: Optional[str] = None,
     export_evrbin: bool = True,
     quantize_evrbin: str = "fp32",
+    strict_vocab: bool = False,
 ) -> Dict[str, Any]:
     """Train progressively over disk-streamed corpus chunks, optionally expanding width/depth and exporting .evrbin."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -354,6 +355,7 @@ def run_progressive_stage(
             max_loss_increase=max_loss_increase,
             run_id=eff_run_id,
             stage_id=stage_id,
+            strict_vocab=strict_vocab,
             force=True,
         )
         last_step = evr_train(args)
@@ -508,6 +510,7 @@ def main() -> int:
     grow_p.add_argument("--max-steps-per-chunk", type=int, default=10)
     grow_p.add_argument("--learning-rate", type=float, default=1e-4)
     grow_p.add_argument("--max-loss-increase", type=float, default=0.25)
+    grow_p.add_argument("--strict-vocab", action="store_true", help="Fail early if trained tokenizer misses blueprint vocab_size")
 
     args = parser.parse_args()
     if args.cmd == "plan":
@@ -550,6 +553,7 @@ def main() -> int:
             max_steps_per_chunk=args.max_steps_per_chunk,
             learning_rate=args.learning_rate,
             max_loss_increase=args.max_loss_increase,
+            strict_vocab=args.strict_vocab,
         )
         print(json.dumps(res, indent=2))
         return 0
