@@ -18,7 +18,7 @@ from typing import Any, Dict, List, Optional, Sequence
 
 import numpy as np
 
-from evr.distill import TeacherClient, format_example, parse_example, source_chunks
+from evr.distill import TeacherClient, format_example, parse_example, provenance_hash, source_chunks, verification_label
 from evr.export_evrbin import export_model
 from evr.train import train as evr_train
 
@@ -209,11 +209,18 @@ def distill_from_teachers(
             if text in seen:
                 continue
             seen.add(text)
+            source_sha = hashlib.sha256(chunk.encode("utf-8")).hexdigest()
             row = {
                 "text": text,
-                "provenance": "teacher_distillation",
+                "prompt": ex["question"],
+                "answer": ex["answer"],
+                "route": ex["route"],
+                "source": source_sha,
+                "verification": verification_label(ex),
                 "teacher_model": model_name,
-                "source_sha256": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+                "provenance_hash": provenance_hash(chunk, model_name, ex["question"]),
+                "provenance": "teacher_distillation",
+                "source_sha256": source_sha,
                 "captured_at": now_iso,
             }
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")

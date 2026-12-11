@@ -18,6 +18,9 @@ from evr.distill import TeacherClient, source_chunks
 
 ROUTES = ("chat", "code")
 ROUTE_TO_BLUEPRINT = {"chat": "model-a", "code": "model-b"}
+# Below this confidence the router must not silently pick a specialist;
+# callers should ask (or accept an explicit /chat or /code override).
+CONFIDENCE_THRESHOLD = 0.60
 
 ROUTER_TEACHER_SYSTEM = (
     "You are a routing-dataset labeler for a dual-model local AI system. "
@@ -79,20 +82,32 @@ class EVRRouteClassifier:
         stripped = text.strip()
         low = stripped.lower()
         if low.startswith("/chat "):
-            return {"route": "chat", "blueprint": "model-a", "p_chat": 1.0, "p_code": 0.0, "confidence": 1.0, "override": True}
+            return {"route": "chat", "blueprint": "model-a", "p_chat": 1.0, "p_code": 0.0, "confidence": 1.0, "override": True, "needs_clarification": False}
         if low.startswith("/code "):
-            return {"route": "code", "blueprint": "model-b", "p_chat": 0.0, "p_code": 1.0, "confidence": 1.0, "override": True}
+            return {"route": "code", "blueprint": "model-b", "p_chat": 0.0, "p_code": 1.0, "confidence": 1.0, "override": True, "needs_clarification": False}
         idx = featurize(stripped, self.num_buckets)
         _, _, _, probs = self._forward(idx)
         p_chat, p_code = float(probs[0]), float(probs[1])
+        confidence = max(p_chat, p_code)
+        if confidence < CONFIDENCE_THRESHOLD:
+            return {
+                "route": None,
+                "blueprint": None,
+                "p_chat": round(p_chat, 6),
+                "p_code": round(p_code, 6),
+                "confidence": round(confidence, 6),
+                "override": False,
+                "needs_clarification": True,
+            }
         route = "code" if p_code >= p_chat else "chat"
         return {
             "route": route,
             "blueprint": ROUTE_TO_BLUEPRINT[route],
             "p_chat": round(p_chat, 6),
             "p_code": round(p_code, 6),
-            "confidence": round(max(p_chat, p_code), 6),
+            "confidence": round(confidence, 6),
             "override": False,
+            "needs_clarification": False,
         }
 
     def fit(self, records: Sequence[Tuple[str, int]], epochs: int = 25, lr: float = 5e-3, l2: float = 1e-4, seed: int = 7) -> Dict[str, float]:
@@ -249,7 +264,12 @@ def distill_routing_dataset(
             if parsed is None or parsed["prompt"] in seen:
                 continue
             seen.add(parsed["prompt"])
-            fh.write(json.dumps({**parsed, "provenance": "teacher_distillation"}, ensure_ascii=False) + "\n")
+            fh.write(json.dumps({
+                **parsed,
+                "provenance": "teacher_distillation",
+                "teacher_model": model,
+                "provenance_hash": hashlib.sha256(f"{chunk}\n{model}\n{parsed['prompt']}".encode("utf-8")).hexdigest(),
+            }, ensure_ascii=False) + "\n")
             written += 1
     if written == 0:
         raise RuntimeError(f"teacher {model!r} at {base_url} produced 0 valid routing examples")

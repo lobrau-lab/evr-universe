@@ -42,6 +42,32 @@ class EVRRouterTests(unittest.TestCase):
         self.assertEqual(forced_code["route"], "code")
         self.assertTrue(forced_code["override"])
 
+    def test_low_confidence_requests_clarification(self):
+        from server.adapters.evr_model_provider import select_model_path
+
+        clf = EVRRouteClassifier(num_buckets=512, embed_dim=32, hidden_dim=16)
+        clf.emb[:] = 0
+        clf.w1[:] = 0
+        clf.b1[:] = 0
+        clf.w2[:] = 0
+        clf.b2[:] = 0
+        pred = clf.predict("some ambiguous words here")
+        self.assertIsNone(pred["route"])
+        self.assertTrue(pred["needs_clarification"])
+        self.assertLess(pred["confidence"], 0.6)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            router_bin = tmp_path / "router.npz"
+            clf.save(router_bin)
+            with self.assertRaisesRegex(ValueError, "confidence"):
+                select_model_path(
+                    "some ambiguous words here",
+                    chat_model=str(tmp_path / "a.evrbin"),
+                    code_model=str(tmp_path / "b.evrbin"),
+                    router_path=str(router_bin),
+                )
+
     def test_distill_routing_dataset_and_load(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
@@ -55,6 +81,9 @@ class EVRRouterTests(unittest.TestCase):
             records = load_routing_dataset(out)
             self.assertEqual(len(records), 1)
             self.assertEqual(records[0][1], 1)
+            raw = json.loads(out.read_text(encoding="utf-8").strip())
+            self.assertEqual(raw["teacher_model"], "mock-teacher")
+            self.assertTrue(raw["provenance_hash"])
 
     def test_evr_model_provider_select_model_path_and_discover_auto(self):
         from server.adapters.discover_providers import sync_models

@@ -51,23 +51,98 @@ class ByteBPETokenizer:
         return result
 
     def train(self, texts, vocab_size=1024):
-        sequences = [self._initial_sequence(text) for text in texts]
+        # Weighted word-chunk BPE training. Texts are split into
+        # whitespace-delimited chunks (special tokens stay atomic); merges
+        # are learned within chunks only, never across whitespace. This is
+        # the standard pre-tokenization used by production BPE trainers and
+        # keeps the evr-byte-bpe-v1 format unchanged (old tokenizers still
+        # load and encode identically; only *newly trained* merges differ
+        # from the previous whole-sequence recount, which was
+        # O(vocab_size * corpus_tokens) and infeasible at 24576/32768).
+        # Merge choice remains deterministic: highest weighted pair count,
+        # then lexicographically smallest pair.
+        import heapq
+        from collections import Counter, defaultdict
+
         target_size = max(FIRST_MERGE_ID, int(vocab_size))
+
+        def units_for_text(text):
+            for segment in self._segments(text):
+                if segment in SPECIAL_TO_ID:
+                    yield (SPECIAL_TO_ID[segment],)
+                else:
+                    for chunk in re.findall(r"\S+|\s+", segment):
+                        yield tuple(chunk.encode("utf-8"))
+
+        unit_weights: Counter = Counter()
+        for text in texts:
+            for unit in units_for_text(text):
+                if len(unit) > 1:
+                    unit_weights[unit] += 1
+        units = [[list(unit), weight] for unit, weight in unit_weights.items()]
+
+        def unit_pairs(seq):
+            counts = Counter()
+            for left, right in zip(seq, seq[1:]):
+                if left not in ID_TO_SPECIAL and right not in ID_TO_SPECIAL:
+                    counts[(left, right)] += 1
+            return counts
+
+        pair_counts = Counter()
+        pair_units = defaultdict(set)
+        unit_pair_counts = []
+        for idx, (seq, weight) in enumerate(units):
+            counts = unit_pairs(seq)
+            unit_pair_counts.append(counts)
+            for pair, n in counts.items():
+                pair_counts[pair] += n * weight
+                pair_units[pair].add(idx)
+        heap = [(-n, pair) for pair, n in pair_counts.items()]
+        heapq.heapify(heap)
+
         while self.next_id < target_size:
-            counts = {}
-            for sequence in sequences:
-                for left, right in zip(sequence, sequence[1:]):
-                    if left not in ID_TO_SPECIAL and right not in ID_TO_SPECIAL:
-                        counts[(left, right)] = counts.get((left, right), 0) + 1
-            if not counts:
+            # Lazy heap: pair counts for pre-existing pairs never increase
+            # during merges (only new pairs involving the merged token are
+            # created), so stale entries overestimate and are corrected on
+            # pop by re-pushing the current count.
+            pair = None
+            while heap:
+                neg_count, candidate = heapq.heappop(heap)
+                current = pair_counts.get(candidate, 0)
+                if current == 0:
+                    continue
+                if current != -neg_count:
+                    heapq.heappush(heap, (-current, candidate))
+                    continue
+                pair = candidate
                 break
-            highest = max(counts.values())
-            pair = min(pair for pair, count in counts.items() if count == highest)
+            if pair is None:
+                break
             merged_id = self.next_id
             self.merges.append((pair[0], pair[1], merged_id))
             self.tokens[merged_id] = self.tokens[pair[0]] + self.tokens[pair[1]]
-            sequences = [self._merge_pair(sequence, pair, merged_id) for sequence in sequences]
             self.next_id += 1
+            affected = list(pair_units.get(pair, ()))
+            for idx in affected:
+                seq, weight = units[idx]
+                for old_pair, n in unit_pair_counts[idx].items():
+                    pair_counts[old_pair] -= n * weight
+                    if pair_counts[old_pair] <= 0:
+                        del pair_counts[old_pair]
+                    bucket = pair_units.get(old_pair)
+                    if bucket is not None:
+                        bucket.discard(idx)
+                        if not bucket:
+                            del pair_units[old_pair]
+                units[idx][0] = self._merge_pair(seq, pair, merged_id)
+                new_counts = unit_pairs(units[idx][0])
+                unit_pair_counts[idx] = new_counts
+                for new_pair, n in new_counts.items():
+                    created = new_pair not in pair_counts
+                    pair_counts[new_pair] += n * weight
+                    pair_units[new_pair].add(idx)
+                    if created:
+                        heapq.heappush(heap, (-pair_counts[new_pair], new_pair))
         return self
 
     def encode(self, text):
@@ -78,9 +153,31 @@ class ByteBPETokenizer:
         return self._apply_merges(list(text.encode("utf-8")))
 
     def _apply_merges(self, sequence):
-        for left, right, merged_id in self.merges:
-            sequence = self._merge_pair(sequence, (left, right), merged_id)
-        return sequence
+        # Apply merges in rank order by repeatedly merging the
+        # lowest-rank pair present. Equivalent to scanning the full merge
+        # list once per sequence, but only touches ranks that occur, which
+        # keeps encoding feasible at 24576/32768 vocabularies.
+        if not self.merges or len(sequence) < 2:
+            return sequence
+        if getattr(self, "_rank_cache_len", -1) != len(self.merges):
+            self._merge_rank = {(left, right): rank
+                                  for rank, (left, right, _m) in enumerate(self.merges)}
+            self._rank_cache_len = len(self.merges)
+        rank_of = self._merge_rank
+        seq = list(sequence)
+        while len(seq) >= 2:
+            best_rank = None
+            best_pair = None
+            for i in range(len(seq) - 1):
+                r = rank_of.get((seq[i], seq[i + 1]))
+                if r is not None and (best_rank is None or r < best_rank):
+                    best_rank, best_pair = r, (seq[i], seq[i + 1])
+                    if r == 0:
+                        break
+            if best_pair is None:
+                break
+            seq = self._merge_pair(seq, best_pair, self.merges[best_rank][2])
+        return seq
 
     def decode(self, ids):
         pieces = []

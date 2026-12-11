@@ -8,6 +8,7 @@ resulting JSONL should be reviewed before training.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -24,9 +25,13 @@ MAX_RESPONSE_BYTES = 256 << 10
 DEFAULT_SYSTEM = (
     "You are a training-data writer for a local English-only language model. "
     "Use only the supplied source excerpt. Do not invent facts, secrets, paths, or results. "
-    "Return exactly one JSON object with string fields question, answer, and verify. "
+    'Return exactly one JSON object with string fields question, answer, verify, and route. '
+    'The route must be "chat" for conversation, explanation, or creative writing, '
+    'or "code" for programming, debugging, scripting, macOS, or system tasks. '
     "Do not include hidden chain-of-thought; provide a concise answer or a short observable procedure."
 )
+
+ROUTES = ("chat", "code")
 
 
 def source_chunks(paths: Iterable[Path], max_chars: int = 2400) -> Iterable[str]:
@@ -104,12 +109,34 @@ def parse_example(raw: str) -> dict[str, str] | None:
         return None
     question = str(value.get("question", "")).strip()
     answer = str(value.get("answer", "")).strip()
-    verify = str(value.get("verify", "PASS")).strip() or "PASS"
+    # A missing verify claim is never upgraded to PASS: the record stays
+    # flagged for human review instead of asserting a check that did not run.
+    verify = str(value.get("verify", "")).strip() or "human_review_required"
+    route = str(value.get("route", "")).strip().lower()
+    if route not in ROUTES:
+        return None
     if not question or not answer or not is_safe_text(question + "\n" + answer):
         return None
     if not is_english_only_text(question + "\n" + answer):
         return None
-    return {"question": question, "answer": answer, "verify": verify}
+    return {"question": question, "answer": answer, "verify": verify, "route": route}
+
+
+def verification_label(example: dict[str, str]) -> str:
+    """Honest verification basis for a teacher record.
+
+    The teacher's own verify token is a self-report, not a deterministic
+    check, so records also carry the human-review requirement explicitly.
+    """
+    verify = example.get("verify", "")
+    if verify == "human_review_required":
+        return "human_review_required"
+    return f"teacher_reported={verify};human_review_required"
+
+
+def provenance_hash(source_chunk: str, teacher_model: str, question: str) -> str:
+    payload = f"{source_chunk}\n{teacher_model}\n{question}"
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def format_example(example: dict[str, str]) -> str:
@@ -138,7 +165,7 @@ def distill(
         raise ValueError("no safe English source chunks were found")
     random.Random(seed).shuffle(chunks)
     client = TeacherClient(base_url, model, api_key)
-    records: list[str] = []
+    records: list[dict] = []
     seen: set[str] = set()
     if append and output.exists():
         for line in output.read_text(encoding="utf-8").splitlines():
@@ -149,7 +176,7 @@ def distill(
                 continue
             if isinstance(text, str) and text not in seen:
                 seen.add(text)
-                records.append(text)
+                records.append(record)
     target = min(max_examples, len(chunks) + len(records))
     print(f"starting distillation: {len(chunks)} chunks, target {target} examples via {model}", flush=True)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -168,18 +195,27 @@ def distill(
         text = format_example(example)
         if text not in seen:
             seen.add(text)
-            records.append(text)
+            records.append({
+                "text": text,
+                "prompt": example["question"],
+                "answer": example["answer"],
+                "route": example["route"],
+                "source": hashlib.sha256(chunk.encode("utf-8")).hexdigest(),
+                "verification": verification_label(example),
+                "teacher_model": model,
+                "provenance_hash": provenance_hash(chunk, model, example["question"]),
+            })
             if not wrote_header:
-                output.write_text("".join(json.dumps({"text": item}, ensure_ascii=False) + "\n" for item in records), encoding="utf-8")
+                output.write_text("".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8")
                 wrote_header = True
             else:
                 with output.open("a", encoding="utf-8") as fh:
-                    fh.write(json.dumps({"text": text}, ensure_ascii=False) + "\n")
+                    fh.write(json.dumps(records[-1], ensure_ascii=False) + "\n")
             print(f"[{len(records)}/{target}] wrote example (chunk {idx}/{len(chunks)})", flush=True)
     if not records:
         raise RuntimeError("teacher produced no usable examples")
     if not wrote_header:
-        output.write_text("".join(json.dumps({"text": text}, ensure_ascii=False) + "\n" for text in records), encoding="utf-8")
+        output.write_text("".join(json.dumps(record, ensure_ascii=False) + "\n" for record in records), encoding="utf-8")
     print(f"wrote {len(records)} examples to {output}")
     return len(records)
 
@@ -189,7 +225,8 @@ def main() -> None:
     parser.add_argument("--source", action="append", type=Path, default=[])
     parser.add_argument("--source-dir", action="append", type=Path, default=[])
     parser.add_argument("--output", type=Path, default=Path("evr/corpus.distilled.jsonl"))
-    parser.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:11434/v1"))
+    parser.add_argument("--base-url", default=os.environ.get("EVR_TEACHER_URL", "http://127.0.0.1:8080/v1"),
+                        help="teacher endpoint; the sole EVR gateway evrd (override only for a provider registered behind evrd)")
     parser.add_argument("--model", default=os.environ.get("EVR_TEACHER_MODEL", ""))
     parser.add_argument("--api-key-env", default="EVR_TEACHER_API_KEY")
     parser.add_argument("--max-examples", type=int, default=100)
@@ -204,8 +241,13 @@ def main() -> None:
         paths.extend(iter_repo_files(source_dir))
     if not paths:
         parser.error("provide at least one --source or --source-dir")
+    api_key = os.environ.get(args.api_key_env, "") or os.environ.get("EVR_AUTH_TOKEN", "")
+    if not api_key:
+        auth_file = Path.home() / ".evr" / "auth_token"
+        if auth_file.is_file():
+            api_key = auth_file.read_text(encoding="utf-8").strip()
     try:
-        distill(paths, args.output, args.base_url, args.model, os.environ.get(args.api_key_env, ""), args.max_examples, args.max_chars, args.seed, args.append)
+        distill(paths, args.output, args.base_url, args.model, api_key, args.max_examples, args.max_chars, args.seed, args.append)
     except (OSError, RuntimeError, ValueError) as error:
         parser.error(str(error))
 

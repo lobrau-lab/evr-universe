@@ -45,3 +45,6 @@ providers.json
 *.pth
 *.onnx
 *.gguf
+
+# OpenCode session transcripts
+session-*.md

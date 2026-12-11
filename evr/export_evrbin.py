@@ -126,9 +126,11 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     if quantize not in ("fp32", "int8"):
         raise ValueError(f"unsupported quantize mode {quantize!r}; expected 'fp32' or 'int8'")
     tokenizer = ByteBPETokenizer.load(tokenizer_file)
-    if (not 0 < hidden_size <= 0xFFFFFFFF or not 1 <= num_layers <= 48 or
+    # 4096 matches the loader caps (load_evrbin and kernel kMaxHiddenSize);
+    # exporting beyond it writes an artifact no runtime can load.
+    if (not 0 < hidden_size <= 4096 or not 1 <= num_layers <= 48 or
             not 1 <= num_heads <= hidden_size or hidden_size % num_heads):
-        raise ValueError("hidden size must be divisible by positive layer/head counts")
+        raise ValueError("hidden size must be <= 4096 and divisible by positive layer/head counts")
     head_size = hidden_size // num_heads
     expected_state_size = num_layers * num_heads * head_size * head_size
     if state_size != expected_state_size or state_size > 0xFFFFFFFF:

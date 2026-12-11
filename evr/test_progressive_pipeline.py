@@ -50,6 +50,7 @@ class ProgressivePipelineTests(unittest.TestCase):
                 "question": "What powers local inference on macOS Tahoe?",
                 "answer": "Swift 6 and Apple Metal.",
                 "verify": "PASS",
+                "route": "code",
             })
             with mock.patch("evr.progressive_pipeline.TeacherClient.complete", return_value=canned):
                 wrote = distill_from_teachers(
@@ -60,6 +61,11 @@ class ProgressivePipelineTests(unittest.TestCase):
                 )
             self.assertEqual(wrote, 1)
             self.assertIn("Apple Metal", distilled_file.read_text(encoding="utf-8"))
+            record = json.loads(distilled_file.read_text(encoding="utf-8").strip())
+            self.assertEqual(record["route"], "code")
+            self.assertEqual(record["teacher_model"], "mock-teacher")
+            self.assertTrue(record["provenance_hash"])
+            self.assertIn("human_review_required", record["verification"])
 
     def test_chunking_quantization_and_evrbin_export_roundtrip(self):
         with tempfile.TemporaryDirectory() as tmp:

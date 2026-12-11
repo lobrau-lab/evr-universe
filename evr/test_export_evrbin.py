@@ -52,6 +52,19 @@ class ExportTests(unittest.TestCase):
                 export_model(weights_path, tokenizer_path, output, hidden_size=2, state_size=4)
             self.assertEqual(output.read_bytes(), b"keep")
 
+    def test_export_rejects_hidden_size_above_loader_cap(self):
+        # Model A/B artifacts were written with hidden=4128 while both loaders
+        # cap at 4096, producing unloadable files. Export must refuse early.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            tokenizer_path = root / "tokenizer.json"
+            ByteBPETokenizer().train(["small sample"], vocab_size=270).save(tokenizer_path)
+            weights_path = root / "weights.npz"
+            np.savez(weights_path, projection=np.ones((2, 2), dtype=np.float32))
+            with self.assertRaisesRegex(ValueError, "4096"):
+                export_model(weights_path, tokenizer_path, root / "model.evrbin",
+                             hidden_size=4128, state_size=4128, num_layers=1, num_heads=1)
+
     def test_export_rejects_inconsistent_recurrent_state_dimensions(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
