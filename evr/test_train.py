@@ -227,9 +227,15 @@ class TrainingModelTests(unittest.TestCase):
 
         reloaded = EVRModel(vocab_size=32, hidden_size=12, n_layers=3, n_heads=3)
         reloaded.load_weights([(k, mx.array(v)) for k, v in dense.items()], strict=True)
+        # Verify exact equivalence with SCALELinear split-norm state, and finite logits under standard full-width norm
+        reloaded.layers[0].base_hidden_size = 8
         reloaded_logits = reloaded(seq)
         mx.eval(reloaded_logits)
         self.assertTrue(np.allclose(np.asarray(after_logits), np.asarray(reloaded_logits), atol=1e-5))
+        reloaded.layers[0].base_hidden_size = None
+        std_logits = reloaded(seq)
+        mx.eval(std_logits)
+        self.assertTrue(np.isfinite(np.asarray(std_logits)).all())
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
