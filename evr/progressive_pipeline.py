@@ -290,6 +290,7 @@ def run_progressive_stage(
     lines_per_chunk: int = 2500,
     dtype: str = "bf16",
     memory_budget_gb: float = 24.0,
+    learning_rate: float = 1e-4,
     max_loss_increase: Optional[float] = None,
     run_id: Optional[str] = None,
     stage_id: Optional[str] = None,
@@ -340,7 +341,7 @@ def run_progressive_stage(
             eval_batches=2,
             save_every=0,
             keep_checkpoints=2,
-            learning_rate=3e-4,
+            learning_rate=learning_rate,
             anchor_strength=1e-5,
             max_grad_norm=1.0,
             seed=7 + idx,
@@ -488,6 +489,7 @@ def main() -> int:
     grow_p.add_argument("--start-stage", type=int, default=1)
     grow_p.add_argument("--end-stage", type=int, default=2)
     grow_p.add_argument("--max-steps-per-chunk", type=int, default=10)
+    grow_p.add_argument("--learning-rate", type=float, default=1e-4)
     grow_p.add_argument("--max-loss-increase", type=float, default=0.25)
 
     args = parser.parse_args()
@@ -529,6 +531,7 @@ def main() -> int:
             start_stage=args.start_stage,
             end_stage=args.end_stage,
             max_steps_per_chunk=args.max_steps_per_chunk,
+            learning_rate=args.learning_rate,
             max_loss_increase=args.max_loss_increase,
         )
         print(json.dumps(res, indent=2))
