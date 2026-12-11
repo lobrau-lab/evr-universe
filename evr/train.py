@@ -634,6 +634,8 @@ def train(args):
     value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength, tbptt_chunk=tbptt_chunk))
     eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
+    if initial_loss is not None:
+        print(f"initial evaluation loss={initial_loss:.4f} perplexity={math.exp(min(initial_loss, 20)):.2f}")
 
     start_step = int(prev_meta.get("step", 0)) if resume else 0
     steps_per_epoch = max(1, math.ceil(len(train_examples) / batch_size))
