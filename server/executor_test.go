@@ -150,3 +150,56 @@ func TestOSCMessageIsSentOnlyToConfiguredLoopback(t *testing.T) {
 		t.Fatalf("unexpected OSC datagram: %x", buffer[:n])
 	}
 }
+
+func TestOrdinarySourceFilesStayAccessible(t *testing.T) {
+	executor := testExecutor(t)
+	for _, name := range []string{"tokenizer.json", "keys.py", "monkey.md", "hotkey.c", "query.sql"} {
+		if err := os.WriteFile(filepath.Join(executor.root, name), []byte("content"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := executor.Execute(context.Background(), ActionRequest{Action: "read_file", Path: name}); err != nil {
+			t.Errorf("read_file(%q) = %v, want readable", name, err)
+		}
+	}
+	result, err := executor.Execute(context.Background(), ActionRequest{Action: "ls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := result.Data.([]string)
+	seen := map[string]bool{}
+	for _, name := range listed {
+		seen[name] = true
+	}
+	for _, name := range []string{"tokenizer.json", "keys.py"} {
+		if !seen[name] {
+			t.Fatalf("ls hid an ordinary source file: %v", listed)
+		}
+	}
+}
+
+func TestSensitiveFilesStayProtected(t *testing.T) {
+	executor := testExecutor(t)
+	for _, name := range []string{"server.pem", "tls.key", "bundle.p12", "id_rsa", "vault.kdbx", "keys.txt"} {
+		if err := os.WriteFile(filepath.Join(executor.root, name), []byte("secret"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"server.pem", "tls.key", "bundle.p12", "id_rsa", "vault.kdbx"} {
+		if _, err := executor.Execute(context.Background(), ActionRequest{Action: "read_file", Path: name}); err == nil {
+			t.Errorf("read_file(%q) unexpectedly succeeded", name)
+		}
+	}
+	if _, err := executor.Execute(context.Background(), ActionRequest{Action: "read_file", Path: "keys.txt"}); err != nil {
+		t.Errorf("read_file(keys.txt) = %v, want readable", err)
+	}
+	result, err := executor.Execute(context.Background(), ActionRequest{Action: "ls"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listed, _ := result.Data.([]string)
+	for _, name := range listed {
+		if name == "id_rsa" || name == "server.pem" {
+			t.Fatalf("ls exposed a sensitive file: %v", listed)
+		}
+	}
+}

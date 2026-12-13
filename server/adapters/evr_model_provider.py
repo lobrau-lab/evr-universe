@@ -66,6 +66,7 @@ def _build_evr_token_stream(
     """Encode full system + multi-turn conversation + tool schemas for EVR, trimming oldest middle turns if > max_context_tokens."""
     sys_parts: List[str] = []
     turns: List[tuple[str, str]] = []
+    clipped = False
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -73,6 +74,11 @@ def _build_evr_token_stream(
         content = str(msg.get("content") or "").strip()
         if not content:
             continue
+        if len(content) > max_context_tokens:
+            # Every token costs at least one byte, so clipping here bounds the
+            # O(merges x bytes) BPE pass instead of running it on a huge paste.
+            content = content[-max_context_tokens:]
+            clipped = True
         if role == "system":
             sys_parts.append(content)
         elif role == "assistant":
@@ -120,6 +126,9 @@ def _build_evr_token_stream(
     for chunk in reversed(kept_rev):
         tokens.extend(chunk)
     tokens.extend(suffix)
+    if clipped or len(kept_rev) != len(encoded_turns):
+        print(f"evr adapter: prompt did not fit {max_context_tokens} tokens; "
+              "older turns and long message bodies were dropped", file=sys.stderr)
     return tokens
 
 

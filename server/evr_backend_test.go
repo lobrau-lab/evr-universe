@@ -6,7 +6,9 @@ import (
 	"context"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
+	"time"
 )
 
 func TestEVRBackendSnapshotRestoresDeterministicGeneration(t *testing.T) {
@@ -77,4 +79,70 @@ func TestEVRBackendSnapshotRestoresDeterministicGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = sampled
+}
+
+func TestEVRBackendBoundsAndReportsOversizedPrompt(t *testing.T) {
+	modelPath := os.Getenv("EVR_TEST_MODEL")
+	if modelPath == "" {
+		t.Skip("set EVR_TEST_MODEL to run native backend integration test")
+	}
+	engine, err := NewEVRBackend(modelPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backend, ok := engine.(*EVRBackend)
+	if !ok {
+		t.Fatalf("backend type %T", engine)
+	}
+	start := time.Now()
+	tokens, clipped, err := backend.buildPrompt([]Message{
+		{Role: "system", Content: "Follow the instructions."},
+		{Role: "user", Content: strings.Repeat("log line\n", 60_000)},
+		{Role: "user", Content: "Answer with the single word ok."},
+	})
+	encoded := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !clipped {
+		t.Fatal("oversized prompt was not reported as clipped")
+	}
+	if len(tokens) > maxPromptTokens {
+		t.Fatalf("prompt of %d tokens exceeds the %d budget", len(tokens), maxPromptTokens)
+	}
+	if encoded > 3*time.Second {
+		t.Fatalf("encoding was not bounded before the merge passes: %v", encoded)
+	}
+	t.Logf("buildPrompt encoded 540KB of text in %v (%d prompt tokens)", encoded.Round(time.Millisecond), len(tokens))
+	sysID, _ := backend.tokenizer.EncodeSpecial("<|sys|>")
+	userID, _ := backend.tokenizer.EncodeSpecial("<|usr|>")
+	answerID, _ := backend.tokenizer.EncodeSpecial("<|evr|>")
+	if tokens[0] != sysID {
+		t.Fatal("system turn was not preserved first")
+	}
+	if tokens[len(tokens)-1] != answerID {
+		t.Fatal("answer marker is not the final prompt token")
+	}
+	var newestKept bool
+	for _, id := range tokens {
+		if id == userID {
+			newestKept = true
+		}
+	}
+	if !newestKept {
+		t.Fatal("no user turn was preserved")
+	}
+	result, err := backend.GenerateWithOptions(context.Background(), []Message{
+		{Role: "user", Content: strings.Repeat("log line\n", 60_000)},
+		{Role: "user", Content: "Answer with the single word ok."},
+	}, GenerateOptions{MaxTokens: 16, Temperature: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result.PromptClipped {
+		t.Fatal("generation did not report the clipped prompt")
+	}
+	if result.Content == "" {
+		t.Fatal("clipped prompt produced no answer")
+	}
 }

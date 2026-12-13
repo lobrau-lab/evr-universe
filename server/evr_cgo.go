@@ -116,35 +116,9 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 		maxTokens = maxAllowedOutTokens
 	}
 
-	tokens := make([]uint32, 0)
-	for _, message := range messages {
-		role := strings.ToLower(message.Role)
-		marker := ""
-		switch role {
-		case "system", "developer":
-			marker = "<|sys|>"
-		case "user":
-			marker = "<|usr|>"
-		case "assistant":
-			marker = "<|evr|>"
-		case "tool":
-			marker = "<|verify|>"
-		default:
-			return ChatResult{}, fmt.Errorf("unsupported message role %q", message.Role)
-		}
-		roleID, _ := b.tokenizer.EncodeSpecial(marker)
-		tokens = append(tokens, roleID)
-		tokens = append(tokens, b.tokenizer.EncodeUntrustedText(message.Content)...)
-		endID, _ := b.tokenizer.EncodeSpecial("<|eom|>")
-		tokens = append(tokens, endID)
-		if len(tokens) > maxPromptTokens {
-			return ChatResult{}, errors.New("prompt exceeds EVR token limit")
-		}
-	}
-	answerID, _ := b.tokenizer.EncodeSpecial("<|evr|>")
-	tokens = append(tokens, answerID)
-	if len(tokens) > maxPromptTokens {
-		return ChatResult{}, errors.New("prompt exceeds EVR token limit")
+	tokens, promptClipped, err := b.buildPrompt(messages)
+	if err != nil {
+		return ChatResult{}, err
 	}
 
 	var logits []float32
@@ -192,7 +166,100 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 	if err != nil {
 		return ChatResult{}, err
 	}
-	return ChatResult{Content: decoded, Truncated: !completed}, nil
+	return ChatResult{Content: decoded, Truncated: !completed, PromptClipped: promptClipped}, nil
+}
+
+// buildPrompt encodes a conversation into the fixed native token window.
+//
+// Content is clipped by byte length *before* the BPE merge passes (one byte is
+// the cheapest possible token), so a multi-hundred-kilobyte paste cannot pin the
+// model lock inside an O(merges x bytes) encode. System turns are admitted
+// first, then the newest conversation turns; when the newest turn still does not
+// fit, the tail of that turn is kept, matching the rule already used by
+// server/adapters/evr_model_provider.py. The second result says whether
+// anything was dropped so the caller can report it instead of hiding it.
+func (b *EVRBackend) buildPrompt(messages []Message) ([]uint32, bool, error) {
+	answerID, hasAnswer := b.tokenizer.EncodeSpecial("<|evr|>")
+	endID, hasEnd := b.tokenizer.EncodeSpecial("<|eom|>")
+	if !hasAnswer || !hasEnd {
+		return nil, false, errors.New("tokenizer is missing structural tokens")
+	}
+	budget := maxPromptTokens - 1
+	clipped := false
+	encodeTurn := func(content, marker string) ([]uint32, error) {
+		roleID, ok := b.tokenizer.EncodeSpecial(marker)
+		if !ok {
+			return nil, fmt.Errorf("tokenizer is missing structural token %s", marker)
+		}
+		if len(content) > budget {
+			content = content[len(content)-budget:]
+			clipped = true
+		}
+		body := b.tokenizer.EncodeUntrustedText(content)
+		turn := make([]uint32, 0, len(body)+2)
+		turn = append(turn, roleID)
+		turn = append(turn, body...)
+		return append(turn, endID), nil
+	}
+	var system []uint32
+	var turns [][]uint32
+	for _, message := range messages {
+		marker := ""
+		switch strings.ToLower(message.Role) {
+		case "system", "developer":
+			marker = "<|sys|>"
+		case "user":
+			marker = "<|usr|>"
+		case "assistant":
+			marker = "<|evr|>"
+		case "tool":
+			marker = "<|verify|>"
+		default:
+			return nil, false, fmt.Errorf("unsupported message role %q", message.Role)
+		}
+		turn, err := encodeTurn(message.Content, marker)
+		if err != nil {
+			return nil, false, err
+		}
+		if marker == "<|sys|>" {
+			if len(system)+len(turn) <= budget {
+				system = append(system, turn...)
+			} else {
+				clipped = true
+			}
+			continue
+		}
+		turns = append(turns, turn)
+	}
+	kept := make([][]uint32, 0, len(turns))
+	used := len(system) + 1
+	for i := len(turns) - 1; i >= 0; i-- {
+		turn := turns[i]
+		if used+len(turn) > budget {
+			if i != len(turns)-1 {
+				break
+			}
+			room := budget - used - 1
+			if room < 1 {
+				break
+			}
+			body := turn[1 : len(turn)-1]
+			trimmed := make([]uint32, 0, room+2)
+			trimmed = append(trimmed, turn[0])
+			trimmed = append(trimmed, body[len(body)-room:]...)
+			turn = append(trimmed, endID)
+		}
+		kept = append([][]uint32{turn}, kept...)
+		used += len(turn)
+	}
+	if len(kept) != len(turns) {
+		clipped = true
+	}
+	tokens := append([]uint32(nil), system...)
+	for _, turn := range kept {
+		tokens = append(tokens, turn...)
+	}
+	return append(tokens, answerID), clipped, nil
 }
 
 // stopTokens mirrors evr/chat.py: an answer ends at the end-of-message marker,
@@ -230,6 +297,11 @@ func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]fl
 		}
 		if C.evr_reset(b.handle) != C.EVR_OK {
 			return nil, errors.New("native state reset failed")
+		}
+		if len(text) > maxPromptTokens {
+			// Rejected before encoding: a token costs at least one byte, so this
+			// input can never fit, and the BPE passes are O(merges x bytes).
+			return nil, errors.New("embedding input exceeds EVR token limit")
 		}
 		tokens := b.tokenizer.EncodeUntrustedText(text)
 		if len(tokens) > maxPromptTokens {

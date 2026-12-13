@@ -28,6 +28,9 @@ type ChatResult struct {
 	// Truncated reports that generation stopped because it hit the output
 	// token limit rather than finishing, so the API can say "length".
 	Truncated bool `json:"-"`
+	// PromptClipped reports that the context window could not hold the whole
+	// conversation, so older content was dropped before inference.
+	PromptClipped bool `json:"-"`
 }
 
 type BackendEngine interface {

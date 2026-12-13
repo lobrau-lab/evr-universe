@@ -291,14 +291,23 @@ func (e *ActionExecutor) scopedFile(name string) (string, error) {
 	return filepath.Join(e.root, name), nil
 }
 
+// Exact names and real extensions only: a substring rule blocked ordinary source
+// files (tokenizer.json, keys.py, hotkey.c) while adding no protection.
+var sensitiveExactNames = map[string]bool{
+	"id_rsa": true, "id_dsa": true, "id_ecdsa": true, "id_ed25519": true,
+	"netrc": true, "_netrc": true, "credentials": true, "secrets": true, "shadow": true,
+}
+
+var sensitiveExtensions = map[string]bool{
+	".pem": true, ".key": true, ".p12": true, ".pfx": true, ".kdbx": true, ".asc": true,
+}
+
 func sensitiveFileName(name string) bool {
 	lower := strings.ToLower(name)
-	for _, denied := range []string{".env", "secret", "credential", "token", "password", ".pem", ".key", "id_rsa", "id_ed25519"} {
-		if strings.Contains(lower, denied) {
-			return true
-		}
+	if sensitiveExactNames[lower] || strings.HasPrefix(lower, ".env") {
+		return true
 	}
-	return false
+	return sensitiveExtensions[filepath.Ext(lower)]
 }
 
 func (e *ActionExecutor) listProcesses(ctx context.Context) (ActionResult, error) {

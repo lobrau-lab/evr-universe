@@ -288,6 +288,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		result = ChatResult{Content: content}
 	}
 	unlockModel()
+	if result.PromptClipped {
+		log.Printf("model %s: prompt did not fit the backend context window, older turns were dropped", modelID)
+		w.Header().Set("X-EVR-Prompt-Truncated", "true")
+	}
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return

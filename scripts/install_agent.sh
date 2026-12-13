@@ -58,6 +58,12 @@ if [ ! -f "$model" ]; then
 fi
 
 model=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$model")
+providers_file="$root/providers.json"
+if [ ! -f "$providers_file" ]; then
+  echo "No providers.json at $providers_file; the gateway will serve evr-local only." >&2
+  echo "Generate one with: python3 server/adapters/discover_providers.py --providers-file providers.json" >&2
+  providers_file=""
+fi
 if ! python3 -c 'import socket,sys; s=socket.socket(); s.bind(("127.0.0.1",8080)); s.close()' 2>/dev/null; then
   echo "127.0.0.1:8080 is already in use; stop its owner before installing." >&2
   exit 1
@@ -109,13 +115,13 @@ codesign --verify --deep --strict "$temporary_binary"
 chmod 700 "$temporary_binary"
 mv "$temporary_binary" "$binary"
 
-EVR_AUTH_TOKEN="$EVR_AUTH_TOKEN" python3 - "$root/launchd/$label.plist" "$plist" "$binary" "$root" "$model" "$log_dir" <<'PY'
+EVR_AUTH_TOKEN="$EVR_AUTH_TOKEN" python3 - "$root/launchd/$label.plist" "$plist" "$binary" "$root" "$model" "$log_dir" "$providers_file" <<'PY'
 import os
 import plistlib
 import re
 import sys
 
-template, destination, binary, workspace, model, log_dir = sys.argv[1:]
+template, destination, binary, workspace, model, log_dir, providers_file = sys.argv[1:]
 token = os.environ.get("EVR_AUTH_TOKEN", "")
 if not re.fullmatch(r"[A-Za-z0-9._~-]{32,}", token):
     raise SystemExit("EVR_AUTH_TOKEN must be at least 32 safe ASCII characters")
@@ -128,6 +134,8 @@ values["EnvironmentVariables"].update({
     "EVR_MODEL_PATH": model,
     "EVR_WORKSPACE_ROOT": workspace,
 })
+if providers_file:
+    values["EnvironmentVariables"]["EVR_PROVIDERS_FILE"] = providers_file
 values["StandardOutPath"] = os.path.join(log_dir, "evrd.log")
 values["StandardErrorPath"] = os.path.join(log_dir, "evrd.error.log")
 with open(destination, "xb") as target:
