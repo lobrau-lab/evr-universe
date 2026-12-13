@@ -10,7 +10,7 @@
     {
       "id": "llama-cpp-local",
       "kind": "openai-compatible",
-      "base_url": "http://127.0.0.1:8080",
+      "base_url": "http://127.0.0.1:8081",
       "model": "local-model"
     },
     {
@@ -30,7 +30,7 @@
       "kind": "command",
       "command": "/opt/homebrew/bin/python3",
       "args": [
-        "/Users/tk/projects/evr-universe/server/adapters/engram_provider.py"
+        "/absolute/path/to/evr-universe/server/adapters/engram_provider.py"
       ],
       "timeout_seconds": 300
     }

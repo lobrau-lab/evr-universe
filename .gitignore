@@ -48,3 +48,4 @@ providers.json
 
 # OpenCode session transcripts
 session-*.md
+server/server

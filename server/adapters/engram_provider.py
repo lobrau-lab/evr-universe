@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -46,12 +47,12 @@ def main() -> int:
     except ValueError as error:
         return fail(str(error))
 
-    binary = Path(os.environ.get("ENGRAM_BIN", "/Users/tk/projects/engram/target/release/engram"))
+    binary = Path(os.environ.get("ENGRAM_BIN") or shutil.which("engram") or "")
     vault = os.environ.get("ENGRAM_VAULT", "").strip()
     if not vault:
         return fail("ENGRAM_VAULT must name the Engram vault to use")
     if not binary.is_file():
-        return fail(f"Engram binary not found: {binary}")
+        return fail("Engram binary not found: set ENGRAM_BIN or put 'engram' on PATH")
     try:
         result = subprocess.run(
             [str(binary), "--vault", vault, "ask", prompt],

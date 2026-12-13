@@ -1,0 +1,14 @@
+# EVR Universe Python requirements (Apple silicon, Python 3.11+).
+#
+# Training, export and the EVR command providers:
+#   python3 -m pip install -r requirements.txt
+#
+# Native inference itself is not a Python package: build it with `make -C evr`
+# (needs the Xcode command line tools; the Metal shader compiler is optional and
+# the kernel reports CPU fallback when it is absent).
+numpy>=2.0,<3
+mlx>=0.21
+
+# Optional, only for the mlx-community/* command providers
+# (server/adapters/mlx_provider.py imports them lazily inside the worker):
+# mlx-lm>=0.20

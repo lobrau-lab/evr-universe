@@ -712,7 +712,11 @@ def train(args):
                 val_ppl = math.exp(min(val_loss, 20))
                 if val_loss < best_val_loss:
                     best_val_loss = val_loss
-                    best_weights = list(dense_weights_dict(model).items())
+                    # Both consumers of this snapshot (reload and best-save) are gated
+                    # on not resume, so copying ~hidden*vocab weights on a resumed
+                    # chunk only spends RAM the memory budget never counts.
+                    if not resume:
+                        best_weights = list(dense_weights_dict(model).items())
                     if save_every > 0:
                         save_weights(model, companion["best"])
                 append_metric(metrics_path, {

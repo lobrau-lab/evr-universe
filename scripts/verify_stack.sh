@@ -38,7 +38,7 @@ cleanup() {
 }
 trap cleanup EXIT HUP INT TERM
 
-token=${EVR_AUTH_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_hex(32))')}
+token=${EVR_AUTH_TOKEN:-$("$PYTHON" -c 'import secrets; print(secrets.token_hex(32))')}
 model=${EVR_MODEL_PATH:-"$root/evr/model.evrbin"}
 curl_config="$tmp/curl-auth.conf"
 cat >"$curl_config" <<EOF
@@ -47,13 +47,17 @@ EOF
 chmod 600 "$curl_config"
 if [ ! -f "$model" ]; then
   model="$tmp/test-model.evrbin"
-  python3 -m evr.make_test_model --output "$model"
+  "$PYTHON" -m evr.make_test_model --output "$model"
 fi
-model=$(python3 -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$model")
+model=$("$PYTHON" -c 'from pathlib import Path; import sys; print(Path(sys.argv[1]).resolve())' "$model")
 action_workspace="$tmp/action-workspace"
 mkdir -p "$action_workspace/.git"
 
 make -C evr PYTHON="$PYTHON" test
+echo "==> python unit tests (evr/)"
+"$PYTHON" -m unittest discover -s evr -p 'test_*.py'
+echo "==> python unit tests (tests/)"
+"$PYTHON" -m unittest discover -s tests -t .
 EVR_TEST_MODEL="$model" go test -count=1 -tags evr ./...
 go build -tags evr -o "$tmp/evrd" ./server
 
@@ -84,7 +88,7 @@ if [ "$ready" -ne 1 ]; then
   exit 1
 fi
 
-python3 -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any(m["id"]=="evr-local" for m in data["data"])' "$tmp/models.json"
+"$PYTHON" -c 'import json,sys; data=json.load(open(sys.argv[1])); assert any(m["id"]=="evr-local" for m in data["data"])' "$tmp/models.json"
 
 bad_curl_config="$tmp/curl-bad-auth.conf"
 cat >"$bad_curl_config" <<EOF
@@ -107,7 +111,7 @@ fi
 curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"action":"ls"}' "$base_url/actions" >"$tmp/action-list.json"
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["data"] == []' "$tmp/action-list.json"
+"$PYTHON" -c 'import json,sys; assert json.load(open(sys.argv[1]))["data"] == []' "$tmp/action-list.json"
 curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"action":"write_file","path":"note.txt","content":"before"}' \
@@ -116,11 +120,11 @@ curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"action":"write_file","path":"note.txt","content":"after"}' \
   "$base_url/actions" >"$tmp/action-challenge.json"
-nonce=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="confirmation_required" and d["marker"]=="<|confirm|>"; print(d["nonce"])' "$tmp/action-challenge.json")
+nonce=$("$PYTHON" -c 'import json,sys; d=json.load(open(sys.argv[1])); assert d["status"]=="confirmation_required" and d["marker"]=="<|confirm|>"; print(d["nonce"])' "$tmp/action-challenge.json")
 curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d "{\"action\":\"confirm\",\"nonce\":\"$nonce\"}" "$base_url/actions" >"$tmp/action-confirm.json"
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="ok"' "$tmp/action-confirm.json"
+"$PYTHON" -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"]=="ok"' "$tmp/action-confirm.json"
 if [ "$(cat "$action_workspace/note.txt")" != "after" ]; then
   echo "confirmed workspace write did not persist" >&2
   exit 1
@@ -137,7 +141,7 @@ if [ ! -e "$root/opencode.json" ]; then
   EVR_AUTH_TOKEN="$token" EVR_BASE_URL="$base_url" \
     "$root/server/opencode_wire.sh" >"$tmp/opencode-smoke.json"
 fi
-python3 - "$root/opencode.json" "$base_url" <<'PY'
+"$PYTHON" - "$root/opencode.json" "$base_url" <<'PY'
 import json
 import sys
 from urllib.parse import urlsplit
@@ -163,12 +167,12 @@ curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"model":"evr-local","input":"embedding smoke test"}' \
   "$base_url/embeddings" >"$tmp/embedding.json"
-python3 -c 'import json,sys; assert len(json.load(open(sys.argv[1]))["data"]) == 1' "$tmp/embedding.json"
+"$PYTHON" -c 'import json,sys; assert len(json.load(open(sys.argv[1]))["data"]) == 1' "$tmp/embedding.json"
 
 curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{}' "$base_url/state/snapshot" >"$tmp/snapshot.json"
-snapshot_id=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/snapshot.json")
+snapshot_id=$("$PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1]))["id"])' "$tmp/snapshot.json")
 curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d '{"model":"evr-local","messages":[{"role":"user","content":"advance state"}]}' \
@@ -177,7 +181,7 @@ curl --config "$curl_config" --fail --silent --show-error \
   -H 'Content-Type: application/json' \
   -d "{\"snapshot_id\":\"$snapshot_id\"}" \
   "$base_url/state/rollback" >"$tmp/rollback.json"
-python3 -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "rolled_back"' "$tmp/rollback.json"
+"$PYTHON" -c 'import json,sys; assert json.load(open(sys.argv[1]))["status"] == "rolled_back"' "$tmp/rollback.json"
 
 if [ -n "$(git status --porcelain)" ]; then
   echo "verification left unexpected working-tree changes" >&2

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Consolidate all system model files into /Users/tk/projects/models and register them for evrd."""
+"""Consolidate local model files into the sibling models directory and register them for evrd."""
 from __future__ import annotations
 
 import argparse
@@ -93,6 +93,10 @@ def collect_hf_and_mlx_models(models_dir: Path, mode: str) -> List[Dict[str, Any
             snap = _resolve_snapshot_dir(entry)
             if not (snap / "config.json").is_file():
                 continue
+            # A snapshot with no shards is a partial download: advertising it
+            # creates a provider that can only fail, and a 0 MB residency charge.
+            if not any(snap.glob("*.safetensors")):
+                continue
             if model_id in seen_ids:
                 continue
             seen_ids.add(model_id)
@@ -162,8 +166,9 @@ def collect_gguf_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
                 continue
             seen.add(resolved)
             dest = models_dir / f"llamacpp--{gguf.stem}" / gguf.name
-            if root != models_dir:
-                _place_file(gguf, dest, mode)
+            _place_file(gguf, dest, mode)
+            if not dest.is_file():
+                continue
             found.append({"id": f"llamacpp/{gguf.stem}", "path": dest})
     return found
 
@@ -251,7 +256,13 @@ def collect_live_http_models(timeout: float = 0.25) -> List[Dict[str, Any]]:
 
 
 def _residency_mb(path) -> int:
-    """Estimate resident memory (MB) from on-disk weights + 10% overhead."""
+    """Estimate resident memory (MB) from on-disk weights + 10% overhead.
+
+    Never returns 0: a zero charge tells the residency manager the worker is free
+    memory, so it stops evicting and the machine swaps instead.
+    shortcut: on-disk weight size under-counts a loaded runtime (weights plus
+    activation and GPU buffers); replace the factor with a measured RSS number.
+    """
     p = Path(path)
     total = 0
     try:
@@ -260,9 +271,9 @@ def _residency_mb(path) -> int:
         elif p.is_file():
             total = p.stat().st_size
     except OSError:
-        return 0
+        total = 0
     if total <= 0:
-        return 0
+        return 256
     return int(total * 1.10 / 1_000_000) + 64
 
 
@@ -377,10 +388,11 @@ def sync_models(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Consolidate system models into /Users/tk/projects/models for evrd")
+    parser = argparse.ArgumentParser(description="Consolidate local models into the sibling models directory and register them for evrd")
     parser.add_argument("--models-dir", default=str(DEFAULT_MODELS_DIR))
     parser.add_argument("--providers-file", default=str(DEFAULT_PROVIDERS_FILE))
-    parser.add_argument("--python", default="/Users/tk/projects/Nova-Claw/venv/bin/python")
+    parser.add_argument("--python", default=os.environ.get("EVR_PYTHON", sys.executable),
+                        help="interpreter used to run provider workers (set EVR_PYTHON for a venv with mlx_lm)")
     parser.add_argument("--mode", choices=("symlink", "move", "copy"), default="symlink")
     args = parser.parse_args()
     py = args.python if Path(args.python).is_file() else sys.executable

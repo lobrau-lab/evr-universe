@@ -1,30 +1,22 @@
 #!/usr/bin/env python3
-"""EVR v3 prototype: frozen core + domain LoRA adapters + SQLite vector memory + replay gate."""
+"""Memory + domain-adapter bank used by evrd's route enrichment."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import math
 import os
 import re
 import sqlite3
 import tempfile
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
 from evr.corpus import is_safe_text
-from evr.train import MLX_AVAILABLE
-
-if MLX_AVAILABLE:
-    import mlx.core as mx
-    import mlx.nn as nn
-    import mlx.optimizers as optim
-    from mlx.utils import tree_flatten
 
 
 DEFAULT_STATE_DIR = Path("evr/state")
@@ -225,14 +217,6 @@ class LoRAAdapter:
     def parameter_count(self) -> int:
         return sum(int(arr.size) for arr in self.weights.values())
 
-    def target_names(self) -> List[str]:
-        return sorted({k[:-2] for k in self.weights if k.endswith(".A")})
-
-    def delta_for(self, target_name: str) -> np.ndarray:
-        a = self.weights[f"{target_name}.A"].astype(np.float64)
-        b = self.weights[f"{target_name}.B"].astype(np.float64)
-        return (self.scale * (b @ a)).astype(np.float32)
-
     def copy(self) -> "LoRAAdapter":
         return LoRAAdapter(
             domain=self.domain,
@@ -376,263 +360,6 @@ class NeuroplasticRouter:
             return {"target": "adapter", "domain": best_domain, "keyword_hits": best_score}
 
         return {"target": "core", "domain": None}
-
-
-def _linear_lora_loss(
-    base_weight: np.ndarray,
-    adapter: LoRAAdapter,
-    target_name: str,
-    x: np.ndarray,
-    y: np.ndarray,
-    size_penalty: float = 0.0,
-) -> float:
-    eff = base_weight + adapter.delta_for(target_name)
-    pred = x @ eff.T
-    mse = float(np.mean((pred - y) ** 2))
-    reg = size_penalty * float(sum(np.sum(v ** 2) for v in adapter.weights.values()))
-    return mse + reg
-
-
-def test_time_adapt(
-    adapter: LoRAAdapter,
-    base_weights: Dict[str, np.ndarray],
-    support_batches: Sequence[Tuple[np.ndarray, np.ndarray, str]],
-    steps: int = 2,
-    lr: float = 1e-2,
-    max_grad_norm: float = 1.0,
-    size_penalty: float = 1e-4,
-) -> Tuple[LoRAAdapter, Dict[str, Any]]:
-    """Run bounded 2-step test-time adaptation on a copy of an adapter with frozen core weights."""
-    if steps < 1:
-        raise ValueError("steps must be >= 1")
-    if not support_batches:
-        raise ValueError("support_batches must not be empty")
-
-    adapted = adapter.copy()
-    initial_losses = [
-        _linear_lora_loss(base_weights[t], adapted, t, x, y, size_penalty)
-        for x, y, t in support_batches
-    ]
-    initial_loss = sum(initial_losses) / len(initial_losses)
-
-    for _ in range(steps):
-        for x, y, target_name in support_batches:
-            w = base_weights[target_name].astype(np.float64)
-            a = adapted.weights[f"{target_name}.A"].astype(np.float64)
-            b = adapted.weights[f"{target_name}.B"].astype(np.float64)
-            x64 = x.astype(np.float64)
-            y64 = y.astype(np.float64)
-            scale = adapted.scale
-            eff = w + scale * (b @ a)
-            pred = x64 @ eff.T
-            diff = (2.0 / float(y64.size)) * (pred - y64)
-            grad_eff = diff.T @ x64
-            grad_b = scale * (grad_eff @ a.T) + 2.0 * size_penalty * b
-            grad_a = scale * (b.T @ grad_eff) + 2.0 * size_penalty * a
-
-            norm = math.sqrt(float(np.sum(grad_a ** 2) + np.sum(grad_b ** 2)))
-            if norm > max_grad_norm:
-                clip = max_grad_norm / norm
-                grad_a = grad_a * clip
-                grad_b = grad_b * clip
-
-            adapted.weights[f"{target_name}.A"] = (a - lr * grad_a).astype(np.float32)
-            adapted.weights[f"{target_name}.B"] = (b - lr * grad_b).astype(np.float32)
-
-    final_losses = [
-        _linear_lora_loss(base_weights[t], adapted, t, x, y, size_penalty)
-        for x, y, t in support_batches
-    ]
-    final_loss = sum(final_losses) / len(final_losses)
-    return adapted, {
-        "steps": steps,
-        "initial_loss": round(initial_loss, 6),
-        "final_loss": round(final_loss, 6),
-        "improved": final_loss < initial_loss,
-    }
-
-
-def promote_with_replay_gate(
-    bank: AdapterBank,
-    candidate: LoRAAdapter,
-    eval_fn: Callable[[Optional[LoRAAdapter]], float],
-    max_forgetting: float = 0.05,
-    size_penalty: float = 0.0,
-) -> Dict[str, Any]:
-    """Promote candidate adapter only if replay loss does not regress beyond max_forgetting."""
-    baseline: Optional[LoRAAdapter] = None
-    try:
-        baseline = bank.load(candidate.domain)
-    except FileNotFoundError:
-        baseline = None
-
-    base_loss = float(eval_fn(baseline))
-    cand_loss = float(eval_fn(candidate)) + size_penalty * float(candidate.parameter_count())
-    if not math.isfinite(cand_loss) or cand_loss > base_loss + max_forgetting:
-        return {
-            "promoted": False,
-            "domain": candidate.domain,
-            "base_replay_loss": round(base_loss, 6),
-            "candidate_replay_loss": round(cand_loss, 6),
-            "reason": "replay regression exceeded max_forgetting",
-        }
-
-    candidate.replay_loss = cand_loss
-    version = bank.save(candidate)
-    return {
-        "promoted": True,
-        "domain": candidate.domain,
-        "version": version,
-        "base_replay_loss": round(base_loss, 6),
-        "candidate_replay_loss": round(cand_loss, 6),
-        "parameters": candidate.parameter_count(),
-    }
-
-
-def load_frozen_core_projections(weights_path: Path | str) -> Dict[str, np.ndarray]:
-    """Read frozen core projection matrices from an EVR .npz checkpoint without modifying them."""
-    path = Path(weights_path)
-    if not path.is_file():
-        raise FileNotFoundError(f"core checkpoint not found: {path}")
-    with np.load(path, allow_pickle=False) as archive:
-        return {
-            name: np.asarray(archive[name], dtype=np.float32)
-            for name in archive.files
-            if name.endswith(".weight") and archive[name].ndim == 2
-        }
-
-
-class LoRALinear(nn.Module if MLX_AVAILABLE else object):
-    """Wraps a frozen nn.Linear layer with trainable low-rank A/B matrices."""
-
-    def __init__(self, base: Any, a: np.ndarray, b: np.ndarray, scale: float):
-        super().__init__()
-        self.base = base
-        self.base.freeze()
-        self.lora_a = mx.array(a)
-        self.lora_b = mx.array(b)
-        self.scale = float(scale)
-
-    def __call__(self, x: Any) -> Any:
-        delta = (x @ self.lora_a.T) @ self.lora_b.T
-        return self.base(x) + self.scale * delta
-
-
-def _resolve_parent_attr(root: Any, dotted: str) -> Tuple[Any, str]:
-    parts = dotted.split(".")
-    obj = root
-    for part in parts[:-1]:
-        obj = obj[int(part)] if part.isdigit() and isinstance(obj, (list, tuple)) else getattr(obj, part)
-    return obj, parts[-1]
-
-
-def attach_mlx_lora(model: Any, adapter: LoRAAdapter) -> Dict[str, Any]:
-    """Wrap target EVRModel linear modules with LoRALinear without mutating frozen core weights."""
-    if not MLX_AVAILABLE:
-        raise RuntimeError("MLX is unavailable")
-    model.freeze()
-    originals: Dict[str, Any] = {}
-    for target in adapter.target_names():
-        parent, attr = _resolve_parent_attr(model, target)
-        mod = parent[int(attr)] if attr.isdigit() and isinstance(parent, list) else getattr(parent, attr)
-        if isinstance(mod, LoRALinear):
-            mod = mod.base
-        originals[target] = mod
-        wrapped = LoRALinear(
-            mod,
-            adapter.weights[f"{target}.A"],
-            adapter.weights[f"{target}.B"],
-            adapter.scale,
-        )
-        if attr.isdigit() and isinstance(parent, list):
-            parent[int(attr)] = wrapped
-        else:
-            setattr(parent, attr, wrapped)
-    return originals
-
-
-def detach_mlx_lora(model: Any, originals: Dict[str, Any]) -> None:
-    for target, mod in originals.items():
-        parent, attr = _resolve_parent_attr(model, target)
-        if attr.isdigit() and isinstance(parent, list):
-            parent[int(attr)] = mod
-        else:
-            setattr(parent, attr, mod)
-
-
-def extract_mlx_lora(model: Any, template: LoRAAdapter) -> LoRAAdapter:
-    updated = template.copy()
-    for target in template.target_names():
-        parent, attr = _resolve_parent_attr(model, target)
-        mod = parent[int(attr)] if attr.isdigit() and isinstance(parent, list) else getattr(parent, attr)
-        if isinstance(mod, LoRALinear):
-            updated.weights[f"{target}.A"] = np.asarray(mod.lora_a.astype(mx.float32), dtype=np.float32)
-            updated.weights[f"{target}.B"] = np.asarray(mod.lora_b.astype(mx.float32), dtype=np.float32)
-    return updated
-
-
-def evaluate_mlx_replay(model: Any, adapter: Optional[LoRAAdapter], eval_batches: Sequence[Tuple[Any, Any]]) -> float:
-    """Evaluate real EVRModel cross-entropy loss on replay token batches."""
-    if not MLX_AVAILABLE:
-        raise RuntimeError("MLX is unavailable")
-    if not eval_batches:
-        raise ValueError("eval_batches must not be empty")
-    originals = attach_mlx_lora(model, adapter) if adapter is not None else {}
-    try:
-        losses = []
-        for inputs, targets in eval_batches:
-            loss = nn.losses.cross_entropy(model(inputs).astype(mx.float32), targets, reduction="mean")
-            mx.eval(loss)
-            losses.append(float(np.asarray(loss)))
-        return sum(losses) / len(losses)
-    finally:
-        if originals:
-            detach_mlx_lora(model, originals)
-
-
-def test_time_adapt_mlx(
-    model: Any,
-    adapter: LoRAAdapter,
-    support_batches: Sequence[Tuple[Any, Any]],
-    steps: int = 2,
-    lr: float = 1e-2,
-    max_grad_norm: float = 1.0,
-    size_penalty: float = 1e-4,
-) -> Tuple[LoRAAdapter, Dict[str, Any]]:
-    """Run 2-step test-time adaptation through the real EVRModel forward pass with frozen core."""
-    if not MLX_AVAILABLE:
-        raise RuntimeError("MLX is unavailable")
-    if steps < 1 or not support_batches:
-        raise ValueError("steps >= 1 and non-empty support_batches are required")
-
-    originals = attach_mlx_lora(model, adapter)
-    try:
-        def _loss_fn(current: Any, x: Any, y: Any) -> Any:
-            ce = nn.losses.cross_entropy(current(x).astype(mx.float32), y, reduction="mean")
-            if size_penalty <= 0:
-                return ce
-            reg = sum(mx.sum(p.astype(mx.float32) ** 2) for _, p in tree_flatten(current.trainable_parameters()))
-            return ce + size_penalty * reg
-
-        initial_loss = evaluate_mlx_replay(model, None, support_batches)
-        optimizer = optim.SGD(learning_rate=lr)
-        value_and_grad = nn.value_and_grad(model, _loss_fn)
-        for _ in range(steps):
-            for x, y in support_batches:
-                loss, grads = value_and_grad(model, x, y)
-                grads, _ = optim.clip_grad_norm(grads, max_grad_norm)
-                optimizer.update(model, grads)
-                mx.eval(loss, model.trainable_parameters(), optimizer.state)
-        final_loss = evaluate_mlx_replay(model, None, support_batches)
-        adapted = extract_mlx_lora(model, adapter)
-        return adapted, {
-            "steps": steps,
-            "initial_loss": round(initial_loss, 6),
-            "final_loss": round(final_loss, 6),
-            "improved": final_loss < initial_loss,
-        }
-    finally:
-        detach_mlx_lora(model, originals)
 
 
 def main() -> int:

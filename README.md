@@ -74,17 +74,19 @@ Copy [providers.example.json](providers.example.json), edit the endpoints and
 commands, then start the server with:
 
 ```sh
+export EVR_MODEL_PATH="$PWD/evr/model.evrbin"
 export EVR_PROVIDERS_FILE="$PWD/providers.json"
 export EVR_DEFAULT_MODEL="ollama-llama3"
-go run ./server
+go run -tags evr ./server
 ```
 
 Requests select a provider by model ID in the normal OpenAI `model` field.
-The command adapter accepts `{ "operation": "chat", "messages": [...] }`
-or `{ "operation": "embeddings", "inputs": [...] }` and returns
-`{ "content": "..." }` or `{ "data": [[...]] }` respectively. Provider API
-keys can be supplied with `api_key_env`; credentials are never returned by
-`/v1/models`.
+The command adapter accepts `{ "operation": "chat", "messages": [...] }` and
+returns `{ "content": "..." }`, optionally with `"tool_calls"` and
+`"truncated": true`. The shipped adapters implement `chat` only: an
+`{ "operation": "embeddings" }` request returns an error, so use an
+HTTP provider for embeddings. Provider API keys can be supplied with
+`api_key_env`; credentials are never returned by `/v1/models`.
 
 ### Explicit local actions
 
@@ -123,10 +125,18 @@ SSE, snapshots, rollback, and the explicit action surface. A provider registry
 routes each requested model to a built-in backend, native EVR, an
 OpenAI-compatible HTTP service, or an explicit local command adapter.
 
-Default mode returns deterministic echo text and hashed vectors. Native EVR
-mode is enabled with the `evr` build tag and `EVR_MODEL_PATH`; Go calls the
-native C ABI through cgo. Configured providers are independent of the EVR
-build tag.
+Native EVR mode is enabled with the `evr` build tag and `EVR_MODEL_PATH`; Go calls
+the native C ABI through cgo. Both are required to start: a build without the tag,
+or a start without a model path, exits with an error rather than serving echo text.
+Configured providers are independent of the EVR build tag.
+
+Chat responses report `finish_reason` accurately: `stop` for a completed answer,
+`length` when generation hit the output token limit, and `tool_calls` when the
+provider returned calls. A prompt that does not fit the backend's context window is
+trimmed to it (system turns first, then the newest turns) and the response carries
+`X-EVR-Prompt-Truncated: true`; requests that include `tools` for a backend that
+cannot emit tool calls are rejected with HTTP 400 `tools_unsupported` instead of
+having the array silently dropped.
 
 The default bind address is `127.0.0.1:8080`. Non-loopback addresses are
 rejected by design.
@@ -174,7 +184,7 @@ output cannot silently authorize an OS action.
 | Native build | Xcode Command Line Tools / `clang++` | Builds `libevr.dylib`. |
 | Metal | Optional | Accelerate fallback is used when Metal is unavailable. |
 | OpenCode | OpenAI-compatible provider support | Use `server/opencode_wire.sh`. |
-| Linux/Windows | Placeholder server only | Native Apple backend and LaunchAgent do not apply. |
+| Linux/Windows | Not supported | The native backend needs Apple frameworks and the server requires it at startup. |
 
 The verifier uses macOS `sandbox-exec` when available. It is deprecated and
 may be blocked in headless, virtualized, or restricted sessions. In that case
@@ -199,19 +209,26 @@ or a cloud API.
 python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install --upgrade pip
-python -m pip install mlx numpy
+python -m pip install -r requirements.txt
 go test ./...
 ```
 
-MLX is not needed for placeholder mode or the native random-fixture smoke test.
+MLX is needed for training and the MLX tests; the native random-fixture smoke test
+only needs NumPy.
 
 ## Run the server
 
-### Placeholder mode
+The server always loads a native EVR model: `EVR_MODEL_PATH` is required, and the
+binary must be built with `-tags evr`. Without either one, startup fails with an
+explicit message instead of serving placeholder text.
+
+### Native mode
 
 ```sh
+make -C evr test
 export EVR_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-go run ./server
+export EVR_MODEL_PATH="$PWD/evr/model.evrbin"
+go run -tags evr ./server
 ```
 
 Test it:
@@ -228,17 +245,12 @@ curl --fail --silent \
   http://127.0.0.1:8080/v1/chat/completions
 ```
 
-### Native mode
-
-```sh
-make -C evr test
-export EVR_AUTH_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
-export EVR_MODEL_PATH="$PWD/evr/model.evrbin"
-go run -tags evr ./server
-```
-
-The native test creates a temporary random-only fixture and checks
-determinism/state restoration. It does not create a capable language model.
+The native test builds a temporary random-only fixture, checks determinism and
+state restoration, and compares the int8 artifact against the float32 one from the
+same weights (worst relative logit error must stay under 5%). It does not create a
+capable language model. `test_kernel` prints whether Metal compute was available;
+when the Metal shader compiler is missing, `shaders.metallib` is not built and the
+kernel reports the Accelerate CPU fallback.
 
 ### OpenCode
 
@@ -333,9 +345,13 @@ distillation; failed or regressed updates keep the previous checkpoint.
 | `~/.evr/auth_token` | none | Owner-only fallback; directory `0700`, file `0600`. |
 | `EVR_ADDR` | `127.0.0.1:8080` | Loopback listen address and port. |
 | `-addr` | `EVR_ADDR` | Command-line listen override. |
-| `EVR_MODEL_PATH` | unset | Local `.evrbin`; unset uses placeholder. |
+| `EVR_MODEL_PATH` | none | Required local `.evrbin`; startup fails without it. |
+| `EVR_PROVIDERS_FILE` | none | `providers.json` with additional providers. `install_agent.sh` sets it when the file exists. |
 | `EVR_WORKSPACE_ROOT` | current directory | Git workspace exposed to actions. |
 | `EVR_CORS_ORIGINS` | none | Comma-separated exact HTTP(S) origins. |
+| `EVR_NEUROPLASTIC_STATE` | none | Adapter state dir; unset disables memory enrichment of prompts. |
+| `EVR_RESIDENCY_BUDGET_MB` | 24576 | Estimated RAM cap for persistent provider workers before LRU eviction. |
+| `EVR_PYTHON` | `sys.executable` | Interpreter for provider workers and model discovery. |
 | `EVR_BASE_URL` | `http://127.0.0.1:8080/v1` | URL used by OpenCode helper. |
 | `EVR_VERIFY_PORT` | random free port | Port used by stack verification. |
 
