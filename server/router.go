@@ -10,9 +10,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -82,7 +84,47 @@ func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrig
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
 	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
 	mux.Handle("POST /v1/actions", r.authenticate(http.HandlerFunc(r.actions)))
-	return r.headers(r.cors(mux))
+	return r.headers(r.cors(recoverPanics(mux)))
+}
+
+// statusWriter records whether a response has begun so the recovery
+// middleware can still send a clean 500 without a superfluous WriteHeader.
+type statusWriter struct {
+	http.ResponseWriter
+	started bool
+}
+
+func (w *statusWriter) WriteHeader(code int) {
+	w.started = true
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusWriter) Write(data []byte) (int, error) {
+	w.started = true
+	return w.ResponseWriter.Write(data)
+}
+
+func (w *statusWriter) Flush() {
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
+}
+
+// recoverPanics keeps one bad request from killing the gateway: a panic here
+// would also take down every resident provider worker with the process.
+func recoverPanics(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		tracked := &statusWriter{ResponseWriter: w}
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				log.Printf("panic recovered in %s %s: %v\n%s", req.Method, req.URL.Path, recovered, debug.Stack())
+				if !tracked.started {
+					writeError(tracked, http.StatusInternalServerError, "internal server error", "server_error")
+				}
+			}
+		}()
+		next.ServeHTTP(tracked, req)
+	})
 }
 
 // lockModel serializes requests per model ID instead of globally: unrelated
@@ -218,36 +260,53 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 
 	enriched := enrichWithNeuroplastic(req.Context(), input.Messages)
+	if len(input.Tools) > 0 {
+		// Checked before taking the model lock: returning while holding it would
+		// wedge that model for every later request.
+		if _, ok := backend.(ToolBackend); !ok {
+			writeError(w, http.StatusBadRequest, "the selected model does not support tool calls", "tools_unsupported")
+			return
+		}
+	}
 	unlockModel := r.lockModel(input.Model)
-	var content string
-	var toolCalls json.RawMessage
+	modelID := input.Model
+	if modelID == "" {
+		modelID = r.registry.DefaultID()
+	}
+	var result ChatResult
 	var err error
 	if tb, ok := backend.(ToolBackend); ok {
-		var res ChatResult
-		res, err = tb.GenerateChat(req.Context(), applyInputPolicy(enriched), opts, input.Tools)
-		content = res.Content
-		toolCalls = res.ToolCalls
-	} else if sampler, ok := backend.(SamplingBackend); ok && (input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil || input.TopP != nil || input.RepetitionPenalty != nil) {
+		result, err = tb.GenerateChat(req.Context(), applyInputPolicy(enriched), opts, input.Tools)
+	} else if sampler, ok := backend.(SamplingBackend); ok && samplingRequested(input) {
 		if opts.Temperature < 0 {
 			opts.Temperature = 0.7
 		}
-		content, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(enriched), opts)
+		result, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(enriched), opts)
 	} else {
+		var content string
 		content, err = backend.Generate(req.Context(), applyInputPolicy(enriched))
+		result = ChatResult{Content: content}
 	}
 	unlockModel()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return
 	}
-	if content == "" && len(toolCalls) == 0 {
+	if result.Content == "" && len(result.ToolCalls) == 0 {
 		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
-	if input.Stream {
-		if err := r.writeStream(w, content); err != nil {
-			writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+	finishReason := "stop"
+	if !hasToolCalls(result.ToolCalls) {
+		result.ToolCalls = nil
+		if result.Truncated {
+			finishReason = "length"
 		}
+	} else {
+		finishReason = "tool_calls"
+	}
+	if input.Stream {
+		r.writeStream(w, modelID, result, finishReason)
 		return
 	}
 	id, err := requestID()
@@ -255,61 +314,66 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
 		return
 	}
-	finishReason := "stop"
-	if len(toolCalls) > 0 && string(toolCalls) != "null" && string(toolCalls) != "[]" {
-		finishReason = "tool_calls"
-	} else {
-		toolCalls = nil
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": input.Model,
+		"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": modelID,
 		"choices": []any{map[string]any{
-			"index": 0, "message": Message{Role: "assistant", Content: content, ToolCalls: toolCalls}, "finish_reason": finishReason,
+			"index": 0, "message": Message{Role: "assistant", Content: result.Content, ToolCalls: result.ToolCalls},
+			"finish_reason": finishReason,
 		}},
 	})
 }
 
-func (r *Router) writeStream(w http.ResponseWriter, content string) error {
+func samplingRequested(input chatRequest) bool {
+	return input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil ||
+		input.TopP != nil || input.RepetitionPenalty != nil
+}
+
+func hasToolCalls(toolCalls json.RawMessage) bool {
+	return len(toolCalls) > 0 && string(toolCalls) != "null" && string(toolCalls) != "[]"
+}
+
+func (r *Router) writeStream(w http.ResponseWriter, modelID string, result ChatResult, finishReason string) {
 	rawID, err := requestID()
 	if err != nil {
-		return err
+		writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+		return
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 	w.WriteHeader(http.StatusOK)
 	flush, _ := w.(http.Flusher)
-	writeFrame := func(value any) bool {
-		data, err := json.Marshal(value)
+	writeFrame := func(delta map[string]any, reason any) {
+		data, err := json.Marshal(map[string]any{
+			"id": "chatcmpl-" + rawID, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": modelID,
+			"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}},
+		})
 		if err != nil {
-			return false
+			return
 		}
 		if _, err := fmt.Fprintf(w, "data: %s\n\n", data); err != nil {
-			return false
+			return
 		}
 		if flush != nil {
 			flush.Flush()
 		}
-		return true
 	}
-	id := "chatcmpl-" + rawID
-	if !writeFrame(map[string]any{
-		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
-		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{"role": "assistant", "content": content}, "finish_reason": nil}},
-	}) {
-		return nil
+	first := map[string]any{"role": "assistant"}
+	if result.Content != "" {
+		first["content"] = result.Content
 	}
-	if !writeFrame(map[string]any{
-		"id": id, "object": "chat.completion.chunk", "created": time.Now().Unix(), "model": "evr-local",
-		"choices": []any{map[string]any{"index": 0, "delta": map[string]string{}, "finish_reason": "stop"}},
-	}) {
-		return nil
+	if hasToolCalls(result.ToolCalls) {
+		var calls any
+		if json.Unmarshal(result.ToolCalls, &calls) == nil {
+			first["tool_calls"] = calls
+		}
 	}
+	writeFrame(first, nil)
+	writeFrame(map[string]any{}, finishReason)
 	_, _ = io.WriteString(w, "data: [DONE]\n\n")
 	if flush != nil {
 		flush.Flush()
 	}
-	return nil
 }
 
 func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {

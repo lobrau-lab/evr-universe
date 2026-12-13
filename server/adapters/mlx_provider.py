@@ -66,7 +66,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                     tool_calls.append({
                         "id": f"call_{len(tool_calls) + 1}",
                         "type": "function",
-                        "function": {"name": name, "arguments": args},
+                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
                     })
             idx = end_idx
         except Exception:
@@ -88,7 +88,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
         tool_calls.append({
             "id": f"call_{len(tool_calls) + 1}",
             "type": "function",
-            "function": {"name": name, "arguments": arguments},
+            "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
         })
 
     g4_pat = re.compile(
@@ -104,7 +104,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                 tool_calls.append({
                     "id": f"call_{len(tool_calls) + 1}",
                     "type": "function",
-                    "function": {"name": name, "arguments": parsed},
+                    "function": {"name": name, "arguments": json.dumps(parsed, ensure_ascii=False)},
                 })
         except Exception:
             pass

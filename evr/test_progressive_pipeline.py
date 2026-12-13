@@ -135,6 +135,26 @@ class ProgressivePipelineTests(unittest.TestCase):
                 self.assertEqual(q_info["format"], "archival_int8_only")
                 self.assertFalse(q_info["runtime_loadable"])
 
+    def test_int8_quantization_keeps_small_weight_rows(self):
+        # A float16 scale underflows to zero for rows this small, and the whole
+        # row used to archive as zeros instead of its true (tiny) values.
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "weights.npz"
+            archive = Path(work) / "int8.npz"
+            tiny = np.array([[1e-7, -3e-7, 2e-7], [5e-8, -9e-8, 1e-9]], dtype=np.float32)
+            normal = np.array([[1.0, -2.0], [0.5, 3.0]], dtype=np.float32)
+            np.savez(source, **{"layers.0.query.weight": tiny, "layers.0.key.weight": normal})
+            quantize_npz_int8(source, archive)
+            with np.load(archive, allow_pickle=False) as saved:
+                scales = saved["layers.0.query.weight.scale"]
+                self.assertTrue(np.all(scales.reshape(tiny.shape[0], -1) > 0),
+                                f"per-row scale underflowed to zero: {scales}")
+                rebuilt = saved["layers.0.query.weight"].astype(np.float32) * scales
+                self.assertTrue(np.abs(rebuilt).max() > 0, "small weight row archived as zeros")
+                self.assertLess(float(np.abs(rebuilt - tiny).max()), 1e-8)
+                rebuilt_normal = saved["layers.0.key.weight"].astype(np.float32) * saved["layers.0.key.weight.scale"]
+                self.assertLess(float(np.abs(rebuilt_normal - normal).max()), 0.02)
+
     def test_control_token_stripping_and_provenance_and_rollback(self):
         from evr.chat import clean_generated_text, stop_token_ids
         from evr.progressive_pipeline import run_growth_schedule

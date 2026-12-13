@@ -25,6 +25,9 @@ type GenerateOptions struct {
 type ChatResult struct {
 	Content   string          `json:"content,omitempty"`
 	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+	// Truncated reports that generation stopped because it hit the output
+	// token limit rather than finishing, so the API can say "length".
+	Truncated bool `json:"-"`
 }
 
 type BackendEngine interface {
@@ -35,7 +38,7 @@ type BackendEngine interface {
 }
 
 type SamplingBackend interface {
-	GenerateWithOptions(context.Context, []Message, GenerateOptions) (string, error)
+	GenerateWithOptions(context.Context, []Message, GenerateOptions) (ChatResult, error)
 }
 
 type ToolBackend interface {

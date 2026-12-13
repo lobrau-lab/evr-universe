@@ -259,7 +259,9 @@ def quantize_npz_int8(weights_path: Path, quantized_path: Path) -> Dict[str, Any
             arr = np.asarray(archive[name], dtype=np.float32)
             if arr.ndim >= 2:
                 max_abs = np.max(np.abs(arr), axis=-1, keepdims=True)
-                scale = np.where(max_abs > 0, max_abs / 127.0, 1.0).astype(np.float16)
+                # float32 scales: a float16 scale underflows to 0.0 for rows whose
+                # max_abs is under ~7.6e-6, and those rows then archive as all zeros.
+                scale = np.where(max_abs > 0, max_abs / 127.0, 1.0).astype(np.float32)
                 q = np.clip(np.round(arr / scale.astype(np.float32)), -127, 127).astype(np.int8)
                 out[name] = q
                 out[f"{name}.scale"] = scale

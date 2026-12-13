@@ -296,7 +296,8 @@ func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message
 				Content   string          `json:"content"`
 				ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
 			} `json:"message"`
-			Text string `json:"text"`
+			Text         string `json:"text"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := b.postJSON(ctx, b.chatPath, request, &response); err != nil {
@@ -309,7 +310,11 @@ func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message
 	if content == "" {
 		content = response.Choices[0].Text
 	}
-	return ChatResult{Content: content, ToolCalls: response.Choices[0].Message.ToolCalls}, nil
+	return ChatResult{
+		Content:   content,
+		ToolCalls: response.Choices[0].Message.ToolCalls,
+		Truncated: response.Choices[0].FinishReason == "length",
+	}, nil
 }
 
 func (b *OpenAIHTTPBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
@@ -450,6 +455,7 @@ type commandRequest struct {
 type commandResponse struct {
 	Content   string          `json:"content,omitempty"`
 	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+	Truncated bool            `json:"truncated,omitempty"`
 	Embedding []float32       `json:"embedding,omitempty"`
 	Data      [][]float32     `json:"data,omitempty"`
 	Error     string          `json:"error,omitempty"`
@@ -614,7 +620,7 @@ func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, o
 		req.Temperature = &temp
 	}
 	response, err := b.call(ctx, req)
-	return ChatResult{Content: response.Content, ToolCalls: response.ToolCalls}, err
+	return ChatResult{Content: response.Content, ToolCalls: response.ToolCalls, Truncated: response.Truncated}, err
 }
 
 func (b *CommandBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {

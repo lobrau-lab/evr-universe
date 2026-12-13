@@ -84,19 +84,20 @@ func (b *EVRBackend) HiddenSize() int {
 }
 
 func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (string, error) {
-	return b.GenerateWithOptions(ctx, messages, GenerateOptions{
+	result, err := b.GenerateWithOptions(ctx, messages, GenerateOptions{
 		MaxTokens:         defaultMaxOutputTokens(),
 		Temperature:       0,
 		RepetitionPenalty: 1.0,
 	})
+	return result.Content, err
 }
 
-func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (response string, err error) {
+func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (result ChatResult, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	snapshot, err := b.saveState()
 	if err != nil {
-		return "", err
+		return ChatResult{}, err
 	}
 	success := false
 	defer func() {
@@ -129,7 +130,7 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 		case "tool":
 			marker = "<|verify|>"
 		default:
-			return "", fmt.Errorf("unsupported message role %q", message.Role)
+			return ChatResult{}, fmt.Errorf("unsupported message role %q", message.Role)
 		}
 		roleID, _ := b.tokenizer.EncodeSpecial(marker)
 		tokens = append(tokens, roleID)
@@ -137,24 +138,23 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 		endID, _ := b.tokenizer.EncodeSpecial("<|eom|>")
 		tokens = append(tokens, endID)
 		if len(tokens) > maxPromptTokens {
-			return "", errors.New("prompt exceeds EVR token limit")
+			return ChatResult{}, errors.New("prompt exceeds EVR token limit")
 		}
 	}
 	answerID, _ := b.tokenizer.EncodeSpecial("<|evr|>")
-	endID, _ := b.tokenizer.EncodeSpecial("<|eom|>")
 	tokens = append(tokens, answerID)
 	if len(tokens) > maxPromptTokens {
-		return "", errors.New("prompt exceeds EVR token limit")
+		return ChatResult{}, errors.New("prompt exceeds EVR token limit")
 	}
 
 	var logits []float32
 	for _, token := range tokens {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return ChatResult{}, err
 		}
 		logits, err = b.step(token)
 		if err != nil {
-			return "", err
+			return ChatResult{}, err
 		}
 	}
 
@@ -162,34 +162,49 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 	if opts.Temperature > 0 {
 		var seedBytes [8]byte
 		if _, err := rand.Read(seedBytes[:]); err != nil {
-			return "", err
+			return ChatResult{}, err
 		}
 		rng = mrand.New(mrand.NewSource(int64(binary.LittleEndian.Uint64(seedBytes[:]))))
 	}
 
 	seen := make(map[uint32]bool)
+	stops := b.stopTokens()
 	output := make([]uint32, 0, maxTokens)
+	completed := false
 	for range maxTokens {
 		if err := ctx.Err(); err != nil {
-			return "", err
+			return ChatResult{}, err
 		}
 		next := sampleToken(logits, seen, opts, rng)
-		if next == endID {
+		if stops[next] {
+			completed = true
 			break
 		}
 		seen[next] = true
 		output = append(output, next)
 		logits, err = b.step(next)
 		if err != nil {
-			return "", err
+			return ChatResult{}, err
 		}
 	}
 	success = true
 	decoded, err := b.tokenizer.Decode(output)
 	if err != nil {
-		return "", err
+		return ChatResult{}, err
 	}
-	return decoded, nil
+	return ChatResult{Content: decoded, Truncated: !completed}, nil
+}
+
+// stopTokens mirrors evr/chat.py: an answer ends at the end-of-message marker,
+// and a verifier or role marker is never part of the reply shown to a client.
+func (b *EVRBackend) stopTokens() map[uint32]bool {
+	stops := make(map[uint32]bool)
+	for _, marker := range []string{"<|eom|>", "<|verify|>", "<|sys|>", "<|usr|>", "<|evr|>"} {
+		if id, ok := b.tokenizer.EncodeSpecial(marker); ok {
+			stops[id] = true
+		}
+	}
+	return stops
 }
 
 func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]float32, err error) {

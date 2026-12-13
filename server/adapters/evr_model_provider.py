@@ -48,7 +48,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                     tool_calls.append({
                         "id": f"call_{len(tool_calls) + 1}",
                         "type": "function",
-                        "function": {"name": name, "arguments": args},
+                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
                     })
             idx = end_idx
         except Exception:
@@ -198,9 +198,11 @@ class _LoadedEVR:
                 raise RuntimeError("evr_step failed on prompt")
         out_ids: List[int] = []
         seen = set()
+        truncated = True
         for _ in range(max_tokens):
             nxt = sample_next(self.logits, seen, temperature, 40, 0.95, 1.1, rng)
             if nxt in self.stops:
+                truncated = False
                 break
             out_ids.append(nxt)
             seen.add(nxt)
@@ -209,6 +211,8 @@ class _LoadedEVR:
         text = clean_generated_text(self.tok.decode(out_ids))
         tool_calls = _extract_tool_calls(text)
         resp: Dict[str, Any] = {"content": "" if tool_calls else text}
+        if truncated:
+            resp["truncated"] = True
         if tool_calls:
             resp["tool_calls"] = tool_calls
         return resp

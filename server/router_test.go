@@ -358,3 +358,146 @@ func TestSameModelRequestsRemainSerialized(t *testing.T) {
 		t.Fatalf("max concurrent same-model generations = %d, want 1", probe.max)
 	}
 }
+
+// resultBackend reports truncation the way the native and command backends do.
+type resultBackend struct {
+	content   string
+	toolCalls string
+	truncated bool
+}
+
+func (b *resultBackend) Generate(_ context.Context, _ []Message) (string, error) {
+	return b.content, nil
+}
+func (b *resultBackend) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, fmt.Errorf("unsupported")
+}
+func (b *resultBackend) Snapshot() ([]byte, error) { return nil, fmt.Errorf("unsupported") }
+func (b *resultBackend) Restore([]byte) error      { return fmt.Errorf("unsupported") }
+func (b *resultBackend) GenerateWithOptions(_ context.Context, _ []Message, _ GenerateOptions) (ChatResult, error) {
+	return ChatResult{Content: b.content, ToolCalls: json.RawMessage(b.toolCalls), Truncated: b.truncated}, nil
+}
+
+func (b *resultBackend) GenerateChat(_ context.Context, _ []Message, _ GenerateOptions, _ json.RawMessage) (ChatResult, error) {
+	return b.GenerateWithOptions(nil, nil, GenerateOptions{})
+}
+
+func TestStreamingKeepsModelAndToolCalls(t *testing.T) {
+	calls := `[{"id":"call_1","type":"function","function":{"name":"write_file","arguments":"{\"path\":\"a.txt\"}"}}]`
+	backend := &resultBackend{toolCalls: calls}
+	registry := NewProviderRegistry("evr-local", backend)
+	if err := registry.Register("evr/model-b", "evr", backend); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewRouterWithRegistry(registry, "test-secret", nil, nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr/model-b","stream":true,"tools":[{"type":"function"}],"messages":[{"role":"user","content":"write a.txt"}]}`, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `"model":"evr/model-b"`) {
+		t.Fatalf("stream frames lost the requested model: %s", body)
+	}
+	if !strings.Contains(body, "call_1") || !strings.Contains(body, "write_file") {
+		t.Fatalf("stream frames dropped the tool call: %s", body)
+	}
+	if !strings.Contains(body, `"finish_reason":"tool_calls"`) {
+		t.Fatalf("stream frames did not finish with tool_calls: %s", body)
+	}
+}
+
+func TestToolCallsSurviveNonStreamingResponse(t *testing.T) {
+	calls := `[{"id":"call_1","type":"function","function":{"name":"ls","arguments":"{}"}}]`
+	registry := NewProviderRegistry("evr-local", &resultBackend{toolCalls: calls})
+	handler := NewRouterWithRegistry(registry, "test-secret", nil, nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr-local","tools":[{"type":"function"}],"messages":[{"role":"user","content":"list"}]}`, true)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	var response struct {
+		Choices []struct {
+			FinishReason string  `json:"finish_reason"`
+			Message      Message `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Choices[0].FinishReason != "tool_calls" {
+		t.Fatalf("finish_reason = %q, want tool_calls", response.Choices[0].FinishReason)
+	}
+	if !strings.Contains(string(response.Choices[0].Message.ToolCalls), "call_1") {
+		t.Fatalf("tool calls lost from message: %s", rec.Body)
+	}
+}
+
+func TestTruncatedGenerationReportsLength(t *testing.T) {
+	backend := &resultBackend{content: "partial answer", truncated: true}
+	handler := NewRouter(backend, "test-secret", nil)
+	for _, body := range []string{
+		`{"model":"evr-local","temperature":0.5,"messages":[{"role":"user","content":"go on"}]}`,
+		`{"model":"evr-local","stream":true,"temperature":0.5,"messages":[{"role":"user","content":"go on"}]}`,
+	} {
+		rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions", body, true)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+		}
+		if !strings.Contains(rec.Body.String(), `"finish_reason":"length"`) {
+			t.Fatalf("truncated response was not reported as length: %s", rec.Body)
+		}
+	}
+}
+
+func TestToolsRejectedWhenBackendCannotUseThem(t *testing.T) {
+	handler := NewRouter(&testBackend{value: "hi"}, "test-secret", nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr-local","tools":[{"type":"function","function":{"name":"ls"}}],"messages":[{"role":"user","content":"list files"}]}`, true)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadRequest)
+	}
+	if !strings.Contains(rec.Body.String(), "tools_unsupported") {
+		t.Fatalf("body = %s, want tools_unsupported", rec.Body)
+	}
+	done := make(chan int, 1)
+	go func() {
+		done <- testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+			`{"model":"evr-local","messages":[{"role":"user","content":"still alive"}]}`, true).Code
+	}()
+	select {
+	case code := <-done:
+		if code != http.StatusOK {
+			t.Fatalf("follow-up status = %d, want 200", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("rejected tools request leaked the model lock")
+	}
+}
+
+type panickingBackend struct{}
+
+func (panickingBackend) Generate(context.Context, []Message) (string, error) {
+	panic("backend exploded")
+}
+func (panickingBackend) Embed(context.Context, []string) ([][]float32, error) {
+	panic("backend exploded")
+}
+func (panickingBackend) Snapshot() ([]byte, error) { panic("backend exploded") }
+func (panickingBackend) Restore([]byte) error      { panic("backend exploded") }
+
+func TestBackendPanicReturnsErrorAndKeepsServiceAlive(t *testing.T) {
+	handler := NewRouter(panickingBackend{}, "test-secret", nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr-local","messages":[{"role":"user","content":"hello"}]}`, true)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if strings.Contains(rec.Body.String(), "backend exploded") {
+		t.Fatalf("panic details leaked to the client: %s", rec.Body)
+	}
+	models := testRequest(t, handler, http.MethodGet, "/v1/models", "", true)
+	if models.Code != http.StatusOK {
+		t.Fatalf("service died after a panic: status = %d", models.Code)
+	}
+}
