@@ -54,6 +54,7 @@ type embeddingRequest struct {
 	Input json.RawMessage `json:"input"`
 }
 
+	// executor comes from NewRouterWithExecutor; the wrapper constructor also creates one.
 func NewRouter(backend BackendEngine, token string, allowedOrigins []string) http.Handler {
 	executor, _ := NewActionExecutor(os.Getenv("EVR_WORKSPACE_ROOT"))
 	return NewRouterWithExecutor(backend, token, allowedOrigins, executor)
@@ -346,10 +347,10 @@ func samplingRequested(input chatRequest) bool {
 }
 
 func degradedResponseIssue(content string) string {
-	normalized := strings.Join(strings.Fields(content), " ")
-	if normalized == "" {
+	if content == "" {
 		return "empty_output"
 	}
+	normalized := strings.Join(strings.Fields(content), " ")
 	switch normalized {
 	case "[]", "{}", "null", "...":
 		return "placeholder_output"
@@ -367,7 +368,7 @@ func degradedResponseIssue(content string) string {
 			return "repeated_token_loop"
 		}
 	}
-	if strings.HasPrefix(normalized, "{\"") {
+	if strings.HasPrefix(normalized, `{"`){
 		var parsed any
 		if json.Unmarshal([]byte(normalized), &parsed) != nil {
 			return "malformed_tool_fragment"
@@ -381,6 +382,13 @@ func hasToolCalls(toolCalls json.RawMessage) bool {
 }
 
 func (r *Router) writeStream(w http.ResponseWriter, modelID string, result ChatResult, finishReason string) {
+	// Check quality gate before streaming if enabled
+	if os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
+		if issue := degradedResponseIssue(result.Content); issue != "" {
+			writeError(w, http.StatusBadGateway, "provider output failed quality gate: "+issue, "provider_quality_error")
+			return
+		}
+	}
 	rawID, err := requestID()
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")

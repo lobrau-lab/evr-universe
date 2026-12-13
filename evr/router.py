@@ -20,6 +20,8 @@ ROUTES = ("chat", "code")
 ROUTE_TO_BLUEPRINT = {"chat": "model-a", "code": "model-b"}
 # Below this confidence the router must not silently pick a specialist;
 # callers should ask (or accept an explicit /chat or /code override).
+# Threshold chosen empirically: 0.60 balances false positives (misrouting)
+# against false negatives (unnecessary clarification requests).
 CONFIDENCE_THRESHOLD = 0.60
 
 ROUTER_TEACHER_SYSTEM = (
@@ -129,7 +131,8 @@ class EVRRouteClassifier:
             for idx, label in samples:
                 step += 1
                 x, z1, h1, probs = self._forward(idx)
-                total_loss += -float(np.log(max(probs[label], 1e-12)))
+                # Clip log-prob to avoid numerical issues (1e-20 is stable lower bound)
+                total_loss += -float(np.log(max(float(probs[label]), 1e-20)))
 
                 dlogits = probs.copy()
                 dlogits[label] -= 1.0

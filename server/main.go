@@ -56,9 +56,12 @@ func main() {
 	if executorErr != nil {
 		log.Printf("action executor disabled: %v", executorErr)
 	}
+	handler := NewRouterWithRegistry(registry, token, origins, executor)
+	handler = RateLimitMiddlewareForEnv(handler)
+	handler = WithRateLimit(50)(handler) // extra 50 req/min per-IP limit for safety
 	server := &http.Server{
 		Addr:              *addr,
-		Handler:           NewRouterWithRegistry(registry, token, origins, executor),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		IdleTimeout:       60 * time.Second,

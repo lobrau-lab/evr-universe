@@ -16,6 +16,28 @@ tags:
 EVR Universe is a private, local-first universal inference gateway and a
 from-scratch recurrent model experiment.
 
+## Quick Start
+
+```sh
+# Set up auth token
+mkdir -p -m 700 "$HOME/.evr"
+python3 -c 'import secrets; print(secrets.token_hex(32))' > "$HOME/.evr/auth_token"
+chmod 600 "$HOME/.evr/auth_token"
+
+# Build and run (requires existing .evrbin model)
+export EVR_MODEL_PATH="$PWD/evr/model.evrbin"
+go run -tags evr ./server
+
+# Test the API
+curl -H "Authorization: Bearer $(cat ~/.evr/auth_token)" \
+  http://127.0.0.1:8080/v1/models
+
+curl -H "Authorization: Bearer $(cat ~/.evr/auth_token)" \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"evr-local","messages":[{"role":"user","content":"hello"}]}' \
+  http://127.0.0.1:8080/v1/chat/completions
+```
+
 It contains:
 
 - `evrd`: a Go service with authenticated, OpenAI-compatible chat and
@@ -350,8 +372,9 @@ distillation; failed or regressed updates keep the previous checkpoint.
 | `EVR_WORKSPACE_ROOT` | current directory | Git workspace exposed to actions. |
 | `EVR_CORS_ORIGINS` | none | Comma-separated exact HTTP(S) origins. |
 | `EVR_NEUROPLASTIC_STATE` | none | Adapter state dir; unset disables memory enrichment of prompts. |
-| `EVR_RESIDENCY_BUDGET_MB` | 24576 | Estimated RAM cap for persistent provider workers before LRU eviction. |
-| `EVR_PYTHON` | `sys.executable` | Interpreter for provider workers and model discovery. |
+|| `EVR_RESIDENCY_BUDGET_MB` | 24576 | Estimated RAM cap for persistent provider workers before LRU eviction. |
+|| `EVR_RATE_LIMIT` | 100 | Max requests per minute globally; extra 50 req/min per-IP limit applied automatically. |
+|| `EVR_PYTHON` | `sys.executable` | Interpreter for provider workers and model discovery. |
 | `EVR_BASE_URL` | `http://127.0.0.1:8080/v1` | URL used by OpenCode helper. |
 | `EVR_VERIFY_PORT` | random free port | Port used by stack verification. |
 

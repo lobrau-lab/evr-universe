@@ -135,7 +135,7 @@ def collect_ollama_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
         if not blob_path.is_file():
             continue
         rel = manifest_file.relative_to(manifests_dir)
-        parts = rel.parts
+        parts = list(rel.parts)
         name = f"{parts[-2]}-{parts[-1]}" if len(parts) >= 2 else manifest_file.name
         dest_dir = models_dir / f"ollama--{name}"
         dest_file = dest_dir / "model.gguf"
