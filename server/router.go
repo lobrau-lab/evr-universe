@@ -423,7 +423,7 @@ func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
 	vectors, err := backend.Embed(req.Context(), texts)
 	unlockModel()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return
 	}
 	data := make([]map[string]any, len(vectors))
@@ -450,7 +450,7 @@ func (r *Router) snapshot(w http.ResponseWriter, req *http.Request) {
 	state, err := backend.Snapshot()
 	if err != nil {
 		unlockModel()
-		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return
 	}
 	id, err := requestID()

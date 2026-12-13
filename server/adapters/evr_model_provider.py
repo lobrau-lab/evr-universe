@@ -274,7 +274,11 @@ def main() -> int:
                     req = json.loads(line)
                     messages = req.get("messages") or []
                     user_text = _extract_last_user_text(messages)
-                    if not user_text:
+                    if req.get("operation") not in (None, "chat"):
+                        # Without this an embeddings request has no user text and would
+                        # be answered as an empty chat completion instead of failing.
+                        resp: Dict[str, Any] = {"error": f"unsupported operation: {req.get('operation')}"}
+                    elif not user_text:
                         resp: Dict[str, Any] = {"content": ""}
                     else:
                         model_path, cleaned_user, _ = select_model_path(
