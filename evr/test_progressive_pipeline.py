@@ -210,6 +210,35 @@ class ProgressivePipelineTests(unittest.TestCase):
             evr_ids = [p["id"] for p in data["providers"] if p["id"] == "evr/demo"]
             self.assertEqual(len(evr_ids), 1)
 
+    def test_auto_router_replaces_duplicate_evr_residents(self):
+        from server.adapters.discover_providers import sync_models
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            models_dir = tmp_path / "models"
+            models_dir.mkdir()
+            chat = models_dir / "evr-model-a-chat.evrbin"
+            code = models_dir / "evr-model-b-code.evrbin"
+            chat.write_bytes(b"x")
+            code.write_bytes(b"x")
+            (models_dir / "evr-router.npz").write_bytes(b"x")
+            found = [
+                {"id": "evr/evr-model-a-chat", "path": chat},
+                {"id": "evr/evr-model-b-code", "path": code},
+            ]
+            with mock.patch("server.adapters.discover_providers.collect_evr_models", return_value=found), \
+                 mock.patch("server.adapters.discover_providers.collect_hf_and_mlx_models", return_value=[]), \
+                 mock.patch("server.adapters.discover_providers.collect_gguf_models", return_value=[]), \
+                 mock.patch("server.adapters.discover_providers.collect_ollama_models", return_value=[]), \
+                 mock.patch("server.adapters.discover_providers.collect_live_http_models", return_value=[]):
+                sync_models(models_dir, tmp_path / "providers.json", python_bin="python3")
+            data = json.loads((tmp_path / "providers.json").read_text(encoding="utf-8"))
+            ids = [p["id"] for p in data["providers"]]
+            self.assertEqual([i for i in ids if i.startswith("evr/")], ["evr/auto"])
+            auto = next(p for p in data["providers"] if p["id"] == "evr/auto")
+            self.assertTrue(auto["persistent"])
+            self.assertGreater(auto["memory_mb"], 0)
+
     def test_int8_evrbin_export_and_native_kernel(self):
         import subprocess
         from evr.export_evrbin import export_model

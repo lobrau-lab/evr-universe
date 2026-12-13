@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-from evr.export_evrbin import load_evrbin
+from evr.export_evrbin import load_evrbin_metadata
 from evr.neuroplastic import AdapterBank, MemoryStore, NeuroplasticRouter
 from evr.tokenizer import ByteBPETokenizer
 
@@ -114,7 +114,7 @@ def main():
     parser.add_argument("--seed", type=int, default=7)
     args = parser.parse_args()
 
-    meta = load_evrbin(args.model)["metadata"]
+    meta = load_evrbin_metadata(args.model)["metadata"]
     tok = ByteBPETokenizer.from_dict(meta["tokenizer"])
     lib = load_lib(args.lib)
     err_buf = ctypes.create_string_buffer(512)

@@ -307,6 +307,7 @@ def run_progressive_stage(
     export_evrbin: bool = True,
     quantize_evrbin: str = "fp32",
     strict_vocab: bool = False,
+    reset_norm_width: bool = False,
 ) -> Dict[str, Any]:
     """Train progressively over disk-streamed corpus chunks, optionally expanding width/depth and exporting .evrbin."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -365,6 +366,7 @@ def run_progressive_stage(
             run_id=eff_run_id,
             stage_id=stage_id,
             strict_vocab=strict_vocab,
+            reset_norm_width=reset_norm_width,
             force=True,
         )
         last_step = evr_train(args)
@@ -462,6 +464,9 @@ def run_growth_schedule(
                 run_id=run_id,
                 stage_id=f"stage-{spec['stage']}",
                 export_evrbin=(s_idx == end_stage - 1),
+                # The last chunk is the one that exports: adopting full-width RMSNorm there is
+                # what makes the trained function match what libevr computes.
+                reset_norm_width=(s_idx == end_stage - 1),
                 **stage_opts,
             )
             stage_results.append(res)
@@ -471,7 +476,10 @@ def run_growth_schedule(
                     bkp = backup_dir / src.name
                     if bkp.is_file():
                         shutil.copy2(bkp, src)
-            raise RuntimeError(f"stage-{spec['stage']} failed validation gate and rolled back: {exc}") from exc
+            # Not every failure is the gate: an OOM or a missing corpus file must
+            # not be reported as a validation regression, or the operator will
+            # change the data strategy for the wrong reason.
+            raise RuntimeError(f"stage-{spec['stage']} failed and rolled back: {exc}") from exc
 
     return {
         "run_id": run_id,

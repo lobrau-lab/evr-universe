@@ -169,8 +169,27 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
     if state_size != expected_state_size or state_size > 0xFFFFFFFF:
         raise ValueError("state_size must equal n_layers * n_heads * head_size squared")
 
+    # Width-grown checkpoints normalize on the pre-expansion slice, which libevr
+    # cannot represent: exporting them would serve a different function than the
+    # one that was trained. The companion meta written by train.py is the record.
+    meta_file = weights_file.with_suffix(".meta.json")
+    if meta_file.is_file():
+        try:
+            sizes = json.loads(meta_file.read_text(encoding="utf-8")).get("base_hidden_sizes") or []
+        except (OSError, ValueError):
+            sizes = []
+        split = sorted({int(size) for size in sizes if size})
+        if split:
+            raise ValueError(
+                f"{weights_file} was trained with split RMSNorm widths {split} at "
+                f"hidden_size={hidden_size}, which the native kernel cannot represent. Re-run the "
+                "final chunk with --reset-norm-width (or reset_norm_width=True) so the model "
+                "adopts full-width normalization, then export."
+            )
+
     tensors = []
     ffn_hidden_size = None
+    layer_names = set()
     with np.load(weights_file, allow_pickle=False) as archive:
         if "layers.0.mlp_gate.weight" in archive:
             ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
@@ -182,6 +201,16 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
                 raise ValueError(f"unsupported tensor shape for {name}: {array.shape}")
             if not np.isfinite(array).all():
                 raise ValueError(f"non-finite values in tensor {name}")
+            if name == "embedding.weight":
+                if array.ndim != 2 or array.shape[0] != tokenizer.vocab_size or array.shape[1] != hidden_size:
+                    raise ValueError(
+                        f"embedding.weight shape {array.shape} does not match vocab_size="
+                        f"{tokenizer.vocab_size}, hidden_size={hidden_size}"
+                    )
+            if name.startswith("layers.") and name.endswith(".query.weight"):
+                layer_names.add(name.split(".")[1])
+                if array.ndim != 2 or array.shape[1] != hidden_size:
+                    raise ValueError(f"{name} is not hidden_size-wide: {array.shape}")
             if quantize == "int8" and array.ndim >= 2:
                 base_name = name[:-7] if name.endswith(".weight") else name
                 scale_name = f"{base_name}.s"
@@ -200,6 +229,11 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
                 tensors.append((name, DTYPE_F32, dimensions, array.tobytes(order="C")))
     if not tensors:
         raise ValueError("weights archive contains no tensors")
+    if layer_names and len(layer_names) != num_layers:
+        raise ValueError(
+            f"weights contain {len(layer_names)} transformer layers but the export declares "
+            f"num_layers={num_layers}"
+        )
 
     arch_meta = {
         "name": "EVR",

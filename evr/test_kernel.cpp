@@ -1,5 +1,6 @@
 #include "evr_api.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -13,8 +14,13 @@ static void check(bool condition, const char *message) {
   }
 }
 
+// Quantization tolerance for the int8 fixture: symmetric per-row int8 weights keep
+// every logit within 5% of the fp32 logit scale. If this trips, the int8 GEMV or
+// the per-row scale dequant is wrong, not merely "less accurate".
+static const double kMaxRelativeLogitError = 0.05;
+
 int main(int argc, char **argv) {
-  check(argc == 2, "usage: test_kernel model.evrbin");
+  check(argc == 2 || argc == 3, "usage: test_kernel model.evrbin [fp32-reference.evrbin]");
   char error[512] = {};
   EVRHandle *handle = evr_init(argv[1], error, sizeof(error));
   if (!handle) {
@@ -68,6 +74,37 @@ int main(int argc, char **argv) {
   check(evr_step(handle, evr_vocab_size(handle), first.data(), first.size(), nullptr, nullptr) ==
             EVR_INVALID_ARGUMENT,
         "reject out-of-range token");
+  if (argc == 3) {
+    EVRHandle *reference = evr_init(argv[2], error, sizeof(error));
+    if (!reference) {
+      std::fprintf(stderr, "evr_init(reference): %s\n", error);
+      return 1;
+    }
+    check(evr_vocab_size(reference) == evr_vocab_size(handle), "reference vocabulary differs");
+    const uint32_t probe[] = {257, 1, 2, 3, 65, 200};
+    std::vector<float> quantized(evr_vocab_size(handle));
+    std::vector<float> exact(evr_vocab_size(handle));
+    double worst = 0.0;
+    for (uint32_t token : probe) {
+      check(evr_step(handle, token, quantized.data(), quantized.size(), nullptr, nullptr) == EVR_OK,
+            "quantized step");
+      check(evr_step(reference, token, exact.data(), exact.size(), nullptr, nullptr) == EVR_OK,
+            "reference step");
+      double scale = 0.0;
+      for (float value : exact) {
+        scale = std::max(scale, (double)std::fabs(value));
+      }
+      check(scale > 0.0, "reference produced only zero logits");
+      for (size_t i = 0; i < quantized.size(); ++i) {
+        check(std::isfinite(quantized[i]), "finite quantized logit");
+        worst = std::max(worst, std::fabs((double)quantized[i] - (double)exact[i]) / scale);
+      }
+    }
+    std::printf("int8 vs fp32 worst relative logit error: %.4f%% (limit %.1f%%)\n",
+                worst * 100.0, kMaxRelativeLogitError * 100.0);
+    check(worst <= kMaxRelativeLogitError, "int8 logits deviate beyond the documented tolerance");
+    evr_free(reference);
+  }
   evr_free(handle);
   return 0;
 }

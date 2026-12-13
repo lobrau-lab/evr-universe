@@ -276,7 +276,19 @@ class TrainingModelTests(unittest.TestCase):
             self.assertEqual(meta["stage_id"], "stage-2")
             self.assertTrue(meta["corpus_sha256"])
             self.assertTrue(meta["tokenizer_sha256"])
+            # Width growth leaves layers normalizing on the pre-expansion slice, and
+            # that has to survive the resume boundary instead of silently changing.
+            self.assertEqual(meta["base_hidden_sizes"], [4, None])
             evrbin = root / "model.evrbin"
+            with self.assertRaisesRegex(ValueError, "split RMSNorm widths"):
+                export_model(weights, tokenizer, evrbin, 8, 2 * 2 * 4 * 4, 2, 2, force=True)
+            args.reset_norm_width = True
+            args.expand_factor = 1.0
+            args.target_layers = None
+            with contextlib.redirect_stdout(io.StringIO()):
+                train(args)
+            meta = _json.loads(weights.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["base_hidden_sizes"], [None, None])
             export_model(weights, tokenizer, evrbin, 8, 2 * 2 * 4 * 4, 2, 2, force=True)
             loaded = load_evrbin(evrbin)
             self.assertEqual(loaded["header"]["hidden_size"], 8)

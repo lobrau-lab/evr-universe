@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import shutil
 import tempfile
@@ -145,8 +147,22 @@ class VerifierTests(unittest.TestCase):
                 {"kind": "math", "expression": "2 + 2", "expected": 4, "prompt": "Compute 2+2"},
             ]
             summary = run_batch(tasks, lambda prompt: "2" if "1+1" in prompt else "3", path)
-            self.assertEqual(summary, {"passed": 1, "rejected": 1})
+            self.assertEqual(summary, {"passed": 1, "rejected": 1, "generator_errors": 0})
             self.assertEqual(len(path.read_text().splitlines()), 1)
+
+    def test_generator_crash_is_not_counted_as_a_rejected_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "traces.jsonl"
+            path.touch()
+            tasks = [{"kind": "math", "expression": "1 + 1", "expected": 2, "prompt": "Compute 1+1"}]
+
+            def broken(prompt):
+                raise ValueError("Expected shape (32, 8) but received shape (64, 8)")
+
+            with contextlib.redirect_stderr(io.StringIO()) as captured:
+                summary = run_batch(tasks, broken, path)
+            self.assertEqual(summary, {"passed": 0, "rejected": 0, "generator_errors": 1})
+            self.assertIn("Expected shape", captured.getvalue())
 
     def test_trace_loader_rechecks_the_verifier_result(self):
         with tempfile.TemporaryDirectory() as directory:

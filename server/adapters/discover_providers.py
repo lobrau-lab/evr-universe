@@ -296,7 +296,19 @@ def sync_models(
     if engram_adapter.is_file():
         _add({"id": "engram-threadline", "kind": "command", "command": "/opt/homebrew/bin/python3" if Path("/opt/homebrew/bin/python3").is_file() else python_bin, "args": [str(engram_adapter)], "timeout_seconds": 300})
 
+    # evr/auto reaches both models through /chat and /code prefixes, so registering
+    # the two single-model providers as well would keep three ~15 GB residents in the
+    # budget and reload a 12.7 GB artifact every time the route flips.
+    by_id = {item["id"]: item["path"] for item in evr_models}
+    chat_bin = by_id.get("evr/evr-model-a-chat")
+    code_bin = by_id.get("evr/evr-model-b-code")
+    router_candidates = [REPO_ROOT / "evr" / "router.npz", models_dir / "evr-router.npz"]
+    router_bin = next((p for p in router_candidates if p.is_file()), None)
+    auto_covers = {str(chat_bin), str(code_bin)} if (chat_bin and code_bin and router_bin) else set()
+
     for item in evr_models:
+        if str(item["path"]) in auto_covers:
+            continue
         _add({
             "id": item["id"],
             "kind": "command",
@@ -307,11 +319,6 @@ def sync_models(
             "memory_mb": _residency_mb(item["path"]),
         })
 
-    by_id = {item["id"]: item["path"] for item in evr_models}
-    chat_bin = by_id.get("evr/evr-model-a-chat")
-    code_bin = by_id.get("evr/evr-model-b-code")
-    router_candidates = [REPO_ROOT / "evr" / "router.npz", models_dir / "evr-router.npz"]
-    router_bin = next((p for p in router_candidates if p.is_file()), None)
     if chat_bin and code_bin and router_bin:
         _add({
             "id": "evr/auto",

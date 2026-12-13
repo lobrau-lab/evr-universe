@@ -34,10 +34,13 @@ def _write_numpy_fixture(vocab, hidden, layers, heads, ffn_hidden, weights_path)
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("evr/test-fixture.evrbin"))
+    parser.add_argument("--int8-output", type=Path, default=None,
+                        help="also export the same weights as int8 so the native quantized path is tested")
     parser.add_argument("--force", action="store_true")
     args = parser.parse_args()
-    if args.output.exists() and not args.force:
-        parser.error(f"{args.output} exists; pass --force to replace it")
+    for path in (args.output, args.int8_output):
+        if path is not None and path.exists() and not args.force:
+            parser.error(f"{path} exists; pass --force to replace it")
     hidden = 4
     layers = 2
     heads = 2
@@ -54,12 +57,20 @@ def main():
             save_weights(model, weights_path)
         else:
             _write_numpy_fixture(vocab, hidden, layers, heads, ffn_hidden, weights_path)
+        state_size = layers * heads * (hidden // heads) ** 2
         export_model(
             weights_path, tokenizer_path, args.output,
-            hidden, layers * heads * (hidden // heads) ** 2,
+            hidden, state_size,
             num_layers=layers, num_heads=heads, force=args.force,
         )
-    print(f"wrote random-only native test fixture to {args.output}")
+        if args.int8_output:
+            export_model(
+                weights_path, tokenizer_path, args.int8_output,
+                hidden, state_size,
+                num_layers=layers, num_heads=heads, force=args.force, quantize="int8",
+            )
+    print(f"wrote random-only native test fixture to {args.output}"
+          + (f" and {args.int8_output}" if args.int8_output else ""))
 
 
 if __name__ == "__main__":

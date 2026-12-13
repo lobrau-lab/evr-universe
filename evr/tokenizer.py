@@ -3,7 +3,9 @@
 
 import argparse
 import json
+import os
 import re
+import tempfile
 from pathlib import Path
 
 SPECIAL_TOKENS = ("<|sys|>", "<|usr|>", "<|evr|>", "<|verify|>", "<|act|>", "<|eom|>")
@@ -11,6 +13,24 @@ SPECIAL_TO_ID = {token: 256 + i for i, token in enumerate(SPECIAL_TOKENS)}
 ID_TO_SPECIAL = {value: key for key, value in SPECIAL_TO_ID.items()}
 SPECIAL_PATTERN = re.compile("(" + "|".join(map(re.escape, SPECIAL_TOKENS)) + ")")
 FIRST_MERGE_ID = 256 + len(SPECIAL_TOKENS)
+
+
+def atomic_write_text(path, text):
+    """Write text via temp file + fsync + rename, so a kill cannot leave a half-written artifact."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False,
+                                         mode="w", encoding="utf-8") as file:
+            temporary = Path(file.name)
+            file.write(text)
+            file.flush()
+            os.fsync(file.fileno())
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None and temporary.exists():
+            temporary.unlink()
 
 
 class ByteBPETokenizer:
@@ -234,7 +254,7 @@ class ByteBPETokenizer:
         return tokenizer
 
     def save(self, path):
-        Path(path).write_text(json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n")
+        atomic_write_text(path, json.dumps(self.to_dict(), ensure_ascii=False, separators=(",", ":")) + "\n")
 
     @classmethod
     def load(cls, path):

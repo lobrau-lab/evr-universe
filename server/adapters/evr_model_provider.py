@@ -165,20 +165,31 @@ class _LoadedEVR:
     def __init__(self, model_path: Path, lib: Any, state_dir: Path) -> None:
         self.model_path = model_path
         self.lib = lib
+        self.handle = None
         meta = load_evrbin_metadata(model_path)["metadata"]
         self.tok = ByteBPETokenizer.from_dict(meta["tokenizer"])
-        err_buf = ctypes.create_string_buffer(512)
-        self.handle = lib.evr_init(str(model_path).encode("utf-8"), err_buf, len(err_buf))
-        if not self.handle:
-            raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
-        self.vocab_size = lib.evr_vocab_size(self.handle)
-        self.logits = np.zeros((self.vocab_size,), dtype=np.float32)
-        self.logits_ptr = self.logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        self.stops = stop_token_ids(self.tok)
+        # Build every fallible dependency before evr_init: a raise after the native
+        # handle exists would leak ~13 GB per retry, because close() never runs.
         self.router = None
         if state_dir.exists():
             mem = MemoryStore(state_dir / "memories.sqlite")
             self.router = NeuroplasticRouter(mem, AdapterBank(state_dir))
+        err_buf = ctypes.create_string_buffer(512)
+        self.handle = lib.evr_init(str(model_path).encode("utf-8"), err_buf, len(err_buf))
+        if not self.handle:
+            raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
+        try:
+            self.vocab_size = lib.evr_vocab_size(self.handle)
+            self.logits = np.zeros((self.vocab_size,), dtype=np.float32)
+            self.logits_ptr = self.logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            self.stops = stop_token_ids(self.tok)
+            if not lib.evr_metal_available(self.handle):
+                print(f"evr {model_path.name}: Metal unavailable; native inference is on the "
+                      "CPU fallback (build evr/shaders.metallib with make -C evr)", file=sys.stderr)
+        except BaseException:
+            lib.evr_free(self.handle)
+            self.handle = None
+            raise
 
     def close(self) -> None:
         if getattr(self, "handle", None):

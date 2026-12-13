@@ -9,6 +9,7 @@ import math
 import os
 import shutil
 import stat
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -142,6 +143,7 @@ def load_verified_traces(path):
 def run_batch(tasks, generator, trace_path):
     passed = 0
     rejected = 0
+    errors = 0
     for task in itertools.islice(tasks, MAX_TASKS_PER_BATCH):
         if not isinstance(task, dict) or not is_safe_text(json.dumps(task, ensure_ascii=False, default=str)):
             rejected += 1
@@ -152,8 +154,12 @@ def run_batch(tasks, generator, trace_path):
             continue
         try:
             generated = generator(prompt)
-        except Exception:
-            rejected += 1
+        except Exception as exc:
+            # A crashed generator is not a failed candidate: saying so is the only
+            # way an RLVR run can be debugged without editing this file.
+            errors += 1
+            print(f"generator failed for task {task.get('template') or task.get('kind', '?')}: {exc}",
+                  file=sys.stderr)
             continue
         candidates = generated if isinstance(generated, (list, tuple)) else [generated]
         verified = False
@@ -165,7 +171,7 @@ def run_batch(tasks, generator, trace_path):
             passed += 1
         else:
             rejected += 1
-    return {"passed": passed, "rejected": rejected}
+    return {"passed": passed, "rejected": rejected, "generator_errors": errors}
 
 
 def generate_candidates(weights_path, tokenizer_path, prompt, max_tokens=64, model_path=None,
@@ -173,7 +179,7 @@ def generate_candidates(weights_path, tokenizer_path, prompt, max_tokens=64, mod
     import mlx.core as mx
     import numpy as np
 
-    from evr.export_evrbin import load_evrbin
+    from evr.export_evrbin import load_evrbin_metadata
     from evr.tokenizer import ByteBPETokenizer
     from evr.train import EVRModel
 
@@ -183,7 +189,7 @@ def generate_candidates(weights_path, tokenizer_path, prompt, max_tokens=64, mod
         raise ValueError("unsafe prompt or generation limit")
     if model_path is None:
         raise ValueError("the exported model is required to determine its architecture")
-    architecture = load_evrbin(model_path)["metadata"]["architecture"]
+    architecture = load_evrbin_metadata(model_path)["metadata"]["architecture"]
     tokenizer = ByteBPETokenizer.load(tokenizer_path)
     with np.load(weights_path, allow_pickle=False) as archive:
         if "embedding.weight" not in archive:
@@ -195,6 +201,7 @@ def generate_candidates(weights_path, tokenizer_path, prompt, max_tokens=64, mod
     model = EVRModel(
         tokenizer.vocab_size, hidden_size,
         n_layers=architecture["num_layers"], n_heads=architecture["num_heads"],
+        ffn_hidden_size=architecture.get("ffn_hidden_size"),
     )
     model.load_weights(weights, strict=True)
     model.eval()
@@ -241,7 +248,7 @@ def distill_verified_traces(
 
     import numpy as np
 
-    from evr.export_evrbin import export_model, load_evrbin
+    from evr.export_evrbin import export_model, load_evrbin_metadata
     from evr.train import TrainingRejected, train
 
     if (not 1 <= max_steps <= 20 or max_loss_increase < 0 or
@@ -253,7 +260,7 @@ def distill_verified_traces(
     weights_path, tokenizer_path, output_path = map(Path, (weights_path, tokenizer_path, output_path))
     if weights_path.is_symlink() or output_path.is_symlink() or not output_path.is_file():
         return False
-    architecture = load_evrbin(output_path)["metadata"]["architecture"]
+    architecture = load_evrbin_metadata(output_path)["metadata"]["architecture"]
     with tempfile.TemporaryDirectory(prefix="evr-rlvr-") as directory:
         directory = Path(directory)
         corpus_path = directory / "verified.jsonl"

@@ -28,9 +28,10 @@ test_kernel: test_kernel.cpp evr_api.h libevr.dylib
 	$(CXX) $(CXXFLAGS) test_kernel.cpp -L. -levr -Wl,-rpath,@loader_path -o $@
 
 test: all
-	@set -e; trap 'rm -f test-fixture.evrbin' EXIT; \
-	PYTHONPATH=.. $(PYTHON) -m evr.make_test_model --output test-fixture.evrbin --force; \
-	./test_kernel test-fixture.evrbin
+	@set -e; trap 'rm -f test-fixture.evrbin test-fixture-i8.evrbin' EXIT; \
+	PYTHONPATH=.. $(PYTHON) -m evr.make_test_model --output test-fixture.evrbin --int8-output test-fixture-i8.evrbin --force; \
+	./test_kernel test-fixture.evrbin; \
+	./test_kernel test-fixture-i8.evrbin test-fixture.evrbin
 
 clean:
-	rm -f libevr.dylib shaders.air shaders.metallib test_kernel test-fixture.evrbin
+	rm -f libevr.dylib shaders.air shaders.metallib test_kernel test-fixture.evrbin test-fixture-i8.evrbin

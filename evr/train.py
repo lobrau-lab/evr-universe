@@ -7,6 +7,7 @@ import json
 import math
 import os
 import random
+import sys
 import tempfile
 import uuid
 from pathlib import Path
@@ -32,7 +33,7 @@ else:
     MLX_IMPORT_ERROR = None
 
 from evr.corpus import is_safe_text
-from evr.tokenizer import ByteBPETokenizer
+from evr.tokenizer import ByteBPETokenizer, atomic_write_text as _atomic_write_text
 
 MAX_CORPUS_BYTES = 256 << 20
 MAX_CORPUS_RECORDS = 200000
@@ -406,22 +407,6 @@ def _atomic_save_npz(path, arrays):
             temporary.unlink()
 
 
-def _atomic_write_text(path, text):
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = None
-    try:
-        with tempfile.NamedTemporaryFile(dir=path.parent, prefix=f".{path.name}-", delete=False, mode="w", encoding="utf-8") as file:
-            temporary = Path(file.name)
-            file.write(text)
-            file.flush()
-            os.fsync(file.fileno())
-        os.replace(temporary, path)
-    finally:
-        if temporary is not None and temporary.exists():
-            temporary.unlink()
-
-
 def _file_sha256(path):
     h = hashlib.sha256()
     with Path(path).open("rb") as fh:
@@ -637,10 +622,20 @@ def train(args):
     )
     if loaded_weights is not None:
         model.load_weights(loaded_weights, strict=True)
+        # Split-norm is part of the trained function: without restoring it, a
+        # resumed chunk computes something else with the same weights.
+        sizes = prev_meta.get("base_hidden_sizes") or []
+        for layer, size in zip(model.layers, sizes):
+            layer.base_hidden_size = size
     if expand_factor > 1.0:
         model = expand_model_width(model, expand_factor)
     if target_layers > model.n_layers:
         model = expand_model_depth(model, target_layers)
+    if getattr(args, "reset_norm_width", False):
+        for layer in model.layers:
+            layer.base_hidden_size = None
+        print("reset_norm_width: all layers now normalize on the full hidden size "
+              "(matches what libevr computes)", file=sys.stderr)
     compute_dtype = _mlx_dtype(dtype_name)
     if dtype_name != "fp32":
         model.update(tree_map(lambda p: p.astype(compute_dtype), model.parameters()))
@@ -747,6 +742,7 @@ def train(args):
                     "n_layers": model.n_layers,
                     "n_heads": model.n_heads,
                     "ffn_hidden_size": model.ffn_hidden_size,
+                    "base_hidden_sizes": [layer.base_hidden_size for layer in model.layers],
                     "run_id": run_id,
                     "stage_id": stage_id,
                     "corpus_sha256": corpus_sha,
@@ -792,6 +788,7 @@ def train(args):
         "n_layers": model.n_layers,
         "n_heads": model.n_heads,
         "ffn_hidden_size": model.ffn_hidden_size,
+        "base_hidden_sizes": [layer.base_hidden_size for layer in model.layers],
         "run_id": run_id,
         "stage_id": stage_id,
         "parent_checkpoint": str(args.weights) if resume else None,
@@ -852,6 +849,7 @@ def main():
     parser.add_argument("--seed", type=int, default=7)
     parser.add_argument("--resume", action="store_true", help="continue from an existing matching checkpoint")
     parser.add_argument("--expand-factor", type=float, default=1.0, help="SCALE width expansion factor (>1.0 freezes old W and W12=0)")
+    parser.add_argument("--reset-norm-width", action="store_true", help="after resuming, normalize on the full hidden size (what libevr computes) instead of the pre-expansion slice; required before a grown checkpoint can be exported")
     parser.add_argument("--target-layers", type=int, default=None, help="residual-preserving depth expansion target layers")
     parser.add_argument("--run-id", type=str, default=None, help="lineage run identifier")
     parser.add_argument("--stage-id", type=str, default=None, help="lineage stage identifier")
