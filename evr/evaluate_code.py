@@ -3,7 +3,10 @@
 
 Every model request goes to the sole gateway http://127.0.0.1:8080/v1 with
 an exact registered model ID. Responses are scored by extracting the first
-code fence and executing it in an isolated subprocess (5 s timeout; Rust
+code fence and executing it with evr.verifier.run_sandboxed_process: no
+network, no writes outside the temp dir, no reads under /Users, scrubbed
+environment. If sandbox-exec is unavailable the task is reported as
+sandbox_unavailable and never runs unsandboxed (5 s timeout; Rust
 compilation allowed 30 s as a build step). Reports per
 language x task_type: pass@1 | format_compliance | avg_response_tokens |
 latency | peak_memory (evrd process-tree RSS sampled per task).
@@ -14,6 +17,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -23,6 +27,7 @@ import urllib.request
 from pathlib import Path
 
 from evr.coder_prompt import CODER_SYSTEM_PROMPT
+from evr.verifier import run_sandboxed_process
 
 RUN_TIMEOUT = 5
 RUST_COMPILE_TIMEOUT = 30
@@ -65,6 +70,22 @@ def _extract_code(text: str):
     return m.group(2) if m else None
 
 
+def _sandboxed(command, td, timeout, executables=(), read_roots=()):
+    """Run a benchmark command in the sandbox; None means it could not be contained."""
+    return run_sandboxed_process(
+        command, td, timeout, executables=executables, read_roots=read_roots,
+        cpu_seconds=timeout + 5,
+    )
+
+
+def _toolchain_root(command, *arguments):
+    """Ask a toolchain where its own files live so the profile can allow exec/read of them."""
+    try:
+        return subprocess.run([command, *arguments], capture_output=True, text=True, timeout=10).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
 def run_code(language: str, code: str, setup: str = "", task_type: str = ""):
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -79,42 +100,58 @@ def run_code(language: str, code: str, setup: str = "", task_type: str = ""):
                     "print('\\n'.join(':'.join(str(c) for c in r) for r in rows))\n")
                 (root / "setup.sql").write_text(setup)
                 (root / "query.sql").write_text(code)
-                proc = subprocess.run([sys.executable, str(runner),
-                                       str(root / "setup.sql"), str(root / "query.sql")],
-                                      cwd=td, capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                proc = _sandboxed([sys.executable, "-I", "-B", str(runner),
+                                   str(root / "setup.sql"), str(root / "query.sql")],
+                                  td, RUN_TIMEOUT)
             elif task_type == "test_generation":
                 (root / "solution.py").write_text(setup)
                 main = root / "test_solution.py"
                 main.write_text(code)
-                proc = subprocess.run([sys.executable, str(main)], cwd=td,
-                                      capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                proc = _sandboxed([sys.executable, "-I", "-B", str(main)], td, RUN_TIMEOUT)
             elif language == "python":
                 main = root / "main.py"
                 main.write_text(code)
-                proc = subprocess.run([sys.executable, str(main)], cwd=td,
-                                      capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                proc = _sandboxed([sys.executable, "-I", "-B", str(main)], td, RUN_TIMEOUT)
             elif language == "javascript":
                 main = root / "main.js"
                 main.write_text(code)
-                proc = subprocess.run(["node", str(main)], cwd=td,
-                                      capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                node = shutil.which("node")
+                if not node:
+                    return False, "node_unavailable"
+                proc = _sandboxed([node, str(main)], td, RUN_TIMEOUT,
+                                  read_roots=[str(Path(node).parent.parent)])
             elif language == "go":
                 main = root / "main.go"
                 main.write_text(code)
-                proc = subprocess.run(["go", "run", str(main)], cwd=td,
-                                      capture_output=True, text=True, timeout=RUN_TIMEOUT)
+                go = shutil.which("go")
+                if not go:
+                    return False, "go_unavailable"
+                goroot = _toolchain_root(go, "env", "GOROOT")
+
+                proc = _sandboxed([go, "run", str(main)], td, RUN_TIMEOUT,
+                                  executables=[goroot] if goroot else (),
+                                  read_roots=[goroot] if goroot else ())
             elif language == "rust":
                 src = root / "main.rs"
                 src.write_text(code)
                 exe = root / "main_bin"
-                build = subprocess.run(["rustc", "-O", str(src), "-o", str(exe)],
-                                       capture_output=True, text=True, timeout=RUST_COMPILE_TIMEOUT)
+                rustc = shutil.which("rustc")
+                if not rustc:
+                    return False, "rust_unavailable"
+                sysroot = _toolchain_root(rustc, "--print", "sysroot")
+                build = _sandboxed([rustc, "-O", str(src), "-o", str(exe)], td,
+                                   RUST_COMPILE_TIMEOUT,
+                                   executables=[sysroot, td] if sysroot else [td],
+                                   read_roots=[sysroot] if sysroot else ())
+                if build is None:
+                    return False, "sandbox_unavailable"
                 if build.returncode != 0:
                     return False, build.stderr.strip()
-                proc = subprocess.run([str(exe)], cwd=td, capture_output=True,
-                                      text=True, timeout=RUN_TIMEOUT)
+                proc = _sandboxed([str(exe)], td, RUN_TIMEOUT, executables=[td])
             else:
                 return False, f"unsupported language {language!r}"
+            if proc is None:
+                return False, "sandbox_unavailable"
     except (subprocess.TimeoutExpired, OSError) as exc:
         return False, f"{type(exc).__name__}: {exc}"
     return proc.returncode == 0, proc.stdout

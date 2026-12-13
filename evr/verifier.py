@@ -39,20 +39,34 @@ def is_safe_candidate(value):
 
 
 def sandbox_available():
-    """Return whether this host permits the fail-closed macOS sandbox runner."""
+    """Return whether this host actually enforces the fail-closed sandbox profile.
+
+    macOS 27 kills the built-in `-n no-network` profile, so probing with it
+    reports "no sandbox" on a host that enforces custom profiles fine. This
+    probe tests both halves of the guarantee: a confined command must run and a
+    write outside the allowed directory must be refused.
+    """
     if platform.system() != "Darwin":
         return False
     sandbox_exec = shutil.which("sandbox-exec")
     if not sandbox_exec:
         return False
     try:
-        result = subprocess.run(
-            [sandbox_exec, "-n", "no-network", "/usr/bin/true"],
-            capture_output=True, timeout=2, check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
+        with tempfile.TemporaryDirectory(prefix="evr-sandbox-probe-") as directory:
+            profile = Path(directory) / "probe.sb"
+            profile.write_text(_sandbox_profile(directory, ["/bin"], []), encoding="utf-8")
+            confined = subprocess.run(
+                [sandbox_exec, "-f", str(profile), "/bin/sh", "-c", f": > '{directory}/inside'"],
+                capture_output=True, timeout=5,
+            )
+            outside = directory + "-escape"
+            escaped = subprocess.run(
+                [sandbox_exec, "-f", str(profile), "/bin/sh", "-c", f": > '{outside}'"],
+                capture_output=True, timeout=5,
+            )
+            return confined.returncode == 0 and escaped.returncode != 0 and not Path(outside).exists()
+    except (OSError, subprocess.SubprocessError, ValueError):
         return False
-    return result.returncode == 0
 
 
 def _safe_tree(value):
@@ -309,6 +323,95 @@ def _sandbox_profile(temp_dir, executables, read_roots):
     return "\n".join(rules) + "\n"
 
 
+SANDBOX_EXEC_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def sandbox_env(temp_dir, first_command):
+    """Scrubbed environment for a sandboxed run: HOME and every temp path stay inside temp_dir."""
+    bin_dir = os.path.dirname(os.path.realpath(first_command))
+    return {
+        "HOME": temp_dir,
+        "TMPDIR": temp_dir,
+        "PATH": bin_dir + ":/usr/bin:/bin",
+        "LANG": "C",
+        "LC_ALL": "C",
+        "PYTHONNOUSERSITE": "1",
+        "PYTHONPYCACHEPREFIX": os.path.join(temp_dir, "pycache"),
+        "XDG_CACHE_HOME": os.path.join(temp_dir, "cache"),
+        "GOPROXY": "off",
+        "GOSUMDB": "off",
+        "GOTOOLCHAIN": "local",
+        "GO111MODULE": "off",
+        "GOWORK": "off",
+        "CGO_ENABLED": "0",
+        "GOCACHE": os.path.join(temp_dir, "gocache"),
+        "GOTMPDIR": temp_dir,
+        "GOPATH": os.path.join(temp_dir, "gopath"),
+        "CARGO_HOME": os.path.join(temp_dir, "cargo"),
+    }
+
+
+def python_executables():
+    """Realpath of this interpreter plus the framework binary a Homebrew launcher re-execs."""
+    paths = [os.path.realpath(sys.executable)]
+    framework = os.path.join(sys.prefix, "Resources", "Python.app", "Contents", "MacOS", "Python")
+    if os.path.isfile(framework):
+        paths.append(framework)
+    return paths
+
+
+def run_sandboxed_process(command, temp_dir, timeout, executables=(), read_roots=(), cpu_seconds=20):
+    """Run one command inside the fail-closed macOS sandbox.
+
+    Returns a CompletedProcess, or None when the command could not be sandboxed
+    (no sandbox-exec, non-Darwin host, launch failure). Callers must treat None
+    as "did not run" and never fall back to an unsandboxed execution.
+    """
+    sandbox_exec = shutil.which("sandbox-exec")
+    if not command or not sandbox_exec or not sandbox_available():
+        return None
+    real_command = [os.path.realpath(command[0]), *command[1:]]
+    allowed = [real_command[0], *executables, *SANDBOX_EXEC_ROOTS]
+    if os.path.basename(real_command[0]).startswith("python"):
+        allowed.extend(python_executables()[1:])
+    roots = ["/System/Library", "/usr/lib", "/dev", sys.prefix, *read_roots]
+    profile_path = os.path.join(temp_dir, "_evr_sandbox.sb")
+    try:
+        with open(profile_path, "w", encoding="utf-8") as handle:
+            handle.write(_sandbox_profile(temp_dir, allowed, roots))
+    except OSError:
+        return None
+    env = sandbox_env(temp_dir, real_command[0])
+    process_limit = _current_uid_process_limit()
+
+    def limits():
+        _resource_limits(process_limit)
+        resource.setrlimit(resource.RLIMIT_CPU, (cpu_seconds, cpu_seconds))
+
+    try:
+        process = subprocess.Popen(
+            [sandbox_exec, "-f", profile_path, *real_command],
+            cwd=temp_dir, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            text=True, preexec_fn=limits, start_new_session=True,
+        )
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    try:
+        stdout, stderr = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        stdout, stderr = process.communicate()
+        stderr = (stderr or "") + f"\nsandboxed run timed out after {timeout}s"
+    try:
+        os.unlink(profile_path)
+    except OSError:
+        pass
+    return subprocess.CompletedProcess(real_command, process.returncode, stdout, stderr)
+
+
 def _run_sandboxed(kind, task, candidate):
     if platform.system() != "Darwin":
         return False
@@ -338,10 +441,8 @@ def _run_sandboxed(kind, task, candidate):
         executables = []
         read_roots = ["/System/Library", "/usr/lib", "/usr/bin", "/dev", sys.prefix]
         if kind == "python_test":
-            interpreter = os.path.realpath(sys.executable)
-            framework_interpreter = os.path.join(
-                sys.prefix, "Resources", "Python.app", "Contents", "MacOS", "Python"
-            )
+            interpreter = python_executables()[0]
+            framework_interpreter = python_executables()[1] if len(python_executables()) > 1 else ""
             runner = root / "_evr_runner.py"
             runner.write_text(
                 "import ast, pathlib, unittest, sys\n"
