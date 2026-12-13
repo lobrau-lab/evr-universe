@@ -52,6 +52,13 @@ def _generate(llama_bin: str, model_path: str, req: Dict[str, Any], default_max_
         "--temp", str(temp),
         "-c", "8192",
         "--no-display-prompt",
+        # llama.cpp 1.1+ otherwise enters its interactive prompt after the
+        # supplied -p text, leaving a pipe-backed provider waiting forever.
+        # simple-io makes one-shot subprocess invocation terminate after the
+        # requested prediction count.
+        "--simple-io",
+        "--no-conversation",
+        "--single-turn",
         "-r", "<|im_end|>",
     ]
     proc = subprocess.run(cmd, capture_output=True, text=True, timeout=240)

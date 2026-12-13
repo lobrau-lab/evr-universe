@@ -114,16 +114,17 @@ class ProgressivePipelineTests(unittest.TestCase):
                 t_path = work / f"{MODEL_B_CODE.name}.tokenizer.json"
                 q_path = work / f"{MODEL_B_CODE.name}.int8.npz"
                 rng = np.random.default_rng(7)
+                tok = ByteBPETokenizer().train(["Swift 6 and Apple Metal on macOS Tahoe."], vocab_size=320)
+                vocab_size = tok.vocab_size
+                tok.save(t_path)
                 np.savez(
                     w_path,
                     **{
-                        "embedding.weight": rng.normal(0, 0.02, (320, 32)).astype(np.float32),
+                        "embedding.weight": rng.normal(0, 0.02, (vocab_size, 32)).astype(np.float32),
                         "layers.0.mlp_gate.weight": rng.normal(0, 0.02, (64, 32)).astype(np.float32),
-                        "lm_head.weight": rng.normal(0, 0.02, (320, 32)).astype(np.float32),
+                        "lm_head.weight": rng.normal(0, 0.02, (vocab_size, 32)).astype(np.float32),
                     },
                 )
-                tok = ByteBPETokenizer().train(["Swift 6 and Apple Metal on macOS Tahoe."], vocab_size=320)
-                tok.save(t_path)
                 q_info = quantize_npz_int8(w_path, q_path)
                 self.assertLess(q_info["int8_bytes"], q_info["fp32_bytes"])
                 from evr.export_evrbin import export_model
