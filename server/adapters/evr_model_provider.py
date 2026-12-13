@@ -74,6 +74,13 @@ def assess_generated_text(text: str) -> str | None:
     words = normalized.split()
     if len(words) >= 4 and len(set(words)) == 1:
         return "repeated_token_loop"
+    if normalized.startswith("{\""):
+        try:
+            parsed = json.loads(normalized)
+        except json.JSONDecodeError:
+            return "malformed_tool_fragment"
+        if isinstance(parsed, dict) and (parsed.get("tool") or parsed.get("name")) and not parsed.get("arguments"):
+            return "incomplete_tool_call"
     if normalized.startswith("{\"action\":\"send_osc"):
         return "malformed_tool_fragment"
     return None

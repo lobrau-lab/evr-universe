@@ -139,6 +139,7 @@ class EVRRouterTests(unittest.TestCase):
         self.assertEqual(assess_generated_text("[]"), "placeholder_output")
         self.assertEqual(assess_generated_text("on on on on"), "repeated_token_loop")
         self.assertEqual(assess_generated_text('{"action":"send_osc'), "malformed_tool_fragment")
+        self.assertEqual(assess_generated_text('{"'), "malformed_tool_fragment")
         self.assertIsNone(assess_generated_text("A concise, useful answer."))
 
 
