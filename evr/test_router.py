@@ -132,6 +132,15 @@ class EVRRouterTests(unittest.TestCase):
             self.assertIn("--code-model", auto[0]["args"])
             self.assertIn("--router", auto[0]["args"])
 
+    def test_output_quality_gate_detects_degraded_checkpoint_signatures(self):
+        from server.adapters.evr_model_provider import assess_generated_text
+
+        self.assertEqual(assess_generated_text(""), "empty_output")
+        self.assertEqual(assess_generated_text("[]"), "placeholder_output")
+        self.assertEqual(assess_generated_text("on on on on"), "repeated_token_loop")
+        self.assertEqual(assess_generated_text('{"action":"send_osc'), "malformed_tool_fragment")
+        self.assertIsNone(assess_generated_text("A concise, useful answer."))
+
 
 if __name__ == "__main__":
     unittest.main()

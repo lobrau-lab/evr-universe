@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import ctypes
 import json
+import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -54,6 +56,27 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
         except Exception:
             idx = brace + 1
     return tool_calls
+
+
+def assess_generated_text(text: str) -> str | None:
+    """Return a diagnostic when a checkpoint emits an obviously unusable answer.
+
+    This is deliberately conservative: it catches empty/control-token output,
+    empty JSON containers, and short repeated-token loops.  It does not try to
+    judge factual quality or style.  The production launcher enables this gate
+    so a broken checkpoint cannot be advertised as a successful chat response.
+    """
+    normalized = " ".join(text.split())
+    if not normalized:
+        return "empty_output"
+    if normalized in {"[]", "{}", "null", "..."}:
+        return "placeholder_output"
+    words = normalized.split()
+    if len(words) >= 4 and len(set(words)) == 1:
+        return "repeated_token_loop"
+    if normalized.startswith("{\"action\":\"send_osc"):
+        return "malformed_tool_fragment"
+    return None
 
 
 def _build_evr_token_stream(
@@ -174,10 +197,15 @@ class _LoadedEVR:
         if state_dir.exists():
             mem = MemoryStore(state_dir / "memories.sqlite")
             self.router = NeuroplasticRouter(mem, AdapterBank(state_dir))
+        if os.getenv("EVR_LOG_ACTIVITY") == "1":
+            print(f"[evr] loading {model_path.name}...", file=sys.stderr, flush=True)
+        t_load = time.perf_counter()
         err_buf = ctypes.create_string_buffer(512)
         self.handle = lib.evr_init(str(model_path).encode("utf-8"), err_buf, len(err_buf))
         if not self.handle:
             raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
+        if os.getenv("EVR_LOG_ACTIVITY") == "1":
+            print(f"[evr] loaded {model_path.name} in {time.perf_counter() - t_load:.2f}s", file=sys.stderr, flush=True)
         try:
             self.vocab_size = lib.evr_vocab_size(self.handle)
             self.logits = np.zeros((self.vocab_size,), dtype=np.float32)
@@ -213,22 +241,43 @@ class _LoadedEVR:
             max_context_tokens=default_max_context,
             tools=req.get("tools"),
         )
-        for tid in tokens:
+        verbose = os.getenv("EVR_LOG_ACTIVITY") == "1"
+        t_prefill = time.perf_counter()
+        if verbose:
+            print(f"[evr] prefill {len(tokens)} prompt tokens on {self.model_path.name}...", file=sys.stderr, flush=True)
+        for idx_tok, tid in enumerate(tokens, 1):
             if self.lib.evr_step(self.handle, tid, self.logits_ptr, self.vocab_size, None, None) != 0:
                 raise RuntimeError("evr_step failed on prompt")
+            if verbose and idx_tok % 32 == 0:
+                print(f"[evr] prefill {idx_tok}/{len(tokens)} ({time.perf_counter() - t_prefill:.1f}s)", file=sys.stderr, flush=True)
+        if verbose:
+            print(f"[evr] prefill done in {time.perf_counter() - t_prefill:.2f}s; generating (max_tokens={max_tokens})...", file=sys.stderr, flush=True)
         out_ids: List[int] = []
         seen = set()
         truncated = True
-        for _ in range(max_tokens):
+        for step_idx in range(1, max_tokens + 1):
+            t_tok = time.perf_counter()
             nxt = sample_next(self.logits, seen, temperature, 40, 0.95, 1.1, rng)
             if nxt in self.stops:
                 truncated = False
+                if verbose:
+                    print(f"[evr] stop token at step {step_idx}", file=sys.stderr, flush=True)
                 break
             out_ids.append(nxt)
             seen.add(nxt)
             if self.lib.evr_step(self.handle, nxt, self.logits_ptr, self.vocab_size, None, None) != 0:
                 raise RuntimeError("evr_step failed on generation")
+            if verbose:
+                piece = self.tok.decode([nxt])
+                print(f"[evr] tok {step_idx}/{max_tokens} ({time.perf_counter() - t_tok:.2f}s): {piece!r}", file=sys.stderr, flush=True)
         text = clean_generated_text(self.tok.decode(out_ids))
+        if os.getenv("EVR_REQUIRE_QUALITY", "0") == "1" and os.getenv("EVR_ALLOW_DEGRADED_OUTPUT", "0") != "1":
+            quality_issue = assess_generated_text(text)
+            if quality_issue:
+                return {
+                    "error": f"model output failed quality gate: {quality_issue}",
+                    "quality_issue": quality_issue,
+                }
         tool_calls = _extract_tool_calls(text)
         resp: Dict[str, Any] = {"content": "" if tool_calls else text}
         if truncated:
