@@ -74,7 +74,10 @@ func validateListenAddr(addr string) error {
 		return err
 	}
 	ip := net.ParseIP(host)
-	if ip == nil || !ip.IsLoopback() {
+	if ip == nil {
+		return &net.AddrError{Err: "must use an explicit IP address", Addr: addr}
+	}
+	if !ip.IsLoopback() && os.Getenv("EVR_ALLOW_NON_LOOPBACK") != "1" {
 		return &net.AddrError{Err: "must use an explicit loopback IP address", Addr: addr}
 	}
 	return nil

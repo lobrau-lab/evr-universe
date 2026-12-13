@@ -273,6 +273,8 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	if modelID == "" {
 		modelID = r.registry.DefaultID()
 	}
+	logActivity("[LLM] -> model=%s messages=%d tools=%v stream=%v user=%q", modelID, len(input.Messages), len(input.Tools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
+	startedAt := time.Now()
 	var result ChatResult
 	var err error
 	if tb, ok := backend.(ToolBackend); ok {
@@ -288,15 +290,18 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		result = ChatResult{Content: content}
 	}
 	unlockModel()
+	elapsed := time.Since(startedAt).Round(time.Millisecond)
 	if result.PromptClipped {
 		log.Printf("model %s: prompt did not fit the backend context window, older turns were dropped", modelID)
 		w.Header().Set("X-EVR-Prompt-Truncated", "true")
 	}
 	if err != nil {
+		logActivity("[LLM] !! model=%s duration=%s err=%v", modelID, elapsed, err)
 		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return
 	}
 	if result.Content == "" && len(result.ToolCalls) == 0 {
+		logActivity("[LLM] !! model=%s duration=%s err=empty_assistant_message", modelID, elapsed)
 		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
@@ -309,6 +314,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else {
 		finishReason = "tool_calls"
 	}
+	logActivity("[LLM] <- model=%s finish=%s duration=%s tools=%v reply=%q", modelID, finishReason, elapsed, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
 	if input.Stream {
 		r.writeStream(w, modelID, result, finishReason)
 		return
@@ -643,4 +649,27 @@ func writeError(w http.ResponseWriter, status int, message, code string) {
 	writeJSON(w, status, map[string]any{
 		"error": map[string]string{"message": message, "type": errorType, "code": code},
 	})
+}
+
+func logActivity(format string, args ...any) {
+	if os.Getenv("EVR_LOG_ACTIVITY") == "1" {
+		log.Printf(format, args...)
+	}
+}
+
+func lastUserContent(messages []Message) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" && strings.TrimSpace(messages[i].Content) != "" {
+			return messages[i].Content
+		}
+	}
+	return ""
+}
+
+func previewText(s string, maxLen int) string {
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen] + "..."
 }
