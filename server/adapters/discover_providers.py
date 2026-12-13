@@ -169,23 +169,31 @@ def collect_gguf_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
 
 
 def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
-    roots = [REPO_ROOT / "evr", models_dir]
+    roots = [models_dir, REPO_ROOT / "evr"]
     evr_dir = os.getenv("EVR_MODELS_DIR", "").strip()
     if evr_dir:
-        roots.append(Path(evr_dir).expanduser())
+        roots.insert(0, Path(evr_dir).expanduser())
     found: List[Dict[str, Any]] = []
-    seen = set()
+    seen_inodes = set()
+    seen_ids = set()
+    skip_parts = {"hf-staging", "stage1-seeds", ".git", "__pycache__"}
     for root in roots:
         if not root.is_dir():
             continue
-        for evrbin in sorted(root.rglob("*.evrbin")):
+        candidates = sorted(root.glob("*.evrbin")) + sorted(root.rglob("*.evrbin"))
+        for evrbin in candidates:
             if not evrbin.is_file():
                 continue
-            resolved = str(evrbin.resolve())
-            if resolved in seen:
+            if any(part in skip_parts or part.startswith("hf-") for part in evrbin.parts):
                 continue
-            seen.add(resolved)
-            found.append({"id": f"evr/{evrbin.stem}", "path": evrbin})
+            mid = f"evr/{evrbin.stem}"
+            st = evrbin.stat()
+            ino_key = (st.st_dev, st.st_ino)
+            if mid in seen_ids or ino_key in seen_inodes:
+                continue
+            seen_ids.add(mid)
+            seen_inodes.add(ino_key)
+            found.append({"id": mid, "path": evrbin})
     return found
 
 
