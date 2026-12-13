@@ -26,6 +26,39 @@ def align(value):
     return (value + ALIGNMENT - 1) & ~(ALIGNMENT - 1)
 
 
+def load_evrbin_metadata(path):
+    """Read only the .evrbin header and JSON metadata (no tensor payload allocation)."""
+    path = Path(path)
+    if path.stat().st_size > MAX_EVRBIN_BYTES:
+        raise ValueError(".evrbin exceeds the loader size limit")
+    with path.open("rb") as fh:
+        header_bytes = fh.read(HEADER.size)
+        if len(header_bytes) < HEADER.size:
+            raise ValueError("truncated .evrbin header")
+        fields = HEADER.unpack_from(header_bytes)
+        magic, header_size, flags, vocab_size, hidden_size, state_size, layers, merge_count, tensor_count, metadata_size, _payload_size = fields
+        if (magic != b"EVR\x01" or header_size != HEADER.size or flags != 0 or
+                vocab_size < 262 or vocab_size > 1 << 20 or hidden_size <= 0 or hidden_size > 4096 or
+                merge_count > vocab_size - 262 or tensor_count == 0 or tensor_count > 4096 or
+                layers <= 0 or layers > 48 or metadata_size > MAX_METADATA_BYTES):
+            raise ValueError("invalid .evrbin header")
+        raw_meta = fh.read(metadata_size)
+    if len(raw_meta) < metadata_size:
+        raise ValueError("truncated .evrbin metadata")
+    metadata = json.loads(raw_meta)
+    if not isinstance(metadata, dict):
+        raise ValueError("invalid .evrbin metadata")
+    return {
+        "header": {
+            "vocab_size": vocab_size,
+            "hidden_size": hidden_size,
+            "state_size": state_size,
+            "num_layers": layers,
+        },
+        "metadata": metadata,
+    }
+
+
 def load_evrbin(path):
     path = Path(path)
     if path.stat().st_size > MAX_EVRBIN_BYTES:

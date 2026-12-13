@@ -18,9 +18,9 @@ import (
 	"time"
 )
 
-const maxRequestBytes = 1 << 20
+const maxRequestBytes = 4 << 20
 const maxMessages = 128
-const maxTextBytes = 64 << 10
+const maxTextBytes = 512 << 10
 const snapshotLimit = 32
 
 type Router struct {

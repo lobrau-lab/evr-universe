@@ -289,6 +289,8 @@ def sync_models(
             "command": python_bin,
             "args": [str(evr_adapter), "--model", str(item["path"])],
             "timeout_seconds": 300,
+            "persistent": True,
+            "memory_mb": _residency_mb(item["path"]),
         })
 
     by_id = {item["id"]: item["path"] for item in evr_models}
@@ -311,6 +313,8 @@ def sync_models(
                 str(router_bin),
             ],
             "timeout_seconds": 300,
+            "persistent": True,
+            "memory_mb": max(_residency_mb(chat_bin), _residency_mb(code_bin)),
         })
 
     for item in mlx_models:

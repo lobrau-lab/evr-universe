@@ -16,14 +16,56 @@ if str(EVR_ROOT) not in sys.path:
     sys.path.insert(0, str(EVR_ROOT))
 
 from evr.chat import clean_generated_text, load_lib, prepare_prompt, sample_next, stop_token_ids
-from evr.export_evrbin import load_evrbin
+from evr.export_evrbin import load_evrbin_metadata
 from evr.neuroplastic import AdapterBank, MemoryStore, NeuroplasticRouter
 from evr.router import EVRRouteClassifier
 from evr.tokenizer import ByteBPETokenizer
 
 
-def _extract_user_prompt(messages: List[Dict[str, Any]]) -> str:
-    parts: List[str] = []
+def _extract_last_user_text(messages: List[Dict[str, Any]]) -> str:
+    for msg in reversed(messages):
+        if isinstance(msg, dict) and str(msg.get("role", "")).strip().lower() == "user":
+            content = str(msg.get("content") or "").strip()
+            if content:
+                return content
+    return ""
+
+
+def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
+    tool_calls: List[Dict[str, Any]] = []
+    decoder = json.JSONDecoder()
+    idx = 0
+    while idx < len(text):
+        brace = text.find("{", idx)
+        if brace == -1:
+            break
+        try:
+            obj, end_idx = decoder.raw_decode(text, brace)
+            if isinstance(obj, dict):
+                name = obj.get("tool") or obj.get("name")
+                args = obj.get("arguments")
+                if isinstance(name, str) and isinstance(args, dict):
+                    tool_calls.append({
+                        "id": f"call_{len(tool_calls) + 1}",
+                        "type": "function",
+                        "function": {"name": name, "arguments": args},
+                    })
+            idx = end_idx
+        except Exception:
+            idx = brace + 1
+    return tool_calls
+
+
+def _build_evr_token_stream(
+    messages: List[Dict[str, Any]],
+    tok: ByteBPETokenizer,
+    router: NeuroplasticRouter | None,
+    max_context_tokens: int = 32768,
+    tools: List[Dict[str, Any]] | None = None,
+) -> List[int]:
+    """Encode full system + multi-turn conversation + tool schemas for EVR, trimming oldest middle turns if > max_context_tokens."""
+    sys_parts: List[str] = []
+    turns: List[tuple[str, str]] = []
     for msg in messages:
         if not isinstance(msg, dict):
             continue
@@ -31,9 +73,54 @@ def _extract_user_prompt(messages: List[Dict[str, Any]]) -> str:
         content = str(msg.get("content") or "").strip()
         if not content:
             continue
-        if role == "user":
-            parts.append(content)
-    return parts[-1] if parts else ""
+        if role == "system":
+            sys_parts.append(content)
+        elif role == "assistant":
+            turns.append(("assistant", content))
+        elif role == "tool":
+            tool_name = str(msg.get("name") or "tool").strip()
+            turns.append(("user", f"[Tool Result: {tool_name}]\n{content}"))
+        else:
+            turns.append(("user", content))
+
+    if tools:
+        sys_parts.append(
+            "Available tools (use strictly when needed):\n```json\n"
+            + json.dumps(tools, ensure_ascii=False)
+            + '\n```\nTo call a tool, respond with ONLY a JSON object in this format:\n{"tool": "<name>", "arguments": {<args>}}'
+        )
+
+    if turns and turns[-1][0] == "user" and router is not None:
+        routed_text, _ = prepare_prompt(turns[-1][1], router)
+        turns[-1] = ("user", routed_text)
+
+    sys_tokens: List[int] = []
+    if sys_parts:
+        sys_tokens = tok.encode("<|sys|>") + tok.encode_untrusted_text("\n\n".join(sys_parts)) + tok.encode("<|eom|>")
+
+    encoded_turns: List[List[int]] = []
+    for role, content in turns:
+        tag = "<|evr|>" if role == "assistant" else "<|usr|>"
+        encoded_turns.append(tok.encode(tag) + tok.encode_untrusted_text(content) + tok.encode("<|eom|>"))
+
+    suffix = tok.encode("<|evr|>")
+    budget = max(512, max_context_tokens - len(sys_tokens) - len(suffix))
+    kept_rev: List[List[int]] = []
+    used = 0
+    for turn_toks in reversed(encoded_turns):
+        if not kept_rev:
+            kept_rev.append(turn_toks[-budget:])
+            used += len(kept_rev[-1])
+        elif used + len(turn_toks) <= budget:
+            kept_rev.append(turn_toks)
+            used += len(turn_toks)
+        else:
+            break
+    tokens = list(sys_tokens)
+    for chunk in reversed(kept_rev):
+        tokens.extend(chunk)
+    tokens.extend(suffix)
+    return tokens
 
 
 def select_model_path(
@@ -65,6 +152,68 @@ def select_model_path(
     return chosen, cleaned, decision
 
 
+class _LoadedEVR:
+    def __init__(self, model_path: Path, lib: Any, state_dir: Path) -> None:
+        self.model_path = model_path
+        self.lib = lib
+        meta = load_evrbin_metadata(model_path)["metadata"]
+        self.tok = ByteBPETokenizer.from_dict(meta["tokenizer"])
+        err_buf = ctypes.create_string_buffer(512)
+        self.handle = lib.evr_init(str(model_path).encode("utf-8"), err_buf, len(err_buf))
+        if not self.handle:
+            raise RuntimeError(err_buf.value.decode("utf-8", errors="replace"))
+        self.vocab_size = lib.evr_vocab_size(self.handle)
+        self.logits = np.zeros((self.vocab_size,), dtype=np.float32)
+        self.logits_ptr = self.logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        self.stops = stop_token_ids(self.tok)
+        self.router = None
+        if state_dir.exists():
+            mem = MemoryStore(state_dir / "memories.sqlite")
+            self.router = NeuroplasticRouter(mem, AdapterBank(state_dir))
+
+    def close(self) -> None:
+        if getattr(self, "handle", None):
+            self.lib.evr_free(self.handle)
+            self.handle = None
+
+    def generate(self, req: Dict[str, Any], default_max_tokens: int, default_max_context: int) -> Dict[str, Any]:
+        if req.get("operation") != "chat":
+            return {"error": f"unsupported operation: {req.get('operation')}"}
+        messages = req.get("messages") or []
+        if not _extract_last_user_text(messages):
+            return {"content": ""}
+        max_tokens = int(req.get("max_tokens") or default_max_tokens)
+        temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.7
+        self.lib.evr_reset(self.handle)
+        rng = np.random.default_rng(7)
+        tokens = _build_evr_token_stream(
+            messages,
+            self.tok,
+            self.router,
+            max_context_tokens=default_max_context,
+            tools=req.get("tools"),
+        )
+        for tid in tokens:
+            if self.lib.evr_step(self.handle, tid, self.logits_ptr, self.vocab_size, None, None) != 0:
+                raise RuntimeError("evr_step failed on prompt")
+        out_ids: List[int] = []
+        seen = set()
+        for _ in range(max_tokens):
+            nxt = sample_next(self.logits, seen, temperature, 40, 0.95, 1.1, rng)
+            if nxt in self.stops:
+                break
+            out_ids.append(nxt)
+            seen.add(nxt)
+            if self.lib.evr_step(self.handle, nxt, self.logits_ptr, self.vocab_size, None, None) != 0:
+                raise RuntimeError("evr_step failed on generation")
+        text = clean_generated_text(self.tok.decode(out_ids))
+        tool_calls = _extract_tool_calls(text)
+        resp: Dict[str, Any] = {"content": "" if tool_calls else text}
+        if tool_calls:
+            resp["tool_calls"] = tool_calls
+        return resp
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", help="Path to single .evrbin file")
@@ -73,8 +222,66 @@ def main() -> int:
     parser.add_argument("--router", default=str(EVR_ROOT / "evr" / "router.npz"), help="Path to router.npz")
     parser.add_argument("--lib", default=str(EVR_ROOT / "evr" / "libevr.dylib"))
     parser.add_argument("--state-dir", default=str(EVR_ROOT / "evr" / "state"))
-    parser.add_argument("--max-tokens", type=int, default=192)
+    parser.add_argument("--max-tokens", type=int, default=512)
+    parser.add_argument("--max-context-tokens", type=int, default=32768)
+    parser.add_argument("--persistent", action="store_true",
+                        help="load once and serve JSON-lines requests until stdin EOF (evrd-managed worker)")
     args = parser.parse_args()
+
+    lib_path = Path(args.lib)
+    if not lib_path.is_file():
+        print(f"missing EVR lib ({lib_path})", file=sys.stderr)
+        return 1
+    lib = load_lib(lib_path)
+    state_dir = Path(args.state_dir)
+
+    if args.persistent:
+        loaded: _LoadedEVR | None = None
+        if args.model:
+            loaded = _LoadedEVR(Path(args.model), lib, state_dir)
+        sys.stdout.write(json.dumps({"ready": True}) + "\n")
+        sys.stdout.flush()
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    req = json.loads(line)
+                    messages = req.get("messages") or []
+                    user_text = _extract_last_user_text(messages)
+                    if not user_text:
+                        resp: Dict[str, Any] = {"content": ""}
+                    else:
+                        model_path, cleaned_user, _ = select_model_path(
+                            user_text,
+                            model=args.model,
+                            chat_model=args.chat_model,
+                            code_model=args.code_model,
+                            router_path=args.router,
+                        )
+                        if cleaned_user != user_text:
+                            req = dict(req)
+                            msgs_copy = [dict(m) if isinstance(m, dict) else m for m in messages]
+                            for i in range(len(msgs_copy) - 1, -1, -1):
+                                if isinstance(msgs_copy[i], dict) and str(msgs_copy[i].get("role", "")).strip().lower() == "user":
+                                    msgs_copy[i]["content"] = cleaned_user
+                                    break
+                            req["messages"] = msgs_copy
+                        if loaded is None or loaded.model_path != model_path:
+                            if loaded is not None:
+                                loaded.close()
+                                loaded = None
+                            loaded = _LoadedEVR(model_path, lib, state_dir)
+                        resp = loaded.generate(req, args.max_tokens, args.max_context_tokens)
+                except Exception as exc:
+                    resp = {"error": str(exc)}
+                sys.stdout.write(json.dumps(resp) + "\n")
+                sys.stdout.flush()
+        finally:
+            if loaded is not None:
+                loaded.close()
+        return 0
 
     try:
         req = json.loads(sys.stdin.read() or "{}")
@@ -86,13 +293,14 @@ def main() -> int:
         print(f"unsupported operation: {req.get('operation')}", file=sys.stderr)
         return 1
 
-    user_text = _extract_user_prompt(req.get("messages") or [])
+    messages = req.get("messages") or []
+    user_text = _extract_last_user_text(messages)
     if not user_text:
         print(json.dumps({"content": ""}))
         return 0
 
     try:
-        model_path, user_text, _ = select_model_path(
+        model_path, cleaned_user, _ = select_model_path(
             user_text,
             model=args.model,
             chat_model=args.chat_model,
@@ -103,58 +311,28 @@ def main() -> int:
         print(str(exc), file=sys.stderr)
         return 1
 
-    lib_path = Path(args.lib)
-    if not model_path.is_file() or not lib_path.is_file():
-        print(f"missing EVR model ({model_path}) or lib ({lib_path})", file=sys.stderr)
-        return 1
-
-    max_tokens = int(req.get("max_tokens") or args.max_tokens)
-    temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.7
-
-    meta = load_evrbin(model_path)["metadata"]
-    tok = ByteBPETokenizer.from_dict(meta["tokenizer"])
-    lib = load_lib(lib_path)
-    err_buf = ctypes.create_string_buffer(512)
-    handle = lib.evr_init(str(model_path).encode("utf-8"), err_buf, len(err_buf))
-    if not handle:
-        print(err_buf.value.decode("utf-8", errors="replace"), file=sys.stderr)
-        return 1
-
-    try:
-        state_dir = Path(args.state_dir)
-        router = None
-        if state_dir.exists():
-            mem = MemoryStore(state_dir / "memories.sqlite")
-            router = NeuroplasticRouter(mem, AdapterBank(state_dir))
-        routed_text, _ = prepare_prompt(user_text, router)
-
-        vocab_size = lib.evr_vocab_size(handle)
-        logits = np.zeros((vocab_size,), dtype=np.float32)
-        logits_ptr = logits.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
-        stops = stop_token_ids(tok)
-        rng = np.random.default_rng(7)
-
-        tokens = tok.encode("<|usr|>") + tok.encode_untrusted_text(routed_text) + tok.encode("<|eom|><|evr|>")
-        for tid in tokens:
-            if lib.evr_step(handle, tid, logits_ptr, vocab_size, None, None) != 0:
-                raise RuntimeError("evr_step failed on prompt")
-
-        out_ids: List[int] = []
-        seen = set()
-        for _ in range(max_tokens):
-            nxt = sample_next(logits, seen, temperature, 40, 0.95, 1.1, rng)
-            if nxt in stops:
+    if cleaned_user != user_text:
+        messages = [dict(m) if isinstance(m, dict) else m for m in messages]
+        for i in range(len(messages) - 1, -1, -1):
+            if isinstance(messages[i], dict) and str(messages[i].get("role", "")).strip().lower() == "user":
+                messages[i]["content"] = cleaned_user
                 break
-            out_ids.append(nxt)
-            seen.add(nxt)
-            if lib.evr_step(handle, nxt, logits_ptr, vocab_size, None, None) != 0:
-                raise RuntimeError("evr_step failed on generation")
+        req["messages"] = messages
 
-        text = clean_generated_text(tok.decode(out_ids))
-        print(json.dumps({"content": text}))
+    if not model_path.is_file():
+        print(f"missing EVR model ({model_path})", file=sys.stderr)
+        return 1
+
+    loaded = _LoadedEVR(model_path, lib, state_dir)
+    try:
+        resp = loaded.generate(req, args.max_tokens, args.max_context_tokens)
+        if resp.get("error"):
+            print(resp["error"], file=sys.stderr)
+            return 1
+        print(json.dumps(resp))
         return 0
     finally:
-        lib.evr_free(handle)
+        loaded.close()
 
 
 if __name__ == "__main__":

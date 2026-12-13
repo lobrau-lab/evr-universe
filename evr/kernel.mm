@@ -22,6 +22,10 @@
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <dispatch/dispatch.h>
+#if defined(__aarch64__) || defined(__arm64__)
+#include <arm_neon.h>
+#endif
 
 namespace {
 
@@ -278,14 +282,39 @@ std::vector<float> project(const ModelData &model, const std::string &name,
   std::vector<float> result(outputs);
   if (weights.isI8) {
     const auto &scales = tensor(model, name + ".s", {outputs});
-    for (uint32_t r = 0; r < outputs; ++r) {
-      const size_t rowOffset = static_cast<size_t>(r) * inputs;
-      float acc = 0.0f;
-      for (uint32_t c = 0; c < inputs; ++c) {
-        acc += static_cast<float>(weights.i8Values[rowOffset + c]) * input[c];
+    const int8_t *wPtr = weights.i8Values.data();
+    const float *inPtr = input.data();
+    const float *sPtr = scales.values.data();
+    float *outPtr = result.data();
+    const size_t chunkRows = 64;
+    const size_t numChunks = (outputs + chunkRows - 1) / chunkRows;
+    dispatch_apply(numChunks, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t chunkIdx) {
+      const uint32_t rStart = static_cast<uint32_t>(chunkIdx * chunkRows);
+      const uint32_t rEnd = std::min<uint32_t>(outputs, rStart + static_cast<uint32_t>(chunkRows));
+      for (uint32_t r = rStart; r < rEnd; ++r) {
+        const int8_t *rowPtr = wPtr + static_cast<size_t>(r) * inputs;
+        uint32_t c = 0;
+#if defined(__aarch64__) || defined(__arm64__)
+        float32x4_t acc0 = vdupq_n_f32(0.0f);
+        float32x4_t acc1 = vdupq_n_f32(0.0f);
+        for (; c + 8 <= inputs; c += 8) {
+          int8x8_t q8 = vld1_s8(rowPtr + c);
+          int16x8_t q16 = vmovl_s8(q8);
+          float32x4_t f0 = vcvtq_f32_s32(vmovl_s16(vget_low_s16(q16)));
+          float32x4_t f1 = vcvtq_f32_s32(vmovl_s16(vget_high_s16(q16)));
+          acc0 = vfmaq_f32(acc0, f0, vld1q_f32(inPtr + c));
+          acc1 = vfmaq_f32(acc1, f1, vld1q_f32(inPtr + c + 4));
+        }
+        float acc = vaddvq_f32(vaddq_f32(acc0, acc1));
+#else
+        float acc = 0.0f;
+#endif
+        for (; c < inputs; ++c) {
+          acc += static_cast<float>(rowPtr[c]) * inPtr[c];
+        }
+        outPtr[r] = acc * sPtr[r];
       }
-      result[r] = acc * scales.values[r];
-    }
+    });
   } else {
     cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(outputs),
                 static_cast<int>(inputs), 1.0f, weights.values.data(),
