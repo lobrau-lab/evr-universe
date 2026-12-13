@@ -450,6 +450,19 @@ func TestTruncatedGenerationReportsLength(t *testing.T) {
 	}
 }
 
+func TestQualityGateRejectsDegradedNativeOutput(t *testing.T) {
+	t.Setenv("EVR_REQUIRE_QUALITY", "1")
+	handler := NewRouter(&resultBackend{content: `{"`}, "test-secret", nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr-local","messages":[{"role":"user","content":"hello"}]}`, true)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body)
+	}
+	if !strings.Contains(rec.Body.String(), "provider_quality_error") {
+		t.Fatalf("body = %s", rec.Body)
+	}
+}
+
 func TestToolsRejectedWhenBackendCannotUseThem(t *testing.T) {
 	handler := NewRouter(&testBackend{value: "hi"}, "test-secret", nil)
 	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",

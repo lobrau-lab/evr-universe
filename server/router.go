@@ -305,6 +305,13 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
+	if os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
+		if issue := degradedResponseIssue(result.Content); issue != "" {
+			logActivity("[LLM] !! model=%s duration=%s err=quality_gate:%s", modelID, elapsed, issue)
+			writeError(w, http.StatusBadGateway, "provider output failed quality gate: "+issue, "provider_quality_error")
+			return
+		}
+	}
 	finishReason := "stop"
 	if !hasToolCalls(result.ToolCalls) {
 		result.ToolCalls = nil
@@ -336,6 +343,37 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 func samplingRequested(input chatRequest) bool {
 	return input.MaxTokens != nil || input.Temperature != nil || input.TopK != nil ||
 		input.TopP != nil || input.RepetitionPenalty != nil
+}
+
+func degradedResponseIssue(content string) string {
+	normalized := strings.Join(strings.Fields(content), " ")
+	if normalized == "" {
+		return "empty_output"
+	}
+	switch normalized {
+	case "[]", "{}", "null", "...":
+		return "placeholder_output"
+	}
+	words := strings.Fields(normalized)
+	if len(words) >= 4 {
+		allSame := true
+		for _, word := range words[1:] {
+			if word != words[0] {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			return "repeated_token_loop"
+		}
+	}
+	if strings.HasPrefix(normalized, "{\"") {
+		var parsed any
+		if json.Unmarshal([]byte(normalized), &parsed) != nil {
+			return "malformed_tool_fragment"
+		}
+	}
+	return ""
 }
 
 func hasToolCalls(toolCalls json.RawMessage) bool {
