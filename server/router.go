@@ -237,7 +237,11 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	unlockModel()
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "backend error", "server_error")
+		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
+		return
+	}
+	if content == "" && len(toolCalls) == 0 {
+		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
 	if input.Stream {

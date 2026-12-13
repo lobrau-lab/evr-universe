@@ -169,7 +169,9 @@ def collect_gguf_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
 
 
 def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
-    roots = [models_dir, REPO_ROOT / "evr"]
+    # Production EVR models have stable names and live in the shared model
+    # directory.  Do not advertise checkpoints or repo-local fixtures.
+    roots = [models_dir]
     evr_dir = os.getenv("EVR_MODELS_DIR", "").strip()
     if evr_dir:
         roots.insert(0, Path(evr_dir).expanduser())
@@ -177,6 +179,7 @@ def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
     seen_inodes = set()
     seen_ids = set()
     skip_parts = {"hf-staging", "stage1-seeds", ".git", "__pycache__"}
+    production_names = {"evr-model-a-chat", "evr-model-b-code"}
     for root in roots:
         if not root.is_dir():
             continue
@@ -184,11 +187,14 @@ def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
         for evrbin in candidates:
             if not evrbin.is_file():
                 continue
+            if evrbin.stem not in production_names:
+                continue
             if any(part in skip_parts or part.startswith("hf-") for part in evrbin.parts):
                 continue
+            evrbin = evrbin.resolve()
             mid = f"evr/{evrbin.stem}"
             st = evrbin.stat()
-            ino_key = (st.st_dev, st.st_ino)
+            ino_key = (st.st_dev, st.st_ino, st.st_size)
             if mid in seen_ids or ino_key in seen_inodes:
                 continue
             seen_ids.add(mid)

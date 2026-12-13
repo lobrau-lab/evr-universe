@@ -17,11 +17,27 @@ import (
 
 type testBackend struct {
 	value string
+	empty bool
 }
 
 func (b *testBackend) Generate(_ context.Context, messages []Message) (string, error) {
+	if b.empty {
+		return "", nil
+	}
 	b.value = messages[len(messages)-1].Content
 	return b.value, nil
+}
+
+func TestChatCompletionRejectsEmptyProviderOutput(t *testing.T) {
+	handler := NewRouter(&testBackend{empty: true}, "test-secret", nil)
+	rec := testRequest(t, handler, http.MethodPost, "/v1/chat/completions",
+		`{"model":"evr-local","messages":[{"role":"user","content":"hello"}]}`, true)
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusBadGateway)
+	}
+	if !strings.Contains(rec.Body.String(), "empty assistant message") {
+		t.Fatalf("body = %s, want actionable empty-output error", rec.Body.String())
+	}
 }
 
 func (b *testBackend) Embed(_ context.Context, inputs []string) ([][]float32, error) {

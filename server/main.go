@@ -26,16 +26,15 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	backend := BackendEngine(EchoEngine{})
-	if modelPath := os.Getenv("EVR_MODEL_PATH"); modelPath != "" {
-		backend, err = NewEVRBackend(modelPath)
-		if err != nil {
-			log.Fatalf("load EVR model: %v", err)
-		}
-		log.Printf("loaded EVR model from %s", modelPath)
-	} else {
-		log.Printf("EVR_MODEL_PATH is unset; using deterministic placeholder backend")
+	modelPath := strings.TrimSpace(os.Getenv("EVR_MODEL_PATH"))
+	if modelPath == "" {
+		log.Fatal("EVR_MODEL_PATH is required; native EVR backend is unavailable")
 	}
+	backend, err := NewEVRBackend(modelPath)
+	if err != nil {
+		log.Fatalf("load EVR model: %v", err)
+	}
+	log.Printf("loaded native EVR model from %s", modelPath)
 	registry := NewProviderRegistry("evr-local", backend)
 	if budgetMB := os.Getenv("EVR_RESIDENCY_BUDGET_MB"); budgetMB != "" {
 		if mb, err := strconv.Atoi(budgetMB); err == nil && mb > 0 {
