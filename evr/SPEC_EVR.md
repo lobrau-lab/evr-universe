@@ -13,7 +13,8 @@ state is `l × h × d_h²` floats, independent of sequence length (but not
 literally `O(1)` in model size). Each token performs bounded recurrent updates
 rather than retaining a quadratic attention cache.
 
-Each layer RMS-normalizes its input and projects it into per-head queries
+Each layer RMS-normalizes its input over the full `hidden_size` and projects it
+into per-head queries
 `q_(t,l,h)`, keys `k_(t,l,h)`, values `v_(t,l,h)`, write gates `g_(t,l,h)`, and
 positive time constants `τ_(t,l,h)`. The decay
 `λ = exp(-1 / τ)`, clamped to `[0, 1]`, controls the state update:
@@ -31,13 +32,21 @@ weights are immutable during inference. Optional test-time adaptation may
 change only a separate bounded adapter state, with an L2 anchor to its
 initial value and an explicit reset/restore operation.
 
-The initial backend is a deterministic echo/hash placeholder, not the
-architecture above. Any future model must report its actual dimensions,
-training provenance, and verifier limitations. “Self-verification” means
-checking candidate output against a caller-selected deterministic check; it
-does not make the candidate trusted. No generated output may execute a shell
-command, modify files, or invoke OS/game/OSC actions. A future verifier that
-runs code needs a separate sandbox design and explicit owner approval.
+The server requires a native `.evrbin` model (`EVR_MODEL_PATH`, built with the
+`evr` tag); the deterministic echo backend exists only as a test double. Any
+model must report its actual dimensions, training provenance, and verifier
+limitations. “Self-verification” means checking candidate output against a
+caller-selected deterministic check; it does not make the candidate trusted.
+No generated output may execute a shell command, modify files, or invoke
+OS/game/OSC actions. Code that a verifier does run executes only inside the
+macOS `sandbox-exec` profile in `evr/verifier.py` (no network, no reads under
+`/Users`, writes confined to a temp dir); when that profile is not enforced by
+the host, verification fails closed instead of running unsandboxed.
+
+Width-grown checkpoints may normalize on the pre-expansion slice
+(`base_hidden_size` per layer). That function cannot be represented by the
+native kernel, so `export_evrbin` refuses it; a checkpoint must adopt
+full-width normalization (`--reset-norm-width`) before it can be exported.
 
 ## `.evrbin` v1
 
