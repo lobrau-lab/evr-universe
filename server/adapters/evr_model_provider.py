@@ -169,6 +169,7 @@ def select_model_path(
     chat_model: str | None = None,
     code_model: str | None = None,
     router_path: str | None = None,
+    allow_fallback: bool = False,
 ) -> tuple[Path, str, Dict[str, Any] | None]:
     if model:
         return Path(model), user_text, None
@@ -183,10 +184,17 @@ def select_model_path(
         _, _, rest = user_text.strip().partition(" ")
         cleaned = rest.strip() or user_text
     if decision.get("route") not in ("chat", "code"):
-        raise ValueError(
-            f"router confidence {decision.get('confidence')} is below threshold; "
-            "prefix the prompt with /chat or /code to choose a model explicitly"
-        )
+        if not allow_fallback:
+            raise ValueError(
+                f"router confidence {decision.get('confidence')} is below threshold; "
+                "prefix the prompt with /chat or /code to choose a model explicitly"
+            )
+        low = cleaned.lower()
+        code_kw = ("python", "go ", "golang", "swift", "metal", "xcode", "bash", "zsh", "sql", "debug", "refactor", "compile", "function", "script", "code")
+        fallback_route = "code" if any(k in low for k in code_kw) else "chat"
+        decision = dict(decision)
+        decision["route"] = fallback_route
+        decision["fallback"] = True
     chosen = Path(code_model if decision["route"] == "code" else chat_model)
     return chosen, cleaned, decision
 
@@ -241,28 +249,41 @@ class _LoadedEVR:
         temperature = float(req["temperature"]) if req.get("temperature") is not None else 0.7
         self.lib.evr_reset(self.handle)
         rng = np.random.default_rng(7)
+        metal_ok = bool(self.lib.evr_metal_available(self.handle))
+        effective_ctx = default_max_context
+        effective_tools = req.get("tools")
+        effective_max_tokens = max_tokens
+        if not metal_ok:
+            cpu_ctx = int(os.getenv("EVR_CPU_MAX_CONTEXT", "256"))
+            effective_ctx = min(default_max_context, max(64, cpu_ctx))
+            effective_max_tokens = min(max_tokens, int(os.getenv("EVR_CPU_MAX_TOKENS", "128")))
+            # Skip dumping giant OpenAI tool JSON on CPU fallback so prefill stays under seconds.
+            effective_tools = None
+            # Keep only the latest user turn on CPU fallback to avoid 2000-token system-prompt timeouts.
+            last_user = _extract_last_user_text(messages)
+            messages = [{"role": "user", "content": last_user}]
         tokens = _build_evr_token_stream(
             messages,
             self.tok,
             self.router,
-            max_context_tokens=default_max_context,
-            tools=req.get("tools"),
+            max_context_tokens=effective_ctx,
+            tools=effective_tools,
         )
         verbose = os.getenv("EVR_LOG_ACTIVITY") == "1"
         t_prefill = time.perf_counter()
         if verbose:
-            print(f"[evr] prefill {len(tokens)} prompt tokens on {self.model_path.name}...", file=sys.stderr, flush=True)
+            print(f"[evr] prefill {len(tokens)} prompt tokens on {self.model_path.name} (metal={metal_ok})...", file=sys.stderr, flush=True)
         for idx_tok, tid in enumerate(tokens, 1):
             if self.lib.evr_step(self.handle, tid, self.logits_ptr, self.vocab_size, None, None) != 0:
                 raise RuntimeError("evr_step failed on prompt")
             if verbose and idx_tok % 32 == 0:
                 print(f"[evr] prefill {idx_tok}/{len(tokens)} ({time.perf_counter() - t_prefill:.1f}s)", file=sys.stderr, flush=True)
         if verbose:
-            print(f"[evr] prefill done in {time.perf_counter() - t_prefill:.2f}s; generating (max_tokens={max_tokens})...", file=sys.stderr, flush=True)
+            print(f"[evr] prefill done in {time.perf_counter() - t_prefill:.2f}s; generating (max_tokens={effective_max_tokens})...", file=sys.stderr, flush=True)
         out_ids: List[int] = []
         seen = set()
         truncated = True
-        for step_idx in range(1, max_tokens + 1):
+        for step_idx in range(1, effective_max_tokens + 1):
             t_tok = time.perf_counter()
             nxt = sample_next(self.logits, seen, temperature, 40, 0.95, 1.1, rng)
             if nxt in self.stops:
@@ -276,7 +297,7 @@ class _LoadedEVR:
                 raise RuntimeError("evr_step failed on generation")
             if verbose:
                 piece = self.tok.decode([nxt])
-                print(f"[evr] tok {step_idx}/{max_tokens} ({time.perf_counter() - t_tok:.2f}s): {piece!r}", file=sys.stderr, flush=True)
+                print(f"[evr] tok {step_idx}/{effective_max_tokens} ({time.perf_counter() - t_tok:.2f}s): {piece!r}", file=sys.stderr, flush=True)
         text = clean_generated_text(self.tok.decode(out_ids))
         if os.getenv("EVR_REQUIRE_QUALITY", "0") == "1" and os.getenv("EVR_ALLOW_DEGRADED_OUTPUT", "0") != "1":
             quality_issue = assess_generated_text(text)
@@ -286,7 +307,11 @@ class _LoadedEVR:
                     "quality_issue": quality_issue,
                 }
         tool_calls = _extract_tool_calls(text)
-        resp: Dict[str, Any] = {"content": "" if tool_calls else text}
+        resp: Dict[str, Any] = {
+            "content": "" if tool_calls else text,
+            "prompt_tokens": len(tokens),
+            "completion_tokens": len(out_ids),
+        }
         if truncated:
             resp["truncated"] = True
         if tool_calls:
@@ -343,6 +368,7 @@ def main() -> int:
                             chat_model=args.chat_model,
                             code_model=args.code_model,
                             router_path=args.router,
+                            allow_fallback=True,
                         )
                         if cleaned_user != user_text:
                             req = dict(req)
@@ -390,6 +416,7 @@ def main() -> int:
             chat_model=args.chat_model,
             code_model=args.code_model,
             router_path=args.router,
+            allow_fallback=True,
         )
     except Exception as exc:
         print(str(exc), file=sys.stderr)

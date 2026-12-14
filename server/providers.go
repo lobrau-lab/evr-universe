@@ -131,6 +131,9 @@ func (r *ProviderRegistry) Models() []ModelInfo {
 	for id, provider := range r.owners {
 		models = append(models, ModelInfo{ID: id, Provider: provider, Object: "model"})
 	}
+	sort.Slice(models, func(i, j int) bool {
+		return strings.ToLower(models[i].ID) < strings.ToLower(models[j].ID)
+	})
 	return models
 }
 
@@ -453,12 +456,14 @@ type commandRequest struct {
 }
 
 type commandResponse struct {
-	Content   string          `json:"content,omitempty"`
-	ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
-	Truncated bool            `json:"truncated,omitempty"`
-	Embedding []float32       `json:"embedding,omitempty"`
-	Data      [][]float32     `json:"data,omitempty"`
-	Error     string          `json:"error,omitempty"`
+	Content          string          `json:"content,omitempty"`
+	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
+	Truncated        bool            `json:"truncated,omitempty"`
+	PromptTokens     int             `json:"prompt_tokens,omitempty"`
+	CompletionTokens int             `json:"completion_tokens,omitempty"`
+	Embedding        []float32       `json:"embedding,omitempty"`
+	Data             [][]float32     `json:"data,omitempty"`
+	Error            string          `json:"error,omitempty"`
 }
 
 func (b *CommandBackend) killWorkerLocked() {
@@ -620,7 +625,13 @@ func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, o
 		req.Temperature = &temp
 	}
 	response, err := b.call(ctx, req)
-	return ChatResult{Content: response.Content, ToolCalls: response.ToolCalls, Truncated: response.Truncated}, err
+	return ChatResult{
+		Content:          response.Content,
+		ToolCalls:        response.ToolCalls,
+		PromptTokens:     response.PromptTokens,
+		CompletionTokens: response.CompletionTokens,
+		Truncated:        response.Truncated,
+	}, err
 }
 
 func (b *CommandBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {

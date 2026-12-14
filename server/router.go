@@ -35,6 +35,8 @@ type Router struct {
 	snapshots    map[string][]byte
 	order        []string
 	executor     *ActionExecutor
+	cache        *ResponseCache
+	telemetry    *TelemetryCollector
 }
 
 type chatRequest struct {
@@ -65,6 +67,10 @@ func NewRouterWithExecutor(backend BackendEngine, token string, allowedOrigins [
 }
 
 func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor) http.Handler {
+	return NewRouterWithTelemetry(registry, token, allowedOrigins, executor, NewResponseCacheFromEnv(false), NewTelemetryCollectorFromEnv(false))
+}
+
+func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor, cache *ResponseCache, telemetry *TelemetryCollector) http.Handler {
 	r := &Router{
 		registry:   registry,
 		token:      token,
@@ -72,6 +78,8 @@ func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrig
 		modelLocks: make(map[string]*sync.Mutex),
 		snapshots:  make(map[string][]byte),
 		executor:   executor,
+		cache:      cache,
+		telemetry:  telemetry,
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -80,6 +88,7 @@ func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrig
 	}
 	mux := http.NewServeMux()
 	mux.Handle("GET /v1/models", r.authenticate(http.HandlerFunc(r.models)))
+	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
@@ -201,6 +210,13 @@ func (r *Router) models(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cache":     r.cache.Stats(),
+		"telemetry": r.telemetry.Stats(),
+	})
+}
+
 func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	var input chatRequest
 	if err := decodeBody(w, req, &input); err != nil {
@@ -269,11 +285,49 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	unlockModel := r.lockModel(input.Model)
 	modelID := input.Model
 	if modelID == "" {
 		modelID = r.registry.DefaultID()
 	}
+	bypassCache := strings.EqualFold(req.Header.Get("X-EVR-Cache"), "bypass") ||
+		strings.Contains(strings.ToLower(req.Header.Get("Cache-Control")), "no-cache")
+	cacheEligible := !bypassCache && r.cache != nil && r.cache.Eligible(input)
+	var cacheKey string
+	if cacheEligible {
+		cacheKey = r.cache.Key(modelID, input)
+		if cached, ok := r.cache.Get(cacheKey); ok {
+			w.Header().Set("X-EVR-Cache", "HIT")
+			finishReason := "stop"
+			if !hasToolCalls(cached.ToolCalls) {
+				cached.ToolCalls = nil
+				if cached.Truncated {
+					finishReason = "length"
+				}
+			} else {
+				finishReason = "tool_calls"
+			}
+			logActivity("[LLM] <- model=%s cache=HIT finish=%s tools=%v reply=%q", modelID, finishReason, hasToolCalls(cached.ToolCalls), previewText(cached.Content, 200))
+			if input.Stream {
+				r.writeStream(w, modelID, cached, finishReason)
+				return
+			}
+			id, err := requestID()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": modelID,
+				"choices": []any{map[string]any{
+					"index": 0, "message": Message{Role: "assistant", Content: cached.Content, ToolCalls: cached.ToolCalls},
+					"finish_reason": finishReason,
+				}},
+				"usage": usageMap(input.Messages, cached),
+			})
+			return
+		}
+	}
+	unlockModel := r.lockModel(input.Model)
 	logActivity("[LLM] -> model=%s messages=%d tools=%v stream=%v user=%q", modelID, len(input.Messages), len(input.Tools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
 	var result ChatResult
@@ -322,6 +376,13 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else {
 		finishReason = "tool_calls"
 	}
+	if cacheEligible {
+		r.cache.Set(cacheKey, modelID, result)
+		w.Header().Set("X-EVR-Cache", "MISS")
+	} else if bypassCache {
+		w.Header().Set("X-EVR-Cache", "BYPASS")
+	}
+	r.telemetry.Record(modelID, input.Messages, result, finishReason, elapsed)
 	logActivity("[LLM] <- model=%s finish=%s duration=%s tools=%v reply=%q", modelID, finishReason, elapsed, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
 	if input.Stream {
 		r.writeStream(w, modelID, result, finishReason)
@@ -338,7 +399,31 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			"index": 0, "message": Message{Role: "assistant", Content: result.Content, ToolCalls: result.ToolCalls},
 			"finish_reason": finishReason,
 		}},
+		"usage": usageMap(input.Messages, result),
 	})
+}
+
+func usageMap(messages []Message, result ChatResult) map[string]int {
+	promptTokens := result.PromptTokens
+	if promptTokens <= 0 {
+		chars := 0
+		for _, m := range messages {
+			chars += len(m.Content)
+		}
+		promptTokens = max(1, (chars+3)/4)
+	}
+	completionTokens := result.CompletionTokens
+	if completionTokens <= 0 {
+		chars := len(result.Content) + len(result.ToolCalls)
+		if chars > 0 {
+			completionTokens = max(1, (chars+3)/4)
+		}
+	}
+	return map[string]int{
+		"prompt_tokens":     promptTokens,
+		"completion_tokens": completionTokens,
+		"total_tokens":      promptTokens + completionTokens,
+	}
 }
 
 func samplingRequested(input chatRequest) bool {

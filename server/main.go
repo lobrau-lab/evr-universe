@@ -56,7 +56,12 @@ func main() {
 	if executorErr != nil {
 		log.Printf("action executor disabled: %v", executorErr)
 	}
-	handler := NewRouterWithRegistry(registry, token, origins, executor)
+	cache := NewResponseCacheFromEnv(true)
+	telemetry := NewTelemetryCollectorFromEnv(true)
+	if tStats := telemetry.Stats(); tStats.Enabled {
+		log.Printf("telemetry collector enabled -> %s", tStats.File)
+	}
+	handler := NewRouterWithTelemetry(registry, token, origins, executor, cache, telemetry)
 	handler = RateLimitMiddlewareForEnv(handler)
 	handler = WithRateLimit(50)(handler) // extra 50 req/min per-IP limit for safety
 	server := &http.Server{

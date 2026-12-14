@@ -25,9 +25,8 @@ def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
         return formatted
     tool_instruction = (
         "\n\nAvailable tools (use strictly when needed):\n"
-        f"```json\n{json.dumps(tools, indent=2)}\n```\n"
-        'To call a tool, respond with ONLY a JSON object in this format:\n'
-        '{"tool": "<name>", "arguments": {<args>}}\n'
+        f"{json.dumps(tools, separators=(',', ':'), ensure_ascii=False)}\n"
+        'To call a tool, respond with ONLY a JSON object: {"tool":"<name>","arguments":{<args>}}\n'
     )
     if formatted and formatted[0].get("role") == "system":
         formatted[0]["content"] = str(formatted[0].get("content", "")) + tool_instruction
@@ -40,8 +39,15 @@ def _format_prompt(tokenizer: Any, messages: List[Dict[str, Any]]) -> str:
     if hasattr(tokenizer, "apply_chat_template"):
         try:
             return tokenizer.apply_chat_template(
-                messages, tokenize=False, add_generation_prompt=True
+                messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
             )
+        except TypeError:
+            try:
+                return tokenizer.apply_chat_template(
+                    messages, tokenize=False, add_generation_prompt=True
+                )
+            except Exception:
+                pass
         except Exception:
             pass
     lines = [f"{str(m.get('role', 'user')).upper()}: {m.get('content', '')}" for m in messages]
@@ -164,7 +170,12 @@ def _respond(loaded, req: Dict[str, Any], default_max_tokens: int) -> Dict[str, 
     cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
     content = cleaned or raw_output.strip()
     tool_calls = _extract_tool_calls(content)
-    resp: Dict[str, Any] = {"content": "" if tool_calls else content}
+    prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
+    resp: Dict[str, Any] = {
+        "content": "" if tool_calls else content,
+        "prompt_tokens": max(1, (prompt_chars + 3) // 4),
+        "completion_tokens": max(1, (len(raw_output) + 3) // 4) if raw_output else 0,
+    }
     if tool_calls:
         resp["tool_calls"] = tool_calls
     return resp

@@ -4,7 +4,7 @@ METAL := xcrun -sdk macosx metal
 METALLIB := xcrun -sdk macosx metallib
 CXXFLAGS := -std=c++20 -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations -fobjc-arc
 FRAMEWORKS := -framework Accelerate -framework Foundation -framework Metal
-METAL_AVAILABLE := $(shell xcrun -sdk macosx --find metal >/dev/null 2>&1 && echo yes)
+METAL_AVAILABLE := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && echo yes)
 
 .PHONY: all test clean
 

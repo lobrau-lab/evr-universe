@@ -33,6 +33,7 @@ const (
 )
 
 type EVRBackend struct {
+	modelPath string
 	handle    *C.EVRHandle
 	tokenizer *EVRTokenizer
 	mu        sync.Mutex
@@ -61,7 +62,21 @@ func NewEVRBackend(modelPath string) (BackendEngine, error) {
 	if err != nil {
 		return nil, err
 	}
-	path := C.CString(modelPath)
+	b := &EVRBackend{modelPath: modelPath, tokenizer: tokenizer}
+	if os.Getenv("EVR_LAZY_LOAD") == "1" {
+		return b, nil
+	}
+	if err := b.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
+	return b, nil
+}
+
+func (b *EVRBackend) ensureLoadedLocked() error {
+	if b.handle != nil {
+		return nil
+	}
+	path := C.CString(b.modelPath)
 	defer C.free(unsafe.Pointer(path))
 	errorBuffer := make([]byte, 512)
 	handle := C.evr_init(path, (*C.char)(unsafe.Pointer(&errorBuffer[0])), C.size_t(len(errorBuffer)))
@@ -70,16 +85,22 @@ func NewEVRBackend(modelPath string) (BackendEngine, error) {
 		if message == "" {
 			message = "native model initialization failed"
 		}
-		return nil, errors.New(message)
+		return errors.New(message)
 	}
-	if int(C.evr_vocab_size(handle)) != len(tokenizer.tokens) {
+	if int(C.evr_vocab_size(handle)) != len(b.tokenizer.tokens) {
 		C.evr_free(handle)
-		return nil, errors.New("native model and tokenizer vocabulary sizes differ")
+		return errors.New("native model and tokenizer vocabulary sizes differ")
 	}
-	return &EVRBackend{handle: handle, tokenizer: tokenizer}, nil
+	b.handle = handle
+	return nil
 }
 
 func (b *EVRBackend) HiddenSize() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if err := b.ensureLoadedLocked(); err != nil {
+		return 0
+	}
 	return int(C.evr_hidden_size(b.handle))
 }
 
@@ -95,6 +116,9 @@ func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (string, 
 func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (result ChatResult, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.ensureLoadedLocked(); err != nil {
+		return ChatResult{}, err
+	}
 	snapshot, err := b.saveState()
 	if err != nil {
 		return ChatResult{}, err
@@ -277,6 +301,9 @@ func (b *EVRBackend) stopTokens() map[uint32]bool {
 func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]float32, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
 	snapshot, err := b.saveState()
 	if err != nil {
 		return nil, err
@@ -346,12 +373,18 @@ func (b *EVRBackend) Embed(ctx context.Context, inputs []string) (vectors [][]fl
 func (b *EVRBackend) Snapshot() ([]byte, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.ensureLoadedLocked(); err != nil {
+		return nil, err
+	}
 	return b.saveState()
 }
 
 func (b *EVRBackend) Restore(state []byte) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := b.ensureLoadedLocked(); err != nil {
+		return err
+	}
 	return b.restoreState(state)
 }
 

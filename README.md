@@ -63,6 +63,7 @@ loader, and end-to-end verification.
 The Go server listens on loopback by default and supports:
 
 - `GET /v1/models`
+- `GET /v1/stats` (cache hit/miss/entry counts and telemetry collection stats)
 - `POST /v1/chat/completions` with JSON or SSE streaming
 - `POST /v1/embeddings`
 - `POST /v1/state/snapshot`
@@ -384,6 +385,12 @@ distillation; failed or regressed updates keep the previous checkpoint.
 | `EVR_ALLOW_NON_LOOPBACK` | `0` | Explicit opt-in (`1`) to bind non-loopback LAN addresses. |
 | `EVR_LOG_ACTIVITY` | `0` | Set to `1` for live `[LLM]` and `[evr]` terminal activity logs. |
 | `EVR_REQUIRE_QUALITY` | `0` | Set to `1` to enforce `empty_output`/degraded-response quality gates. |
+| `EVR_CACHE_ENABLED` | `1` (server) | Enable bounded in-memory LRU/TTL response cache for deterministic (`temperature <= 0.2`) requests (`0` disables; `X-EVR-Cache: bypass` skips per request). |
+| `EVR_CACHE_MAX_ENTRIES` | `256` | Max cached chat completion responses in memory. |
+| `EVR_CACHE_TTL` | `15m` | Expiration duration for cached chat responses. |
+| `EVR_CACHE_ALL` | `0` | Set to `1` to cache requests regardless of `temperature`. |
+| `EVR_TELEMETRY_ENABLED` | `1` (server) | Append secret-filtered, quality-checked interactions to JSONL for EVR training (`0` disables). |
+| `EVR_TELEMETRY_FILE` | `~/.evr/telemetry/interactions.jsonl` | Output path for collected server telemetry & training pairs (auto-ingested by `evr.build_corpora`). |
 
 Secure token-file setup:
 

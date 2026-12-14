@@ -67,7 +67,8 @@ def _is_code_text(text: str) -> bool:
 
 
 def build(out_dir: Path, salvage_dir: Path, python_lib: Path,
-          nova_claw: Path, seed: int = 7) -> dict:
+          nova_claw: Path, seed: int = 7,
+          telemetry_file: Path | None = None) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     rng = random.Random(seed)
     chat_records: dict[str, dict] = {}
@@ -112,6 +113,22 @@ def build(out_dir: Path, salvage_dir: Path, python_lib: Path,
         if row.get("route") == "chat" and isinstance(row.get("text"), str):
             add_chat(row["text"], {"teacher_model": row.get("teacher_model", ""),
                                    "provenance_hash": row.get("provenance_hash", "")})
+
+    # 3b) Live server telemetry interactions (~/.evr/telemetry/interactions.jsonl).
+    t_path = telemetry_file if telemetry_file is not None else (Path.home() / ".evr" / "telemetry" / "interactions.jsonl")
+    for row in _load_jsonl(t_path):
+        text = row.get("text")
+        if not isinstance(text, str) or not text.strip():
+            continue
+        if any(tok in text for tok in _synthetic_noise):
+            continue
+        route = str(row.get("route", "")).lower()
+        if route == "code" or _is_code_text(text):
+            add_code(text, {"language": "unknown", "task_type": "telemetry",
+                            "difficulty": 1, "executable": False,
+                            "teacher_model": row.get("model", "")})
+        else:
+            add_chat(text, {"task_type": "telemetry", "teacher_model": row.get("model", "")})
 
     # 4) Raw local code (repo + Nova-Claw + Python stdlib sample) as
     #    pretrain_code records; raw local prose/docs as chat pretrain records.
@@ -216,9 +233,12 @@ def main() -> int:
                         default=Path("/opt/homebrew/lib/python3.15"))
     parser.add_argument("--nova-claw", type=Path, default=ROOT.parent / "Nova-Claw")
     parser.add_argument("--seed", type=int, default=7)
+    parser.add_argument("--telemetry-file", type=Path,
+                        default=Path.home() / ".evr" / "telemetry" / "interactions.jsonl")
     parser.add_argument("--probe", action="store_true", help="also probe tokenizer targets")
     args = parser.parse_args()
-    result = build(ROOT, args.salvage_dir, args.python_lib, args.nova_claw, args.seed)
+    result = build(ROOT, args.salvage_dir, args.python_lib, args.nova_claw, args.seed,
+                   telemetry_file=args.telemetry_file)
     print(json.dumps(result, indent=2))
     if args.probe:
         for name, target, fname in (("chat", 24576, "corpus.chat.en.jsonl"),
