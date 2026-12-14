@@ -306,7 +306,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
-	if os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
+	if !hasToolCalls(result.ToolCalls) && os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
 		if issue := degradedResponseIssue(result.Content); issue != "" {
 			logActivity("[LLM] !! model=%s duration=%s err=quality_gate:%s", modelID, elapsed, issue)
 			writeError(w, http.StatusBadGateway, "provider output failed quality gate: "+issue, "provider_quality_error")
@@ -383,7 +383,7 @@ func hasToolCalls(toolCalls json.RawMessage) bool {
 
 func (r *Router) writeStream(w http.ResponseWriter, modelID string, result ChatResult, finishReason string) {
 	// Check quality gate before streaming if enabled
-	if os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
+	if !hasToolCalls(result.ToolCalls) && os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
 		if issue := degradedResponseIssue(result.Content); issue != "" {
 			writeError(w, http.StatusBadGateway, "provider output failed quality gate: "+issue, "provider_quality_error")
 			return

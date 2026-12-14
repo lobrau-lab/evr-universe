@@ -87,10 +87,13 @@ def build(out_dir: Path, salvage_dir: Path, python_lib: Path,
         rec = {"text": text, **tags}
         code_records.setdefault(text, rec)
 
-    # 1) Existing generated corpora, classified by content.
+    # 1) Existing generated corpora, classified by content (skipping synthetic noise).
+    _synthetic_noise = ("send_osc", "Emit OSC", "A verifier accepts example", "Remember code_", "If state idle_")
     for name in ("corpus.all.en.jsonl", "corpus.generated.jsonl", "corpus.distilled.jsonl"):
         for row in _load_jsonl(ROOT / name):
             text = str(row.get("text", ""))
+            if any(tok in text for tok in _synthetic_noise):
+                continue
             if _is_code_text(text):
                 add_code(text, {"language": "python", "task_type": "legacy_generated",
                                 "difficulty": 1, "executable": False})

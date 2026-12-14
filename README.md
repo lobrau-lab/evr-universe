@@ -154,14 +154,15 @@ Configured providers are independent of the EVR build tag.
 
 Chat responses report `finish_reason` accurately: `stop` for a completed answer,
 `length` when generation hit the output token limit, and `tool_calls` when the
-provider returned calls. A prompt that does not fit the backend's context window is
+provider returned calls (the `empty_output` quality gate is bypassed whenever
+`tool_calls` are present). A prompt that does not fit the backend's context window is
 trimmed to it (system turns first, then the newest turns) and the response carries
 `X-EVR-Prompt-Truncated: true`; requests that include `tools` for a backend that
 cannot emit tool calls are rejected with HTTP 400 `tools_unsupported` instead of
 having the array silently dropped.
 
 The default bind address is `127.0.0.1:8080`. Non-loopback addresses are
-rejected by design.
+rejected by default unless `EVR_ALLOW_NON_LOOPBACK=1` is explicitly set.
 
 ### EVR
 
@@ -318,6 +319,9 @@ evr/model.npz
 evr/model.evrbin
 ```
 
+`evr/build_corpora.py` automatically skips synthetic `send_osc` / `Emit OSC` / `idle_`
+boilerplate when assembling `corpus.chat.en.jsonl` and `corpus.code.en.jsonl`.
+
 They are Git-ignored because data and checkpoints may be large or sensitive.
 The privacy filter is heuristic. Review every source and never train on
 credentials, private keys, API tokens, raw personal records, or data without
@@ -377,6 +381,9 @@ distillation; failed or regressed updates keep the previous checkpoint.
 || `EVR_PYTHON` | `sys.executable` | Interpreter for provider workers and model discovery. |
 | `EVR_BASE_URL` | `http://127.0.0.1:8080/v1` | URL used by OpenCode helper. |
 | `EVR_VERIFY_PORT` | random free port | Port used by stack verification. |
+| `EVR_ALLOW_NON_LOOPBACK` | `0` | Explicit opt-in (`1`) to bind non-loopback LAN addresses. |
+| `EVR_LOG_ACTIVITY` | `0` | Set to `1` for live `[LLM]` and `[evr]` terminal activity logs. |
+| `EVR_REQUIRE_QUALITY` | `0` | Set to `1` to enforce `empty_output`/degraded-response quality gates. |
 
 Secure token-file setup:
 
