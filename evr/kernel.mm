@@ -373,15 +373,14 @@ class MetalUpdater {
 
   struct LayerBuffers {
     WeightBuf queryW, keyW, valueW, writeGateW, timeConstW, writeRateW, outputW;
+    WeightBuf alphaW, betaW;
     WeightBuf mlpGateW, mlpUpW, mlpDownW;
     id<MTLBuffer> queryB = nil, keyB = nil, valueB = nil;
     id<MTLBuffer> writeGateB = nil, timeConstB = nil, writeRateB = nil, outputB = nil;
+    id<MTLBuffer> alphaB = nil, betaB = nil;
   };
 
   bool initialize(const ModelData &model) {
-    if (model.v3) {
-      return false;
-    }
     Dl_info info{};
     if (dladdr(reinterpret_cast<void *>(&evr_init), &info) == 0 || !info.dli_fname) {
       return false;
@@ -442,8 +441,10 @@ class MetalUpdater {
 
     vocabulary_ = model.vocabulary;
     hidden_ = model.hidden;
+    heads_ = model.heads;
     ffnHidden_ = model.ffnHidden;
     v2_ = model.v2;
+    v3_ = model.v3;
     legacy_ = model.legacy;
 
     const std::string head = model.legacy ? "output" : "lm_head";
@@ -457,6 +458,25 @@ class MetalUpdater {
     for (uint32_t l = 0; l < model.layers; ++l) {
       const std::string p = model.legacy ? "" : "layers." + std::to_string(l) + ".";
       auto &lb = layerBuffers_[l];
+      if (model.v3) {
+        lb.queryW = makeWeightBuf(p + "query.weight", {hidden_, hidden_});
+        lb.keyW = makeWeightBuf(p + "key.weight", {hidden_, hidden_});
+        lb.valueW = makeWeightBuf(p + "value.weight", {hidden_, hidden_});
+        lb.outputW = makeWeightBuf(p + "output.weight", {hidden_, hidden_});
+        lb.alphaW = makeWeightBuf(p + "alpha_proj.weight", {heads_, hidden_});
+        lb.alphaB = makeBiasBuf(p + "alpha_proj.bias", {heads_});
+        lb.betaW = makeWeightBuf(p + "beta_proj.weight", {heads_, hidden_});
+        lb.betaB = makeBiasBuf(p + "beta_proj.bias", {heads_});
+        lb.mlpGateW = makeWeightBuf(p + "mlp_gate.weight", {ffnHidden_, hidden_});
+        lb.mlpUpW = makeWeightBuf(p + "mlp_up.weight", {ffnHidden_, hidden_});
+        lb.mlpDownW = makeWeightBuf(p + "mlp_down.weight", {hidden_, ffnHidden_});
+        if (!lb.queryW.valid() || !lb.keyW.valid() || !lb.valueW.valid() || !lb.outputW.valid() ||
+            !lb.alphaW.valid() || !lb.alphaB || !lb.betaW.valid() || !lb.betaB ||
+            !lb.mlpGateW.valid() || !lb.mlpUpW.valid() || !lb.mlpDownW.valid()) {
+          return false;
+        }
+        continue;
+      }
       lb.queryW = makeWeightBuf(p + "query.weight", {hidden_, hidden_});
       lb.queryB = makeBiasBuf(p + "query.bias", {hidden_});
       lb.keyW = makeWeightBuf(p + "key.weight", {hidden_, hidden_});
@@ -729,6 +749,165 @@ class MetalUpdater {
     return true;
   }
 
+  bool projectV3Inputs(uint32_t layer, const std::vector<float> &current,
+                       std::vector<float> &q, std::vector<float> &k,
+                       std::vector<float> &v, std::vector<float> &alphaLogits,
+                       std::vector<float> &betaLogits) const {
+    if (!available() || !v3_ || layer >= layerBuffers_.size() || current.size() != hidden_) {
+      return false;
+    }
+    const size_t hiddenBytes = static_cast<size_t>(hidden_) * sizeof(float);
+    const size_t headBytes = static_cast<size_t>(heads_) * sizeof(float);
+    std::memcpy(inputBuf_.contents, current.data(), hiddenBytes);
+    const auto &lb = layerBuffers_[layer];
+
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [command computeCommandEncoder];
+
+    [enc setComputePipelineState:rmsNormPipeline_];
+    [enc setBuffer:inputBuf_ offset:0 atIndex:0];
+    [enc setBuffer:normBuf_ offset:0 atIndex:1];
+    [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    auto encodeGemv = [&](const WeightBuf &wb, id<MTLBuffer> bBuf, id<MTLBuffer> outBuf,
+                          uint32_t outSize, uint32_t hasBias) {
+      if (wb.isI8) {
+        const NSUInteger width = std::min<NSUInteger>(256, gemvI8Pipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvI8Pipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:wb.scale offset:0 atIndex:1];
+        [enc setBuffer:bBuf offset:0 atIndex:2];
+        [enc setBuffer:normBuf_ offset:0 atIndex:3];
+        [enc setBuffer:outBuf offset:0 atIndex:4];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:5];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:6];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+      } else {
+        const NSUInteger width = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvPipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:bBuf offset:0 atIndex:1];
+        [enc setBuffer:normBuf_ offset:0 atIndex:2];
+        [enc setBuffer:outBuf offset:0 atIndex:3];
+        [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:4];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:5];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(width, 1, 1)];
+      }
+    };
+
+    encodeGemv(lb.queryW, dummyBiasBuf_, qBuf_, hidden_, 0);
+    encodeGemv(lb.keyW, dummyBiasBuf_, kBuf_, hidden_, 0);
+    encodeGemv(lb.valueW, dummyBiasBuf_, vBuf_, hidden_, 0);
+    encodeGemv(lb.alphaW, lb.alphaB, wBuf_, heads_, 1);
+    encodeGemv(lb.betaW, lb.betaB, tBuf_, heads_, 1);
+
+    [enc endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      return false;
+    }
+    std::memcpy(q.data(), qBuf_.contents, hiddenBytes);
+    std::memcpy(k.data(), kBuf_.contents, hiddenBytes);
+    std::memcpy(v.data(), vBuf_.contents, hiddenBytes);
+    std::memcpy(alphaLogits.data(), wBuf_.contents, headBytes);
+    std::memcpy(betaLogits.data(), tBuf_.contents, headBytes);
+    return true;
+  }
+
+  bool finishV3Layer(uint32_t layer, const std::vector<float> &read,
+                     const std::vector<float> &residualBase,
+                     std::vector<float> &nextHidden) const {
+    if (!available() || !v3_ || layer >= layerBuffers_.size() ||
+        read.size() != hidden_ || residualBase.size() != hidden_ || nextHidden.size() != hidden_) {
+      return false;
+    }
+    const size_t hiddenBytes = static_cast<size_t>(hidden_) * sizeof(float);
+    std::memcpy(readBuf_.contents, read.data(), hiddenBytes);
+    std::memcpy(inputBuf_.contents, residualBase.data(), hiddenBytes);
+    const auto &lb = layerBuffers_[layer];
+
+    id<MTLCommandBuffer> command = [queue_ commandBuffer];
+    id<MTLComputeCommandEncoder> enc = [command computeCommandEncoder];
+
+    auto dispatchGemv = [&](const WeightBuf &wb, id<MTLBuffer> inBuf, id<MTLBuffer> outBuf,
+                            uint32_t inSize, uint32_t outSize) {
+      const uint32_t hasBias = 0;
+      if (wb.isI8) {
+        const NSUInteger w = std::min<NSUInteger>(256, gemvI8Pipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvI8Pipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:wb.scale offset:0 atIndex:1];
+        [enc setBuffer:dummyBiasBuf_ offset:0 atIndex:2];
+        [enc setBuffer:inBuf offset:0 atIndex:3];
+        [enc setBuffer:outBuf offset:0 atIndex:4];
+        [enc setBytes:&inSize length:sizeof(inSize) atIndex:5];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:6];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:7];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      } else {
+        const NSUInteger w = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+        [enc setComputePipelineState:gemvPipeline_];
+        [enc setBuffer:wb.w offset:0 atIndex:0];
+        [enc setBuffer:dummyBiasBuf_ offset:0 atIndex:1];
+        [enc setBuffer:inBuf offset:0 atIndex:2];
+        [enc setBuffer:outBuf offset:0 atIndex:3];
+        [enc setBytes:&inSize length:sizeof(inSize) atIndex:4];
+        [enc setBytes:&outSize length:sizeof(outSize) atIndex:5];
+        [enc setBytes:&hasBias length:sizeof(hasBias) atIndex:6];
+        [enc dispatchThreads:MTLSizeMake(outSize, 1, 1) threadsPerThreadgroup:MTLSizeMake(w, 1, 1)];
+      }
+    };
+
+    const NSUInteger gemvWidth = std::min<NSUInteger>(256, gemvPipeline_.maxTotalThreadsPerThreadgroup);
+    dispatchGemv(lb.outputW, readBuf_, outBuf_, hidden_, hidden_);
+
+    [enc setComputePipelineState:residualAddPipeline_];
+    [enc setBuffer:inputBuf_ offset:0 atIndex:0];
+    [enc setBuffer:outBuf_ offset:0 atIndex:1];
+    [enc setBuffer:resBuf_ offset:0 atIndex:2];
+    [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1) threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+
+    [enc setComputePipelineState:rmsNormPipeline_];
+    [enc setBuffer:resBuf_ offset:0 atIndex:0];
+    [enc setBuffer:mlpNormBuf_ offset:0 atIndex:1];
+    [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:2];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+
+    dispatchGemv(lb.mlpGateW, mlpNormBuf_, mlpGateBuf_, hidden_, ffnHidden_);
+    dispatchGemv(lb.mlpUpW, mlpNormBuf_, mlpUpBuf_, hidden_, ffnHidden_);
+
+    [enc setComputePipelineState:swigluPipeline_];
+    [enc setBuffer:mlpGateBuf_ offset:0 atIndex:0];
+    [enc setBuffer:mlpUpBuf_ offset:0 atIndex:1];
+    [enc setBuffer:mlpActBuf_ offset:0 atIndex:2];
+    [enc setBytes:&ffnHidden_ length:sizeof(ffnHidden_) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(ffnHidden_, 1, 1) threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+
+    dispatchGemv(lb.mlpDownW, mlpActBuf_, mlpDownBuf_, ffnHidden_, hidden_);
+
+    [enc setComputePipelineState:residualAddPipeline_];
+    [enc setBuffer:resBuf_ offset:0 atIndex:0];
+    [enc setBuffer:mlpDownBuf_ offset:0 atIndex:1];
+    [enc setBuffer:outBuf_ offset:0 atIndex:2];
+    [enc setBytes:&hidden_ length:sizeof(hidden_) atIndex:3];
+    [enc dispatchThreads:MTLSizeMake(hidden_, 1, 1) threadsPerThreadgroup:MTLSizeMake(gemvWidth, 1, 1)];
+
+    [enc endEncoding];
+    [command commit];
+    [command waitUntilCompleted];
+    if (command.status != MTLCommandBufferStatusCompleted) {
+      return false;
+    }
+    std::memcpy(nextHidden.data(), outBuf_.contents, hiddenBytes);
+    return true;
+  }
+
   bool gemvOutput(const std::vector<float> &input, float *output) const {
     if (!available() || input.size() != hidden_ || !output) {
       return false;
@@ -795,9 +974,11 @@ class MetalUpdater {
   id<MTLBuffer> mlpNormBuf_ = nil, mlpGateBuf_ = nil, mlpUpBuf_ = nil, mlpActBuf_ = nil, mlpDownBuf_ = nil;
   id<MTLBuffer> logitsBuf_ = nil, dummyBiasBuf_ = nil;
   uint32_t hidden_ = 0;
+  uint32_t heads_ = 1;
   uint32_t ffnHidden_ = 0;
   uint32_t vocabulary_ = 0;
   bool v2_ = false;
+  bool v3_ = false;
   bool legacy_ = false;
   bool ready_ = false;
 };
@@ -933,13 +1114,16 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
       };
       for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
         const std::string prefix = "layers." + std::to_string(layer) + ".";
-        std::vector<float> normalized(hidden);
-        rmsNormCPU(current, normalized);
-        auto q = project(handle->model, prefix + "query", normalized, hidden, false);
-        auto k = project(handle->model, prefix + "key", normalized, hidden, false);
-        auto v = project(handle->model, prefix + "value", normalized, hidden, false);
-        auto alphaLogits = project(handle->model, prefix + "alpha_proj", normalized, heads, true);
-        auto betaLogits = project(handle->model, prefix + "beta_proj", normalized, heads, true);
+        std::vector<float> q(hidden), k(hidden), v(hidden), alphaLogits(heads), betaLogits(heads);
+        if (!handle->metal.projectV3Inputs(layer, current, q, k, v, alphaLogits, betaLogits)) {
+          std::vector<float> normalized(hidden);
+          rmsNormCPU(current, normalized);
+          q = project(handle->model, prefix + "query", normalized, hidden, false);
+          k = project(handle->model, prefix + "key", normalized, hidden, false);
+          v = project(handle->model, prefix + "value", normalized, hidden, false);
+          alphaLogits = project(handle->model, prefix + "alpha_proj", normalized, heads, true);
+          betaLogits = project(handle->model, prefix + "beta_proj", normalized, heads, true);
+        }
 
         const size_t convBase = static_cast<size_t>(layer) * hidden * 9;
         applyCausalConv(q, tensor(handle->model, prefix + "conv_q", {hidden, 4}), nextPrevious.data() + convBase);
@@ -989,24 +1173,26 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
             rH[i] *= rScale;
           }
         }
-        auto output = project(handle->model, prefix + "output", read, hidden, false);
-        std::vector<float> residual(hidden);
-        for (uint32_t i = 0; i < hidden; ++i) {
-          residual[i] = current[i] + output[i];
-        }
-        std::vector<float> mlpIn(hidden);
-        rmsNormCPU(residual, mlpIn);
-        const uint32_t ffn = handle->model.ffnHidden;
-        auto gate = project(handle->model, prefix + "mlp_gate", mlpIn, ffn, false);
-        auto up = project(handle->model, prefix + "mlp_up", mlpIn, ffn, false);
-        std::vector<float> act(ffn);
-        for (uint32_t i = 0; i < ffn; ++i) {
-          act[i] = silu(gate[i]) * up[i];
-        }
-        auto down = project(handle->model, prefix + "mlp_down", act, hidden, false);
         std::vector<float> nextHidden(hidden);
-        for (uint32_t i = 0; i < hidden; ++i) {
-          nextHidden[i] = residual[i] + down[i];
+        if (!handle->metal.finishV3Layer(layer, read, current, nextHidden)) {
+          auto output = project(handle->model, prefix + "output", read, hidden, false);
+          std::vector<float> residual(hidden);
+          for (uint32_t i = 0; i < hidden; ++i) {
+            residual[i] = current[i] + output[i];
+          }
+          std::vector<float> mlpIn(hidden);
+          rmsNormCPU(residual, mlpIn);
+          const uint32_t ffn = handle->model.ffnHidden;
+          auto gate = project(handle->model, prefix + "mlp_gate", mlpIn, ffn, false);
+          auto up = project(handle->model, prefix + "mlp_up", mlpIn, ffn, false);
+          std::vector<float> act(ffn);
+          for (uint32_t i = 0; i < ffn; ++i) {
+            act[i] = silu(gate[i]) * up[i];
+          }
+          auto down = project(handle->model, prefix + "mlp_down", act, hidden, false);
+          for (uint32_t i = 0; i < hidden; ++i) {
+            nextHidden[i] = residual[i] + down[i];
+          }
         }
         current = std::move(nextHidden);
       }
