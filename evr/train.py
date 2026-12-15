@@ -861,6 +861,8 @@ def train(args):
     dtype_name = resolve_dtype(getattr(args, "dtype", "fp32"))
     memory_budget_gb = float(getattr(args, "memory_budget_gb", 8.0))
     save_every = int(getattr(args, "save_every", 0))
+    eval_every = int(getattr(args, "eval_every", 10))
+    final_eval_full = bool(getattr(args, "final_eval_full", False))
     keep_checkpoints = int(getattr(args, "keep_checkpoints", 3))
     companion = _companion_paths(args.weights)
     metrics_path = getattr(args, "metrics_file", None) or companion["metrics"]
@@ -884,6 +886,8 @@ def train(args):
         raise ValueError("batch size is outside the supported bound")
     if memory_budget_gb <= 0:
         raise ValueError("memory_budget_gb must be positive")
+    if eval_every <= 0:
+        raise ValueError("eval_every must be positive")
 
     texts = load_corpus(args.corpus)
     tokenizer = ByteBPETokenizer.load(args.tokenizer) if resume else ByteBPETokenizer().train(texts, args.vocab_size)
@@ -1053,7 +1057,7 @@ def train(args):
             accum_loss = 0.0
             accum_grads = None
             step += 1
-            if step % 10 == 0 or (not resume and step == start_step + 1):
+            if step % eval_every == 0 or (not resume and step == start_step + 1):
                 val_loss = evaluate(model, eval_batches)
                 train_ppl = math.exp(min(mean_loss, 20))
                 val_ppl = math.exp(min(val_loss, 20))
@@ -1118,6 +1122,11 @@ def train(args):
         model.load_weights([(name, mx.array(arr, dtype=compute_dtype)) for name, arr in best_weights], strict=True)
         final_loss = best_val_loss
     print(f"evaluation loss={final_loss:.4f} perplexity={math.exp(min(final_loss, 20)):.2f}")
+    final_full_loss = final_loss if args.eval_batches <= 0 else None
+    if final_eval_full and args.eval_batches > 0:
+        full_eval_batches = pack_minibatches(val_examples, batch_size)
+        final_full_loss = evaluate(model, full_eval_batches)
+        print(f"full evaluation loss={final_full_loss:.4f} perplexity={math.exp(min(final_full_loss, 20)):.2f}")
     max_loss_increase = getattr(args, "max_loss_increase", None)
     if resume and max_loss_increase is not None and final_loss > initial_loss + max_loss_increase:
         raise TrainingRejected("resume update exceeded the configured loss-increase bound")
@@ -1135,6 +1144,7 @@ def train(args):
         "total_steps": total_steps,
         "best_val_loss": best_val_loss,
         "final_val_loss": final_loss,
+        "final_full_val_loss": final_full_loss,
         "arch": model.arch,
         "optimizer": optimizer_name,
         "dtype": dtype_name,
@@ -1225,6 +1235,8 @@ def main():
     parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--val-split", type=float, default=0.1)
     parser.add_argument("--eval-batches", type=int, default=0, help="0 evaluates full validation set")
+    parser.add_argument("--eval-every", type=int, default=10, help="run validation evaluation every N optimizer steps")
+    parser.add_argument("--final-eval-full", action="store_true", help="also evaluate the full validation split once at the end when --eval-batches > 0")
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--keep-checkpoints", type=int, default=3)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -1247,8 +1259,8 @@ def main():
     if (not 262 <= args.vocab_size <= 1 << 20 or not 1 <= args.hidden_size <= 4096 or
             not 1 <= args.n_layers <= 48 or not 1 <= args.n_heads <= args.hidden_size or
             args.hidden_size % args.n_heads or args.block_size <= 0 or args.epochs <= 0 or
-            args.eval_batches < 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
-        parser.error("hidden size, block size, epochs, and eval batches must be positive; max steps cannot be negative")
+            args.eval_batches < 0 or args.eval_every <= 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
+        parser.error("hidden size, block size, epochs, and eval-every must be positive; eval batches and max steps cannot be negative")
     if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase, args.val_split, args.memory_budget_gb)):
         parser.error("training rates must be finite")
     if args.anchor_strength < 0 or args.learning_rate <= 0 or args.max_grad_norm <= 0 or args.max_loss_increase < 0 or not 0.0 <= args.val_split < 1.0 or args.memory_budget_gb <= 0:

@@ -322,6 +322,34 @@ class TrainingModelTests(unittest.TestCase):
             matching = EVRModel(vocab_size=32, hidden_size=8, n_layers=1, n_heads=2)
             self.assertTrue(load_optimizer_state(fresh_opt, opt_path, model=matching))
 
+    def test_eval_every_and_final_eval_full(self):
+        import json as _json
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            corpus = root / "corpus.jsonl"
+            weights = root / "model.npz"
+            tokenizer = root / "tokenizer.json"
+            write_corpus([f"<|usr|>item {i} alpha beta gamma delta<|evr|>ok {i}" for i in range(40)], corpus)
+            args = SimpleNamespace(
+                corpus=corpus, weights=weights, tokenizer=tokenizer, vocab_size=262,
+                hidden_size=4, block_size=8, batch_size=2, epochs=1, max_steps=6,
+                eval_batches=1, eval_every=3, final_eval_full=True,
+                learning_rate=1e-3, anchor_strength=1e-5, max_grad_norm=1.0,
+                seed=7, force=True, resume=False, max_loss_increase=0.05,
+            )
+            with contextlib.redirect_stdout(io.StringIO()):
+                train(args)
+            metrics_lines = [
+                _json.loads(line)
+                for line in weights.with_suffix(".metrics.jsonl").read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([m["step"] for m in metrics_lines], [1, 3, 6])
+            meta = _json.loads(weights.with_suffix(".meta.json").read_text(encoding="utf-8"))
+            self.assertIsNotNone(meta["final_full_val_loss"])
+            self.assertGreater(meta["final_full_val_loss"], 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
