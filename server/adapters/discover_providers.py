@@ -147,7 +147,7 @@ def collect_hf_and_mlx_models(models_dir: Path, mode: str) -> List[Dict[str, Any
             continue
         for model_id, snap in _iter_mlx_candidates(root, models_dir):
             low = model_id.lower()
-            if not any(tok in low for tok in MODEL_TOKENS):
+            if any(tok in low for tok in ("embed", "bge-", "mmproj", "whisper", "tts", "rerank")):
                 continue
             # A snapshot with no shards or tokenizer is a partial download: advertising it
             # creates a provider that can only fail, and a 0 MB residency charge.
