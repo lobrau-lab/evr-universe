@@ -248,7 +248,7 @@ def collect_evr_models(models_dir: Path) -> List[Dict[str, Any]]:
         for evrbin in candidates:
             if not evrbin.is_file():
                 continue
-            if evrbin.stem not in production_names:
+            if evrbin.stem not in production_names and not evrbin.stem.startswith("evr-v3-"):
                 continue
             if any(part in skip_parts or part.startswith("hf-") for part in evrbin.parts):
                 continue
