@@ -139,42 +139,80 @@ func extractNativeToolCalls(text string) json.RawMessage {
 		Function toolFn `json:"function"`
 	}
 	var calls []toolCall
-	idx := 0
-	for idx < len(text) {
-		brace := strings.IndexByte(text[idx:], '{')
-		if brace < 0 {
-			break
-		}
-		start := idx + brace
-		dec := json.NewDecoder(strings.NewReader(text[start:]))
+	parseObj := func(raw string) {
 		var obj map[string]any
-		if err := dec.Decode(&obj); err != nil {
-			idx = start + 1
-			continue
+		if err := json.Unmarshal([]byte(strings.TrimSpace(raw)), &obj); err != nil {
+			return
 		}
-		name, _ := obj["tool"].(string)
+		name, _ := obj["name"].(string)
 		if name == "" {
-			name, _ = obj["name"].(string)
+			name, _ = obj["tool"].(string)
 		}
 		args, okArgs := obj["arguments"].(map[string]any)
 		if name != "" && okArgs {
-			rawArgs, err := json.Marshal(args)
-			if err == nil {
+			if rawArgs, err := json.Marshal(args); err == nil {
 				calls = append(calls, toolCall{
-					ID:   fmt.Sprintf("call_%d", len(calls)+1),
-					Type: "function",
-					Function: toolFn{
-						Name:      name,
-						Arguments: string(rawArgs),
-					},
+					ID:       fmt.Sprintf("call_%d", len(calls)+1),
+					Type:     "function",
+					Function: toolFn{Name: name, Arguments: string(rawArgs)},
 				})
 			}
 		}
-		consumed := int(dec.InputOffset())
-		if consumed <= 0 {
-			consumed = 1
+	}
+
+	// 1. Canonical EVR delimited wire format: <|tool_call|>{"name":...,"arguments":{...}}<|/tool_call|>
+	const openTag = "<|tool_call|>"
+	const closeTag = "<|/tool_call|>"
+	pos := 0
+	for {
+		start := strings.Index(text[pos:], openTag)
+		if start < 0 {
+			break
 		}
-		idx = start + consumed
+		bodyStart := pos + start + len(openTag)
+		end := strings.Index(text[bodyStart:], closeTag)
+		if end < 0 {
+			break
+		}
+		parseObj(text[bodyStart : bodyStart+end])
+		pos = bodyStart + end + len(closeTag)
+	}
+
+	// 2. Fallback: raw JSON tool objects for backward compatibility.
+	if len(calls) == 0 {
+		idx := 0
+		for idx < len(text) {
+			brace := strings.IndexByte(text[idx:], '{')
+			if brace < 0 {
+				break
+			}
+			start := idx + brace
+			dec := json.NewDecoder(strings.NewReader(text[start:]))
+			var obj map[string]any
+			if err := dec.Decode(&obj); err != nil {
+				idx = start + 1
+				continue
+			}
+			name, _ := obj["name"].(string)
+			if name == "" {
+				name, _ = obj["tool"].(string)
+			}
+			args, okArgs := obj["arguments"].(map[string]any)
+			if name != "" && okArgs {
+				if rawArgs, err := json.Marshal(args); err == nil {
+					calls = append(calls, toolCall{
+						ID:       fmt.Sprintf("call_%d", len(calls)+1),
+						Type:     "function",
+						Function: toolFn{Name: name, Arguments: string(rawArgs)},
+					})
+				}
+			}
+			consumed := int(dec.InputOffset())
+			if consumed <= 0 {
+				consumed = 1
+			}
+			idx = start + consumed
+		}
 	}
 	if len(calls) == 0 {
 		return nil
@@ -246,6 +284,11 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 		if err := ctx.Err(); err != nil {
 			return ChatResult{}, err
 		}
+		// GRAMMAR-CONSTRAINED DECODING HOOK (llguidance C ABI):
+		// When tools are active and a StructTag grammar is compiled for the trigger
+		// delimiter "<|tool_call|>...<|/tool_call|>", apply the llguidance bitmask
+		// directly to `logits` here before sampleToken() so free-text reasoning stays
+		// unconstrained and tool JSON is 100% syntactically guaranteed after <|tool_call|>.
 		next := sampleToken(logits, seen, opts, rng)
 		if stops[next] {
 			completed = true

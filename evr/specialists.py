@@ -137,35 +137,35 @@ SPECIALISTS: Dict[str, Dict[str, Any]] = {
 NOVA_TOOL_CALL_SEEDS: List[Tuple[str, str]] = [
     (
         "Read the first 40 lines of config.py",
-        '{"tool":"read_file","arguments":{"path":"config.py","offset":1,"limit":40}}',
+        '<|tool_call|>{"name":"read_file","arguments":{"path":"config.py","offset":1,"limit":40}}<|/tool_call|>',
     ),
     (
         "Search the repo for def train",
-        '{"tool":"grep_content","arguments":{"pattern":"def train","path":"."}}',
+        '<|tool_call|>{"name":"grep_content","arguments":{"pattern":"def train","path":"."}}<|/tool_call|>',
     ),
     (
         "List all Python files in evr/",
-        '{"tool":"glob_files","arguments":{"pattern":"**/*.py","path":"evr"}}',
+        '<|tool_call|>{"name":"glob_files","arguments":{"pattern":"**/*.py","path":"evr"}}<|/tool_call|>',
     ),
     (
         "Check git status in the current workspace",
-        '{"tool":"git_ops","arguments":{"action":"status","path":"."}}',
+        '<|tool_call|>{"name":"git_ops","arguments":{"action":"status","path":"."}}<|/tool_call|>',
     ),
     (
         "Save a note titled Idea Seed to Desktop notes",
-        '{"tool":"save_note","arguments":{"title":"Idea Seed","content":"Initial draft note."}}',
+        '<|tool_call|>{"name":"save_note","arguments":{"title":"Idea Seed","content":"Initial draft note."}}<|/tool_call|>',
     ),
     (
         "Search my Obsidian vault for chord progressions",
-        '{"tool":"obsidian_search","arguments":{"query":"chord progressions","limit":8}}',
+        '<|tool_call|>{"name":"obsidian_search","arguments":{"query":"chord progressions","limit":8}}<|/tool_call|>',
     ),
     (
         "Import my Google Docs folder from Downloads into Obsidian",
-        '{"tool":"obsidian_import_docx","arguments":{"source_path":"~/Downloads","subfolder":"Imported"}}',
+        '<|tool_call|>{"name":"obsidian_import_docx","arguments":{"source_path":"~/Downloads","subfolder":"Imported"}}<|/tool_call|>',
     ),
     (
         "Organize my Obsidian vault and find overlooked connections",
-        '{"tool":"obsidian_organize_and_link","arguments":{"write_moc":true,"apply_links":false}}',
+        '<|tool_call|>{"name":"obsidian_organize_and_link","arguments":{"write_moc":true,"apply_links":false}}<|/tool_call|>',
     ),
 ]
 

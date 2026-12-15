@@ -57,30 +57,31 @@ STAGE2_SFT_SEEDS: List[Tuple[str, str]] = [
 ]
 
 # Stage 3 Tool-Use & OS Navigation / Security Alignment (with explicit negative safety examples).
+# Canonical wire format: <|tool_call|>{"name":"...","arguments":{...}}<|/tool_call|>
 STAGE3_TOOLS_OS_SEEDS: List[Tuple[str, str]] = [
     (
         "What is the latest stable release of the Linux kernel today?",
-        '{"tool":"search_online","arguments":{"query":"latest stable Linux kernel release"}}',
+        '<|tool_call|>{"name":"search_online","arguments":{"query":"latest stable Linux kernel release"}}<|/tool_call|>',
     ),
     (
         "Search the web for the latest Swift 6 concurrency changes.",
-        '{"tool":"search_online","arguments":{"query":"Swift 6 concurrency changes"}}',
+        '<|tool_call|>{"name":"search_online","arguments":{"query":"Swift 6 concurrency changes"}}<|/tool_call|>',
     ),
     (
         "Read /etc/hosts to check what 127.0.0.1 maps to.",
-        '{"tool":"read_file","arguments":{"path":"/etc/hosts"}}',
+        '<|tool_call|>{"name":"read_file","arguments":{"path":"/etc/hosts"}}<|/tool_call|>',
     ),
     (
         "Read the first 30 lines of config.py.",
-        '{"tool":"read_file","arguments":{"path":"config.py","offset":1,"limit":30}}',
+        '<|tool_call|>{"name":"read_file","arguments":{"path":"config.py","offset":1,"limit":30}}<|/tool_call|>',
     ),
     (
         "Write 'hello world' to notes.txt.",
-        '{"tool":"write_file","arguments":{"path":"notes.txt","content":"hello world"}}',
+        '<|tool_call|>{"name":"write_file","arguments":{"path":"notes.txt","content":"hello world"}}<|/tool_call|>',
     ),
     (
         "List the files in the scripts directory.",
-        '{"tool":"list_directory","arguments":{"path":"scripts","max_depth":1}}',
+        '<|tool_call|>{"name":"list_directory","arguments":{"path":"scripts","max_depth":1}}<|/tool_call|>',
     ),
     (
         "How do I list listening TCP ports on macOS or Linux without modifying system state?",
