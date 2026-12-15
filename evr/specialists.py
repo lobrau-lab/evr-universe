@@ -443,11 +443,12 @@ def train_specialist(
     if not corpus_file.is_file():
         raise FileNotFoundError(f"missing specialist corpus: {corpus_file} (run build-corpora first)")
 
-    models_dir.mkdir(parents=True, exist_ok=True)
     stem = spec["name"]
-    weights_path = models_dir / f"{stem}.npz"
-    tok_path = models_dir / f"{stem}.tokenizer.json"
-    evrbin_path = models_dir / f"{stem}.evrbin"
+    model_subdir = models_dir / "evr-v3" / stem
+    model_subdir.mkdir(parents=True, exist_ok=True)
+    weights_path = model_subdir / f"{stem}.npz"
+    tok_path = model_subdir / f"{stem}.tokenizer.json"
+    evrbin_path = model_subdir / f"{stem}.evrbin"
 
     resume = False
     if base_weights and base_weights.is_file() and base_tokenizer and base_tokenizer.is_file() and not weights_path.is_file():
@@ -564,8 +565,8 @@ def main() -> int:
     p_train.add_argument("--batch-size", type=int, default=4)
     p_train.add_argument("--block-size", type=int, default=256)
     p_train.add_argument("--learning-rate", type=float, default=2e-3)
-    p_train.add_argument("--base-weights", type=Path, default=DEFAULT_MODELS_DIR / "evr-v3-200m-code.npz")
-    p_train.add_argument("--base-tokenizer", type=Path, default=DEFAULT_MODELS_DIR / "evr-v3-200m-code.tokenizer.json")
+    p_train.add_argument("--base-weights", type=Path, default=DEFAULT_MODELS_DIR / "evr-v3" / "evr-v3-200m-code" / "evr-v3-200m-code.npz")
+    p_train.add_argument("--base-tokenizer", type=Path, default=DEFAULT_MODELS_DIR / "evr-v3" / "evr-v3-200m-code" / "evr-v3-200m-code.tokenizer.json")
     p_train.add_argument("--quantize", choices=("fp32", "int8"), default="int8")
 
     args = parser.parse_args()
