@@ -10,6 +10,7 @@ Last updated: 2026-12-15
   - `generation_config.json`: lowers `repetition_penalty` from `1.1` to `1.05` (less distortion on code/JSON syntax). Note: `mlx-lm` does not auto-apply `generation_config.json`; pass deterministic overrides (`temp=0`, `repetition_penalty=1.0`) explicitly at judge/extraction/JSON call sites.
   - `chat_template.jinja`: null-safe `content` and `tool_calls` (`| default([], true)`), deduplicated system header, and `is string` guard on `tc.arguments` so OpenAI-format serialized JSON arguments are never double-encoded.
 - **Continue building and improving the from-nothing EVR models (`evr-v3` Gated DeltaNet and future native EVR architectures)** — weights, corpora, evaluation harness, and accompanying config/tokenizer/template files — until native EVR outperforms `evr-qwen` on real coding, tool-calling, and reasoning benchmarks.
+- **Active Phase 1 Architecture & Kill-Gate Blueprint:** See [tasks/metalforge_blueprint.md](tasks/metalforge_blueprint.md) for the `MetalForge-354M-PLE2B` spec (354M active / 2.0B RAM-resident Per-Layer N-gram PLE / 75% Gated DeltaNet + 25% Full GQA `head_dim=128` / 32,768 pruned Qwen BPE / Soft-MTP `K=3`) and the 14-day falsifiable Phase 1 kill gates before any multi-week training run.
 
 ## 2. Cleaned-Up `/Users/tk/projects/models/` Inventory
 
