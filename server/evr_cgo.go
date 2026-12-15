@@ -14,6 +14,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -113,6 +114,78 @@ func (b *EVRBackend) Generate(ctx context.Context, messages []Message) (string, 
 	return result.Content, err
 }
 
+func (b *EVRBackend) GenerateChat(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage) (ChatResult, error) {
+	result, err := b.GenerateWithOptions(ctx, messages, opts)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	if len(tools) > 0 && result.Content != "" {
+		if tc := extractNativeToolCalls(result.Content); len(tc) > 0 {
+			result.ToolCalls = tc
+			result.Content = ""
+		}
+	}
+	return result, nil
+}
+
+func extractNativeToolCalls(text string) json.RawMessage {
+	type toolFn struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	type toolCall struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Function toolFn `json:"function"`
+	}
+	var calls []toolCall
+	idx := 0
+	for idx < len(text) {
+		brace := strings.IndexByte(text[idx:], '{')
+		if brace < 0 {
+			break
+		}
+		start := idx + brace
+		dec := json.NewDecoder(strings.NewReader(text[start:]))
+		var obj map[string]any
+		if err := dec.Decode(&obj); err != nil {
+			idx = start + 1
+			continue
+		}
+		name, _ := obj["tool"].(string)
+		if name == "" {
+			name, _ = obj["name"].(string)
+		}
+		args, okArgs := obj["arguments"].(map[string]any)
+		if name != "" && okArgs {
+			rawArgs, err := json.Marshal(args)
+			if err == nil {
+				calls = append(calls, toolCall{
+					ID:   fmt.Sprintf("call_%d", len(calls)+1),
+					Type: "function",
+					Function: toolFn{
+						Name:      name,
+						Arguments: string(rawArgs),
+					},
+				})
+			}
+		}
+		consumed := int(dec.InputOffset())
+		if consumed <= 0 {
+			consumed = 1
+		}
+		idx = start + consumed
+	}
+	if len(calls) == 0 {
+		return nil
+	}
+	raw, err := json.Marshal(calls)
+	if err != nil {
+		return nil
+	}
+	return raw
+}
+
 func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (result ChatResult, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -190,7 +263,13 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 	if err != nil {
 		return ChatResult{}, err
 	}
-	return ChatResult{Content: decoded, Truncated: !completed, PromptClipped: promptClipped}, nil
+	return ChatResult{
+		Content:          decoded,
+		PromptTokens:     len(tokens),
+		CompletionTokens: len(output),
+		Truncated:        !completed,
+		PromptClipped:    promptClipped,
+	}, nil
 }
 
 // buildPrompt encodes a conversation into the fixed native token window.
