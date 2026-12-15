@@ -220,18 +220,35 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
             from mlx_lm import stream_generate
             from mlx_lm.models.cache import can_trim_prompt_cache, make_prompt_cache, trim_prompt_cache
 
+            def _cache_offset(cache: Any) -> Optional[int]:
+                if not cache:
+                    return None
+                off = getattr(cache[0], "offset", None)
+                return int(off) if isinstance(off, int) else None
+
             token_ids = list(loaded.tok.encode(prompt))
             cached_tokens = 0
-            if loaded.lm_cache is not None and loaded.lm_cached_tokens and len(token_ids) > 1:
+            cur_offset = _cache_offset(loaded.lm_cache)
+            if (
+                loaded.lm_cache is not None
+                and loaded.lm_cached_tokens
+                and cur_offset is not None
+                and cur_offset == len(loaded.lm_cached_tokens)
+                and len(token_ids) > 1
+            ):
                 lcp = _common_prefix_len(loaded.lm_cached_tokens, token_ids)
                 # Keep at least 1 suffix token so the model produces next-token logits.
                 if lcp >= len(token_ids):
                     lcp = len(token_ids) - 1
                 if lcp > 0 and can_trim_prompt_cache(loaded.lm_cache):
-                    trim_amount = len(loaded.lm_cached_tokens) - lcp
+                    trim_amount = cur_offset - lcp
                     if trim_amount > 0:
                         trim_prompt_cache(loaded.lm_cache, trim_amount)
-                    cached_tokens = lcp
+                    if _cache_offset(loaded.lm_cache) == lcp:
+                        cached_tokens = lcp
+                    else:
+                        loaded.lm_cache = make_prompt_cache(loaded.model)
+                        loaded.lm_cached_tokens = []
                 else:
                     loaded.lm_cache = make_prompt_cache(loaded.model)
                     loaded.lm_cached_tokens = []
@@ -254,7 +271,13 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
                 if isinstance(tok_id, int):
                     gen_ids.append(tok_id)
 
-            loaded.lm_cached_tokens = token_ids + gen_ids
+            new_offset = _cache_offset(loaded.lm_cache)
+            full_seq = token_ids + gen_ids
+            if new_offset is not None and 0 < new_offset <= len(full_seq):
+                loaded.lm_cached_tokens = full_seq[:new_offset]
+            else:
+                loaded.lm_cache = None
+                loaded.lm_cached_tokens = []
             return _GenOutput(
                 text="".join(pieces).strip(),
                 prompt_tokens=len(token_ids),
