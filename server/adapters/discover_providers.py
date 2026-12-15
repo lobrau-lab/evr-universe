@@ -40,6 +40,8 @@ def _clean_model_id(raw_name: str) -> str:
 
 def _place_model(src: Path, dest: Path, mode: str) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink() and not dest.exists():
+        dest.unlink()
     if dest.exists() or dest.is_symlink():
         return dest
     if mode == "copy":
@@ -53,6 +55,8 @@ def _place_model(src: Path, dest: Path, mode: str) -> Path:
 
 def _place_file(src: Path, dest: Path, mode: str) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
+    if dest.is_symlink() and not dest.exists():
+        dest.unlink()
     if dest.exists() or dest.is_symlink():
         return dest
     if mode == "copy":
@@ -62,6 +66,68 @@ def _place_file(src: Path, dest: Path, mode: str) -> Path:
     else:
         os.symlink(str(src.resolve()), str(dest))
     return dest
+
+
+def prune_broken_links(models_dir: Path) -> List[str]:
+    """Remove dangling symlinks in models_dir and empty wrapper dirs left behind."""
+    removed: List[str] = []
+    if not models_dir.is_dir():
+        return removed
+    for entry in sorted(models_dir.iterdir()):
+        if entry.name.startswith("."):
+            continue
+        if entry.is_symlink() and not entry.exists():
+            entry.unlink()
+            removed.append(str(entry))
+            continue
+        if entry.is_dir() and not entry.is_symlink():
+            for child in sorted(entry.iterdir()):
+                if child.is_symlink() and not child.exists():
+                    child.unlink()
+                    removed.append(str(child))
+            if entry.name.startswith(("ollama--", "llamacpp--")):
+                remaining = [c for c in entry.iterdir() if c.name != ".DS_Store"]
+                if not remaining:
+                    shutil.rmtree(entry, ignore_errors=True)
+                    removed.append(str(entry))
+    return removed
+
+
+def _has_tokenizer(snap: Path) -> bool:
+    return any(
+        (snap / name).is_file()
+        for name in ("tokenizer.json", "tokenizer_config.json", "tokenizer.model")
+    )
+
+
+def _iter_mlx_candidates(root: Path, models_dir: Path) -> List[Tuple[str, Path]]:
+    """Yield (model_id, snapshot_path) pairs from 1-level or 2-level owner/repo roots."""
+    candidates: List[Tuple[str, Path]] = []
+    try:
+        entries = sorted(root.iterdir())
+    except OSError:
+        return candidates
+    for entry in entries:
+        if entry.name.startswith(".") or not entry.is_dir():
+            continue
+        snap = _resolve_snapshot_dir(entry)
+        if (snap / "config.json").is_file():
+            candidates.append((_clean_model_id(entry.name), snap))
+            continue
+        # Support 2-level owner/repo layouts (e.g. ~/.omlx/models/org/repo, ~/.lmstudio/models/org/repo).
+        if root == models_dir:
+            continue
+        try:
+            children = sorted(entry.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.name.startswith(".") or not child.is_dir():
+                continue
+            child_snap = _resolve_snapshot_dir(child)
+            if (child_snap / "config.json").is_file():
+                candidates.append((f"{entry.name}/{child.name}", child_snap))
+    return candidates
 
 
 def collect_hf_and_mlx_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
@@ -79,23 +145,13 @@ def collect_hf_and_mlx_models(models_dir: Path, mode: str) -> List[Dict[str, Any
     for root in search_roots:
         if not root.is_dir():
             continue
-        try:
-            entries = sorted(root.iterdir())
-        except OSError:
-            continue
-        for entry in entries:
-            if not entry.is_dir() or entry.name.startswith("."):
-                continue
-            model_id = _clean_model_id(entry.name)
+        for model_id, snap in _iter_mlx_candidates(root, models_dir):
             low = model_id.lower()
             if not any(tok in low for tok in MODEL_TOKENS):
                 continue
-            snap = _resolve_snapshot_dir(entry)
-            if not (snap / "config.json").is_file():
-                continue
-            # A snapshot with no shards is a partial download: advertising it
+            # A snapshot with no shards or tokenizer is a partial download: advertising it
             # creates a provider that can only fail, and a 0 MB residency charge.
-            if not any(snap.glob("*.safetensors")):
+            if not any(snap.glob("*.safetensors")) or not _has_tokenizer(snap):
                 continue
             if model_id in seen_ids:
                 continue
@@ -284,6 +340,7 @@ def sync_models(
     mode: str = "symlink",
 ) -> Dict[str, Any]:
     models_dir.mkdir(parents=True, exist_ok=True)
+    pruned = prune_broken_links(models_dir)
     evr_models = collect_evr_models(models_dir)
     mlx_models = collect_hf_and_mlx_models(models_dir, mode=mode)
     gguf_models = collect_gguf_models(models_dir, mode=mode)
@@ -380,6 +437,7 @@ def sync_models(
         "models_dir": str(models_dir),
         "providers_file": str(providers_file),
         "mode": mode,
+        "pruned_broken_links": pruned,
         "evr_models_registered": [m["id"] for m in evr_models],
         "mlx_models_registered": [m["id"] for m in mlx_models],
         "gguf_models_registered": [m["id"] for m in gguf_models],

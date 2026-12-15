@@ -189,11 +189,17 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
 
     tensors = []
     ffn_hidden_size = None
+    is_deltanet = False
     layer_names = set()
     with np.load(weights_file, allow_pickle=False) as archive:
         if "layers.0.mlp_gate.weight" in archive:
             ffn_hidden_size = int(archive["layers.0.mlp_gate.weight"].shape[0])
+        if "layers.0.alpha_proj.weight" in archive:
+            is_deltanet = True
         for name in sorted(archive.files):
+            # Drop training-only Multi-Token Prediction head at export time.
+            if name.startswith("mtp_proj."):
+                continue
             if not name or len(name.encode("ascii", errors="strict")) > 31:
                 raise ValueError(f"tensor name must be 1–31 ASCII bytes: {name!r}")
             array = np.asarray(archive[name], dtype="<f4", order="C")
@@ -211,7 +217,12 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
                 layer_names.add(name.split(".")[1])
                 if array.ndim != 2 or array.shape[1] != hidden_size:
                     raise ValueError(f"{name} is not hidden_size-wide: {array.shape}")
-            if quantize == "int8" and array.ndim >= 2:
+            # Keep small 4-tap conv kernels and per-head gate projections in fp32 for accuracy.
+            skip_int8 = (
+                name.endswith((".conv_q", ".conv_k", ".conv_v", ".alpha_proj.weight", ".beta_proj.weight"))
+                or array.ndim < 2
+            )
+            if quantize == "int8" and not skip_int8:
                 base_name = name[:-7] if name.endswith(".weight") else name
                 scale_name = f"{base_name}.s"
                 if len(scale_name.encode("ascii", errors="strict")) > 31:
@@ -237,7 +248,7 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
 
     arch_meta = {
         "name": "EVR",
-        "arch_version": 2 if ffn_hidden_size is not None else 1,
+        "arch_version": 3 if is_deltanet else (2 if ffn_hidden_size is not None else 1),
         "hidden_size": hidden_size,
         "state_size": state_size,
         "num_layers": num_layers,
@@ -245,6 +256,8 @@ def export_model(weights_file, tokenizer_file, output_file, hidden_size, state_s
         "head_size": head_size,
         "quantize": quantize,
     }
+    if is_deltanet:
+        arch_meta["arch"] = "deltanet"
     if ffn_hidden_size is not None:
         arch_meta["ffn_hidden_size"] = ffn_hidden_size
 

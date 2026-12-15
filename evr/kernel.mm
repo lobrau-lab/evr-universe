@@ -70,6 +70,7 @@ struct ModelData {
   uint32_t stateSize = 0;
   bool legacy = false;
   bool v2 = false;
+  bool v3 = false;
   std::unordered_map<std::string, Tensor> tensors;
 };
 
@@ -252,6 +253,9 @@ ModelData loadModel(const char *path) {
     if (metaFfn != model.ffnHidden) {
       throw std::runtime_error("ffn_hidden_size metadata mismatch");
     }
+    if (model.tensors.find("layers.0.alpha_proj.weight") != model.tensors.end()) {
+      model.v3 = true;
+    }
   }
   return model;
 }
@@ -375,6 +379,9 @@ class MetalUpdater {
   };
 
   bool initialize(const ModelData &model) {
+    if (model.v3) {
+      return false;
+    }
     Dl_info info{};
     if (dladdr(reinterpret_cast<void *>(&evr_init), &info) == 0 || !info.dli_fname) {
       return false;
@@ -830,6 +837,27 @@ extern "C" EVRHandle *evr_init(const char *model_path, char *error,
       }
       tensor(handle->model, "output.weight", {vocabulary, hidden});
       tensor(handle->model, "output.bias", {vocabulary});
+    } else if (handle->model.v3) {
+      const uint32_t heads = handle->model.heads;
+      const uint32_t ffn = handle->model.ffnHidden;
+      for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
+        const std::string prefix = "layers." + std::to_string(layer) + ".";
+        for (const char *name : {"query", "key", "value", "output"}) {
+          tensor(handle->model, prefix + name + ".weight", {hidden, hidden});
+        }
+        tensor(handle->model, prefix + "alpha_proj.weight", {heads, hidden});
+        tensor(handle->model, prefix + "alpha_proj.bias", {heads});
+        tensor(handle->model, prefix + "beta_proj.weight", {heads, hidden});
+        tensor(handle->model, prefix + "beta_proj.bias", {heads});
+        tensor(handle->model, prefix + "conv_q", {hidden, 4});
+        tensor(handle->model, prefix + "conv_k", {hidden, 4});
+        tensor(handle->model, prefix + "conv_v", {hidden, 4});
+        tensor(handle->model, prefix + "mlp_gate.weight", {ffn, hidden});
+        tensor(handle->model, prefix + "mlp_up.weight", {ffn, hidden});
+        tensor(handle->model, prefix + "mlp_down.weight", {hidden, ffn});
+      }
+      tensor(handle->model, "lm_head.weight", {vocabulary, hidden});
+      tensor(handle->model, "lm_head.bias", {vocabulary});
     } else {
       for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
         const std::string prefix = "layers." + std::to_string(layer) + ".";
@@ -848,7 +876,8 @@ extern "C" EVRHandle *evr_init(const char *model_path, char *error,
       tensor(handle->model, "lm_head.bias", {vocabulary});
     }
     handle->state.assign(handle->model.stateSize, 0.0f);
-    handle->previous.assign(static_cast<size_t>(handle->model.layers) * hidden, 0.0f);
+    const size_t prevStride = handle->model.v3 ? static_cast<size_t>(hidden) * 9 : static_cast<size_t>(hidden);
+    handle->previous.assign(static_cast<size_t>(handle->model.layers) * prevStride, 0.0f);
     handle->lastHidden.assign(hidden, 0.0f);
     handle->metal.initialize(handle->model);
     setError("");
@@ -888,7 +917,100 @@ extern "C" int evr_step(EVRHandle *handle, uint32_t token_id, float *logits,
     }
     auto nextState = handle->state;
     auto nextPrevious = handle->previous;
-    for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
+    if (handle->model.v3) {
+      const size_t matrixCount = static_cast<size_t>(heads) * headSize * headSize;
+      auto applyCausalConv = [&](std::vector<float> &vec, const Tensor &w, float *hist) {
+        for (uint32_t i = 0; i < hidden; ++i) {
+          float *h = hist + static_cast<size_t>(i) * 3;
+          const float *wt = w.values.data() + static_cast<size_t>(i) * 4;
+          const float raw = vec[i];
+          const float y = h[0] * wt[0] + h[1] * wt[1] + h[2] * wt[2] + raw * wt[3];
+          h[0] = h[1];
+          h[1] = h[2];
+          h[2] = raw;
+          vec[i] = silu(y);
+        }
+      };
+      for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
+        const std::string prefix = "layers." + std::to_string(layer) + ".";
+        std::vector<float> normalized(hidden);
+        rmsNormCPU(current, normalized);
+        auto q = project(handle->model, prefix + "query", normalized, hidden, false);
+        auto k = project(handle->model, prefix + "key", normalized, hidden, false);
+        auto v = project(handle->model, prefix + "value", normalized, hidden, false);
+        auto alphaLogits = project(handle->model, prefix + "alpha_proj", normalized, heads, true);
+        auto betaLogits = project(handle->model, prefix + "beta_proj", normalized, heads, true);
+
+        const size_t convBase = static_cast<size_t>(layer) * hidden * 9;
+        applyCausalConv(q, tensor(handle->model, prefix + "conv_q", {hidden, 4}), nextPrevious.data() + convBase);
+        applyCausalConv(k, tensor(handle->model, prefix + "conv_k", {hidden, 4}), nextPrevious.data() + convBase + static_cast<size_t>(hidden) * 3);
+        applyCausalConv(v, tensor(handle->model, prefix + "conv_v", {hidden, 4}), nextPrevious.data() + convBase + static_cast<size_t>(hidden) * 6);
+
+        const size_t stateOffset = static_cast<size_t>(layer) * matrixCount;
+        std::vector<float> read(hidden, 0.0f);
+        std::vector<float> vOld(headSize, 0.0f);
+        std::vector<float> delta(headSize, 0.0f);
+        for (uint32_t head = 0; head < heads; ++head) {
+          const size_t vecOff = static_cast<size_t>(head) * headSize;
+          float *qH = q.data() + vecOff;
+          float *kH = k.data() + vecOff;
+          const float *vH = v.data() + vecOff;
+          double qNormSq = 0.0, kNormSq = 0.0;
+          for (uint32_t i = 0; i < headSize; ++i) {
+            qNormSq += static_cast<double>(qH[i]) * qH[i];
+            kNormSq += static_cast<double>(kH[i]) * kH[i];
+          }
+          const float qInv = 1.0f / std::sqrt(static_cast<float>(qNormSq) + 1e-6f);
+          const float kInv = 1.0f / std::sqrt(static_cast<float>(kNormSq) + 1e-6f);
+          for (uint32_t i = 0; i < headSize; ++i) {
+            qH[i] *= qInv;
+            kH[i] *= kInv;
+          }
+          const float alpha = std::clamp(sigmoid(alphaLogits[head]), 1e-4f, 1.0f - 1e-6f);
+          const float beta = sigmoid(betaLogits[head]);
+          float *sMat = nextState.data() + stateOffset + static_cast<size_t>(head) * headSize * headSize;
+          cblas_sscal(static_cast<int>(headSize * headSize), alpha, sMat, 1);
+          cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(headSize), static_cast<int>(headSize),
+                      1.0f, sMat, static_cast<int>(headSize), kH, 1, 0.0f, vOld.data(), 1);
+          for (uint32_t i = 0; i < headSize; ++i) {
+            delta[i] = beta * (vH[i] - vOld[i]);
+          }
+          cblas_sger(CblasRowMajor, static_cast<int>(headSize), static_cast<int>(headSize),
+                     1.0f, delta.data(), 1, kH, 1, sMat, static_cast<int>(headSize));
+          float *rH = read.data() + vecOff;
+          cblas_sgemv(CblasRowMajor, CblasNoTrans, static_cast<int>(headSize), static_cast<int>(headSize),
+                      1.0f, sMat, static_cast<int>(headSize), qH, 1, 0.0f, rH, 1);
+          double rSq = 0.0;
+          for (uint32_t i = 0; i < headSize; ++i) {
+            rSq += static_cast<double>(rH[i]) * rH[i];
+          }
+          const float rScale = 1.0f / std::sqrt(static_cast<float>(rSq / headSize) + 1e-5f);
+          for (uint32_t i = 0; i < headSize; ++i) {
+            rH[i] *= rScale;
+          }
+        }
+        auto output = project(handle->model, prefix + "output", read, hidden, false);
+        std::vector<float> residual(hidden);
+        for (uint32_t i = 0; i < hidden; ++i) {
+          residual[i] = current[i] + output[i];
+        }
+        std::vector<float> mlpIn(hidden);
+        rmsNormCPU(residual, mlpIn);
+        const uint32_t ffn = handle->model.ffnHidden;
+        auto gate = project(handle->model, prefix + "mlp_gate", mlpIn, ffn, false);
+        auto up = project(handle->model, prefix + "mlp_up", mlpIn, ffn, false);
+        std::vector<float> act(ffn);
+        for (uint32_t i = 0; i < ffn; ++i) {
+          act[i] = silu(gate[i]) * up[i];
+        }
+        auto down = project(handle->model, prefix + "mlp_down", act, hidden, false);
+        std::vector<float> nextHidden(hidden);
+        for (uint32_t i = 0; i < hidden; ++i) {
+          nextHidden[i] = residual[i] + down[i];
+        }
+        current = std::move(nextHidden);
+      }
+    } else for (uint32_t layer = 0; layer < handle->model.layers; ++layer) {
       std::vector<float> normalized(hidden), query(hidden), key(hidden), value(hidden),
           write(hidden), tau(hidden), rate(hidden);
       const std::string prefix = handle->model.legacy ? "" : "layers." + std::to_string(layer) + ".";
@@ -1127,7 +1249,8 @@ extern "C" int evr_load_state(EVRHandle *handle, const void *input, size_t lengt
   if (!loadValues(state) || !loadValues(previous)) {
     return EVR_INVALID_ARGUMENT;
   }
-  if (std::any_of(state.begin(), state.end(),
+  if (!handle->model.v3 &&
+      std::any_of(state.begin(), state.end(),
                   [](float value) { return std::fabs(value) > 1.0f; })) {
     return EVR_INVALID_ARGUMENT;
   }

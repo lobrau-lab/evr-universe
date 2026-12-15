@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -37,6 +38,8 @@ type Router struct {
 	executor     *ActionExecutor
 	cache        *ResponseCache
 	telemetry    *TelemetryCollector
+	fastPath     *FastPathRouter
+	toolPruner   *ToolPruner
 }
 
 type chatRequest struct {
@@ -56,7 +59,7 @@ type embeddingRequest struct {
 	Input json.RawMessage `json:"input"`
 }
 
-	// executor comes from NewRouterWithExecutor; the wrapper constructor also creates one.
+// executor comes from NewRouterWithExecutor; the wrapper constructor also creates one.
 func NewRouter(backend BackendEngine, token string, allowedOrigins []string) http.Handler {
 	executor, _ := NewActionExecutor(os.Getenv("EVR_WORKSPACE_ROOT"))
 	return NewRouterWithExecutor(backend, token, allowedOrigins, executor)
@@ -80,6 +83,8 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		executor:   executor,
 		cache:      cache,
 		telemetry:  telemetry,
+		fastPath:   NewFastPathRouterFromEnv(true),
+		toolPruner: NewToolPrunerFromEnv(true),
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -212,8 +217,11 @@ func (r *Router) models(w http.ResponseWriter, _ *http.Request) {
 
 func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cache":     r.cache.Stats(),
-		"telemetry": r.telemetry.Stats(),
+		"cache":        r.cache.Stats(),
+		"telemetry":    r.telemetry.Stats(),
+		"fastpath":     r.fastPath.Stats(),
+		"tool_pruning": r.toolPruner.Stats(),
+		"residency":    r.registry.ResidencyStats(),
 	})
 }
 
@@ -276,6 +284,36 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		opts.RepetitionPenalty = *input.RepetitionPenalty
 	}
 
+	modelID := input.Model
+	if modelID == "" {
+		modelID = r.registry.DefaultID()
+	}
+	if !strings.EqualFold(req.Header.Get("X-EVR-FastPath"), "bypass") && r.fastPath != nil {
+		if fp, matched := r.fastPath.Match(r, input.Messages); matched {
+			w.Header().Set("X-EVR-FastPath", fp.Rule)
+			fpResult := ChatResult{Content: fp.Content}
+			logActivity("[FASTPATH] <- rule=%s model=%s reply=%q", fp.Rule, modelID, previewText(fp.Content, 200))
+			if input.Stream {
+				r.writeStream(w, modelID, fpResult, "stop")
+				return
+			}
+			id, err := requestID()
+			if err != nil {
+				writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+				return
+			}
+			writeJSON(w, http.StatusOK, map[string]any{
+				"id": "chatcmpl-" + id, "object": "chat.completion", "created": time.Now().Unix(), "model": modelID,
+				"choices": []any{map[string]any{
+					"index": 0, "message": Message{Role: "assistant", Content: fp.Content},
+					"finish_reason": "stop",
+				}},
+				"usage": map[string]int{"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
+			})
+			return
+		}
+	}
+
 	enriched := enrichWithNeuroplastic(req.Context(), input.Messages)
 	if len(input.Tools) > 0 {
 		// Checked before taking the model lock: returning while holding it would
@@ -285,10 +323,15 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	modelID := input.Model
-	if modelID == "" {
-		modelID = r.registry.DefaultID()
+	effectiveTools := input.Tools
+	if len(input.Tools) > 0 && !strings.EqualFold(req.Header.Get("X-EVR-Tool-Pruning"), "bypass") && r.toolPruner != nil {
+		pruned, kept, total := r.toolPruner.Prune(input.Messages, input.Tools)
+		if total > 0 {
+			effectiveTools = pruned
+			w.Header().Set("X-EVR-Tools-Pruned", fmt.Sprintf("%d/%d", kept, total))
+		}
 	}
+
 	bypassCache := strings.EqualFold(req.Header.Get("X-EVR-Cache"), "bypass") ||
 		strings.Contains(strings.ToLower(req.Header.Get("Cache-Control")), "no-cache")
 	cacheEligible := !bypassCache && r.cache != nil && r.cache.Eligible(input)
@@ -327,24 +370,36 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	unlockModel := r.lockModel(input.Model)
-	logActivity("[LLM] -> model=%s messages=%d tools=%v stream=%v user=%q", modelID, len(input.Messages), len(input.Tools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
+	logActivity("[LLM] -> model=%s messages=%d tools=%v stream=%v user=%q", modelID, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
-	var result ChatResult
-	var err error
-	if tb, ok := backend.(ToolBackend); ok {
-		result, err = tb.GenerateChat(req.Context(), applyInputPolicy(enriched), opts, input.Tools)
-	} else if sampler, ok := backend.(SamplingBackend); ok && samplingRequested(input) {
-		if opts.Temperature < 0 {
-			opts.Temperature = 0.7
+	result, err := r.invokeBackend(req.Context(), modelID, backend, enriched, opts, effectiveTools, samplingRequested(input))
+	if err == nil && (result.Content != "" || len(result.ToolCalls) > 0) {
+		r.registry.RecordSuccess(modelID)
+	} else if req.Context().Err() == nil {
+		r.registry.RecordFailure(modelID)
+		if os.Getenv("EVR_AUTO_FALLBACK") != "0" {
+			for _, fallbackID := range r.registry.FallbackCandidates(modelID, len(effectiveTools) > 0) {
+				fbBackend, ok := r.registry.Get(fallbackID)
+				if !ok {
+					continue
+				}
+				logActivity("[FALLBACK] %s -> %s (err=%v)", modelID, fallbackID, err)
+				fbResult, fbErr := r.invokeBackend(req.Context(), fallbackID, fbBackend, enriched, opts, effectiveTools, samplingRequested(input))
+				if fbErr == nil && (fbResult.Content != "" || len(fbResult.ToolCalls) > 0) {
+					r.registry.RecordSuccess(fallbackID)
+					r.registry.RecordFallback()
+					w.Header().Set("X-EVR-Fallback-From", modelID)
+					w.Header().Set("X-EVR-Fallback-To", fallbackID)
+					modelID = fallbackID
+					result = fbResult
+					err = nil
+					break
+				}
+				r.registry.RecordFailure(fallbackID)
+				break
+			}
 		}
-		result, err = sampler.GenerateWithOptions(req.Context(), applyInputPolicy(enriched), opts)
-	} else {
-		var content string
-		content, err = backend.Generate(req.Context(), applyInputPolicy(enriched))
-		result = ChatResult{Content: content}
 	}
-	unlockModel()
 	elapsed := time.Since(startedAt).Round(time.Millisecond)
 	if result.PromptClipped {
 		log.Printf("model %s: prompt did not fit the backend context window, older turns were dropped", modelID)
@@ -376,6 +431,9 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else {
 		finishReason = "tool_calls"
 	}
+	if result.CachedTokens > 0 {
+		w.Header().Set("X-EVR-Cached-Tokens", strconv.Itoa(result.CachedTokens))
+	}
 	if cacheEligible {
 		r.cache.Set(cacheKey, modelID, result)
 		w.Header().Set("X-EVR-Cache", "MISS")
@@ -383,7 +441,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("X-EVR-Cache", "BYPASS")
 	}
 	r.telemetry.Record(modelID, input.Messages, result, finishReason, elapsed)
-	logActivity("[LLM] <- model=%s finish=%s duration=%s tools=%v reply=%q", modelID, finishReason, elapsed, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
+	logActivity("[LLM] <- model=%s finish=%s duration=%s cached=%d tools=%v reply=%q", modelID, finishReason, elapsed, result.CachedTokens, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
 	if input.Stream {
 		r.writeStream(w, modelID, result, finishReason)
 		return
@@ -403,7 +461,30 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
-func usageMap(messages []Message, result ChatResult) map[string]int {
+func (r *Router) invokeBackend(ctx context.Context, modelID string, backend BackendEngine, enriched []Message, opts GenerateOptions, tools json.RawMessage, withSampling bool) (ChatResult, error) {
+	releaseGuard, err := r.registry.AcquireMemoryGuard(ctx, modelID)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	defer releaseGuard()
+
+	unlockModel := r.lockModel(modelID)
+	defer unlockModel()
+
+	if tb, ok := backend.(ToolBackend); ok {
+		return tb.GenerateChat(ctx, applyInputPolicy(enriched), opts, tools)
+	}
+	if sampler, ok := backend.(SamplingBackend); ok && withSampling {
+		if opts.Temperature < 0 {
+			opts.Temperature = 0.7
+		}
+		return sampler.GenerateWithOptions(ctx, applyInputPolicy(enriched), opts)
+	}
+	content, err := backend.Generate(ctx, applyInputPolicy(enriched))
+	return ChatResult{Content: content}, err
+}
+
+func usageMap(messages []Message, result ChatResult) map[string]any {
 	promptTokens := result.PromptTokens
 	if promptTokens <= 0 {
 		chars := 0
@@ -419,11 +500,15 @@ func usageMap(messages []Message, result ChatResult) map[string]int {
 			completionTokens = max(1, (chars+3)/4)
 		}
 	}
-	return map[string]int{
+	usage := map[string]any{
 		"prompt_tokens":     promptTokens,
 		"completion_tokens": completionTokens,
 		"total_tokens":      promptTokens + completionTokens,
 	}
+	if result.CachedTokens > 0 {
+		usage["prompt_tokens_details"] = map[string]int{"cached_tokens": result.CachedTokens}
+	}
+	return usage
 }
 
 func samplingRequested(input chatRequest) bool {
@@ -453,7 +538,7 @@ func degradedResponseIssue(content string) string {
 			return "repeated_token_loop"
 		}
 	}
-	if strings.HasPrefix(normalized, `{"`){
+	if strings.HasPrefix(normalized, `{"`) {
 		var parsed any
 		if json.Unmarshal([]byte(normalized), &parsed) != nil {
 			return "malformed_tool_fragment"

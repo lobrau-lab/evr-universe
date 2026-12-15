@@ -1,0 +1,211 @@
+#!/usr/bin/env python3
+"""Unit tests for KV prompt-cache reuse and prefix stability in mlx_provider.py."""
+from __future__ import annotations
+
+import os
+import sys
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import mlx_provider  # noqa: E402
+
+
+class _FakeGenResult:
+    def __init__(self, text: str, prompt_tokens: int, generation_tokens: int, cached_tokens: int):
+        self.text = text
+        self.prompt_tokens = prompt_tokens
+        self.generation_tokens = generation_tokens
+        self.cached_tokens = cached_tokens
+
+
+class _FakePromptCacheState:
+    def __init__(self):
+        self.last_prompt = ""
+        self.calls = 0
+
+
+class MLXProviderPromptCacheTests(unittest.TestCase):
+    def test_inject_tools_is_key_order_independent(self):
+        msgs = [{"role": "system", "content": "Be concise."}, {"role": "user", "content": "Hi"}]
+        t1 = [{"type": "function", "function": {"name": "a", "description": "desc"}}]
+        t2 = [{"function": {"description": "desc", "name": "a"}, "type": "function"}]
+        out1 = mlx_provider._inject_tools(msgs, t1)
+        out2 = mlx_provider._inject_tools(msgs, t2)
+        self.assertEqual(out1[0]["content"], out2[0]["content"])
+
+    def test_vlm_reuses_prompt_cache_state_and_passes_enable_thinking_false(self):
+        seen_enable_thinking = []
+        seen_states = []
+
+        fake_mlx_vlm = types.ModuleType("mlx_vlm")
+        fake_prompt_utils = types.ModuleType("mlx_vlm.prompt_utils")
+        fake_generate_mod = types.ModuleType("mlx_vlm.generate")
+        fake_generate_mod.PromptCacheState = _FakePromptCacheState
+
+        def fake_apply_chat_template(processor, config, messages, num_images=0, enable_thinking=True):
+            seen_enable_thinking.append(enable_thinking)
+            return "\n".join(f"{m['role']}:{m['content']}" for m in messages)
+
+        def fake_generate(model, processor, prompt, max_tokens=128, temperature=0.2, verbose=False, prompt_cache_state=None):
+            seen_states.append(prompt_cache_state)
+            cached = 0
+            if prompt_cache_state is not None:
+                prompt_cache_state.calls += 1
+                if prompt_cache_state.last_prompt and prompt.startswith(prompt_cache_state.last_prompt):
+                    cached = len(prompt_cache_state.last_prompt)
+                prompt_cache_state.last_prompt = prompt
+            return _FakeGenResult("hello world", prompt_tokens=len(prompt), generation_tokens=2, cached_tokens=cached)
+
+        fake_mlx_vlm.generate = fake_generate
+        fake_prompt_utils.apply_chat_template = fake_apply_chat_template
+
+        fake_model = types.SimpleNamespace(config={"model_type": "qwen3_5"})
+        loaded = mlx_provider._LoadedModel(
+            kind="vlm",
+            model=fake_model,
+            tok=object(),
+            vlm_cache_state=_FakePromptCacheState(),
+        )
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx_vlm": fake_mlx_vlm,
+                "mlx_vlm.prompt_utils": fake_prompt_utils,
+                "mlx_vlm.generate": fake_generate_mod,
+            },
+        ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}):
+            r1 = mlx_provider._respond(
+                loaded,
+                {"operation": "chat", "messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "turn1"}]},
+                default_max_tokens=64,
+            )
+            r2 = mlx_provider._respond(
+                loaded,
+                {
+                    "operation": "chat",
+                    "messages": [
+                        {"role": "system", "content": "SYS"},
+                        {"role": "user", "content": "turn1"},
+                        {"role": "assistant", "content": "hello world"},
+                        {"role": "user", "content": "turn2"},
+                    ],
+                },
+                default_max_tokens=64,
+            )
+
+        self.assertEqual(seen_enable_thinking, [False, False])
+        self.assertIs(seen_states[0], seen_states[1])
+        self.assertNotIn("cached_tokens", r1)
+        self.assertGreater(r2.get("cached_tokens", 0), 0)
+        self.assertEqual(r2["completion_tokens"], 2)
+
+    def test_vlm_resets_cache_and_retries_on_warm_cache_error(self):
+        attempts = {"count": 0}
+        fake_mlx_vlm = types.ModuleType("mlx_vlm")
+        fake_prompt_utils = types.ModuleType("mlx_vlm.prompt_utils")
+        fake_generate_mod = types.ModuleType("mlx_vlm.generate")
+        fake_generate_mod.PromptCacheState = _FakePromptCacheState
+
+        def fake_apply_chat_template(processor, config, messages, num_images=0, enable_thinking=True):
+            return messages[-1]["content"]
+
+        def fake_generate(model, processor, prompt, max_tokens=128, temperature=0.2, verbose=False, prompt_cache_state=None):
+            attempts["count"] += 1
+            if attempts["count"] == 1:
+                raise RuntimeError("cache shape mismatch")
+            return _FakeGenResult("recovered", prompt_tokens=10, generation_tokens=1, cached_tokens=0)
+
+        fake_mlx_vlm.generate = fake_generate
+        fake_prompt_utils.apply_chat_template = fake_apply_chat_template
+
+        initial_state = _FakePromptCacheState()
+        loaded = mlx_provider._LoadedModel(
+            kind="vlm",
+            model=types.SimpleNamespace(config={}),
+            tok=object(),
+            vlm_cache_state=initial_state,
+        )
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx_vlm": fake_mlx_vlm,
+                "mlx_vlm.prompt_utils": fake_prompt_utils,
+                "mlx_vlm.generate": fake_generate_mod,
+            },
+        ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}):
+            resp = mlx_provider._respond(
+                loaded,
+                {"operation": "chat", "messages": [{"role": "user", "content": "hi"}]},
+                default_max_tokens=64,
+            )
+
+        self.assertEqual(attempts["count"], 2)
+        self.assertEqual(resp["content"], "recovered")
+        self.assertIsNot(loaded.vlm_cache_state, initial_state)
+
+    def test_lm_prefix_cache_trims_and_reuses_shared_tokens(self):
+        trimmed_amounts = []
+        seen_prompts = []
+
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+        fake_models_mod = types.ModuleType("mlx_lm.models")
+
+        class _Tok:
+            def encode(self, s: str):
+                return [ord(c) for c in s]
+
+        def make_prompt_cache(model):
+            return ["kv"]
+
+        def can_trim_prompt_cache(cache):
+            return True
+
+        def trim_prompt_cache(cache, amount):
+            trimmed_amounts.append(amount)
+
+        def stream_generate(model, tok, prompt, prompt_cache=None, **kwargs):
+            seen_prompts.append(list(prompt))
+            yield types.SimpleNamespace(text="ok", token=999)
+
+        fake_mlx_lm.generate = lambda *a, **kw: "fallback"
+        fake_mlx_lm.stream_generate = stream_generate
+        fake_cache_mod.make_prompt_cache = make_prompt_cache
+        fake_cache_mod.can_trim_prompt_cache = can_trim_prompt_cache
+        fake_cache_mod.trim_prompt_cache = trim_prompt_cache
+
+        loaded = mlx_provider._LoadedModel(kind="lm", model=object(), tok=_Tok())
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx_lm": fake_mlx_lm,
+                "mlx_lm.models": fake_models_mod,
+                "mlx_lm.models.cache": fake_cache_mod,
+            },
+        ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}):
+            r1 = mlx_provider._respond(
+                loaded,
+                {"operation": "chat", "messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "a"}]},
+                default_max_tokens=32,
+            )
+            r2 = mlx_provider._respond(
+                loaded,
+                {"operation": "chat", "messages": [{"role": "system", "content": "SYS"}, {"role": "user", "content": "b"}]},
+                default_max_tokens=32,
+            )
+
+        self.assertEqual(r1["content"], "ok")
+        self.assertEqual(r2["content"], "ok")
+        self.assertGreater(r2.get("cached_tokens", 0), 0)
+        self.assertEqual(len(trimmed_amounts), 1)
+        self.assertLess(len(seen_prompts[1]), len(seen_prompts[0]))
+
+
+if __name__ == "__main__":
+    unittest.main()

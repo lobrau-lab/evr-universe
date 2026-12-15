@@ -117,6 +117,288 @@ class EVRLayer(_MLXModule):
         return out, next_state, normalized
 
 
+def _l2_normalize(x, eps=1e-6):
+    return x * mx.rsqrt(mx.sum(x * x, axis=-1, keepdims=True) + eps)
+
+
+def _causal_conv1d_k4(x, weight):
+    """Causal depthwise Conv1d (k=4) over (B, T, H) with weight (H, 4) followed by SiLU."""
+    seq_len = x.shape[1]
+    padded = mx.pad(x, [(0, 0), (3, 0), (0, 0)])
+    y = (
+        padded[:, 0:seq_len, :] * weight[:, 0]
+        + padded[:, 1:seq_len + 1, :] * weight[:, 1]
+        + padded[:, 2:seq_len + 2, :] * weight[:, 2]
+        + padded[:, 3:seq_len + 3, :] * weight[:, 3]
+    )
+    return nn.silu(y)
+
+
+def _invert_unit_lower_triangular(a_strict):
+    """Exact inverse of (I + A) where A is strictly lower triangular of size C <= 64.
+
+    Because A is nilpotent (A^C = 0), (I + A)^{-1} = (I - A)(I + A^2)(I + A^4)...
+    converges identically in ceil(log2(C)) batched matmuls with zero Python token loops.
+    """
+    c = a_strict.shape[-1]
+    eye = mx.eye(c, dtype=a_strict.dtype)
+    inv = eye - a_strict
+    power = a_strict @ a_strict
+    step = 2
+    while step < c:
+        inv = inv @ (eye + power)
+        step *= 2
+        if step < c:
+            power = power @ power
+    return inv
+
+
+class GatedDeltaNetLayer(_MLXModule):
+    """EVRv3 Gated DeltaNet layer with depthwise Conv1d(k=4), L2-normalized q/k,
+    orthogonalized delta rule, and exact chunkwise parallel WY training."""
+
+    def __init__(self, hidden_size, n_heads, ffn_hidden_size=None, chunk_size=32):
+        require_mlx()
+        super().__init__()
+        self.hidden_size = hidden_size
+        self.n_heads = n_heads
+        self.head_size = hidden_size // n_heads
+        self.base_hidden_size = None
+        self.chunk_size = chunk_size
+        self.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
+        self.query = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.key = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.value = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.alpha_proj = nn.Linear(hidden_size, n_heads, bias=True)
+        self.beta_proj = nn.Linear(hidden_size, n_heads, bias=True)
+        # Initialize decay bias positive (high retention ~0.92) and write rate moderate (~0.27).
+        self.alpha_proj.bias = mx.full((n_heads,), 2.5, dtype=mx.float32)
+        self.beta_proj.bias = mx.full((n_heads,), -1.0, dtype=mx.float32)
+        # Causal depthwise conv1d(k=4) weights initialized near identity [0, 0, 0, 1].
+        init_conv = np.zeros((hidden_size, 4), dtype=np.float32)
+        init_conv[:, 3] = 1.0
+        self.conv_q = mx.array(init_conv)
+        self.conv_k = mx.array(init_conv)
+        self.conv_v = mx.array(init_conv)
+        self.output = nn.Linear(hidden_size, hidden_size, bias=False)
+        self.mlp_gate = nn.Linear(hidden_size, self.ffn_hidden_size, bias=False)
+        self.mlp_up = nn.Linear(hidden_size, self.ffn_hidden_size, bias=False)
+        self.mlp_down = nn.Linear(self.ffn_hidden_size, hidden_size, bias=False)
+
+    def forward_sequence(self, x, tbptt_chunk: int = 0):
+        """Chunkwise parallel Gated DeltaNet forward over x of shape (B, T, H)."""
+        batch_size, seq_len, hidden_size = x.shape
+        compute_dtype = x.dtype
+        u = rms_norm(x)
+        q_seq = _causal_conv1d_k4(self.query(u), self.conv_q)
+        k_seq = _causal_conv1d_k4(self.key(u), self.conv_k)
+        v_seq = _causal_conv1d_k4(self.value(u), self.conv_v)
+        # (B, n_heads, T, head_size) in fp32 for stable WY recurrence
+        q = _l2_normalize(
+            q_seq.reshape((batch_size, seq_len, self.n_heads, self.head_size)).transpose(0, 2, 1, 3).astype(mx.float32)
+        )
+        k = _l2_normalize(
+            k_seq.reshape((batch_size, seq_len, self.n_heads, self.head_size)).transpose(0, 2, 1, 3).astype(mx.float32)
+        )
+        v = v_seq.reshape((batch_size, seq_len, self.n_heads, self.head_size)).transpose(0, 2, 1, 3).astype(mx.float32)
+        alpha = mx.clip(mx.sigmoid(self.alpha_proj(u).transpose(0, 2, 1).astype(mx.float32)), 1e-4, 1.0 - 1e-6)
+        beta = mx.sigmoid(self.beta_proj(u).transpose(0, 2, 1).astype(mx.float32))
+        log_alpha = mx.log(alpha)
+
+        chunk_size = self.chunk_size
+        state = mx.zeros((batch_size, self.n_heads, self.head_size, self.head_size), dtype=mx.float32)
+        out_chunks = []
+        for start in range(0, seq_len, chunk_size):
+            if tbptt_chunk > 0 and start > 0 and start % tbptt_chunk == 0:
+                state = mx.stop_gradient(state)
+            end = min(seq_len, start + chunk_size)
+            c = end - start
+            qc = q[:, :, start:end, :]          # (B, H, C, d)
+            kc = k[:, :, start:end, :]          # (B, H, C, d)
+            vc = v[:, :, start:end, :]          # (B, H, C, d)
+            bc = beta[:, :, start:end]          # (B, H, C)
+            gc = mx.cumsum(log_alpha[:, :, start:end], axis=-1)  # (B, H, C)
+
+            # Decay ratio matrix exp(G_i - G_j) for j <= i (masked strictly below diag for A)
+            idx = mx.arange(c)
+            strict_lower = (idx[:, None] > idx[None, :]).astype(mx.float32)
+            causal_lower = (idx[:, None] >= idx[None, :]).astype(mx.float32)
+            g_diff = mx.clip(gc[:, :, :, None] - gc[:, :, None, :], -30.0, 0.0)
+            decay_mat = mx.exp(g_diff)
+
+            # A[i, j] = beta_i * exp(G_i - G_j) * (k_i . k_j) for j < i
+            kk = kc @ kc.swapaxes(-1, -2)
+            a_strict = (bc[:, :, :, None] * decay_mat * kk) * strict_lower
+            t_mat = _invert_unit_lower_triangular(a_strict)
+
+            exp_g = mx.exp(gc)[:, :, :, None]
+            u_tilde = t_mat @ (bc[:, :, :, None] * vc)
+            w_mat = t_mat @ (bc[:, :, :, None] * exp_g * kc)
+            # U = U_tilde - W @ S_0^T  (S_0 has shape (B, H, d_v, d_k))
+            u_chunk = u_tilde - w_mat @ state.swapaxes(-1, -2)
+
+            # Outputs: O = (exp(G) * Q) @ S_0^T + (causal(exp(G_i-G_j) * (Q K^T))) @ U
+            qk = qc @ kc.swapaxes(-1, -2)
+            m_mat = (decay_mat * qk) * causal_lower
+            o_chunk = (exp_g * qc) @ state.swapaxes(-1, -2) + m_mat @ u_chunk
+            out_chunks.append(o_chunk)
+
+            # Update state: S_end = exp(G_{C-1}) * S_0 + U^T @ (exp(G_{C-1} - G) * K)
+            g_last = gc[:, :, -1:]
+            k_decay = mx.exp(mx.clip(g_last - gc, -30.0, 0.0))[:, :, :, None] * kc
+            state = mx.exp(g_last)[:, :, :, None] * state + u_chunk.swapaxes(-1, -2) @ k_decay
+
+        o = mx.concatenate(out_chunks, axis=2)  # (B, n_heads, T, head_size)
+        o = rms_norm(o)
+        o = o.transpose(0, 2, 1, 3).reshape((batch_size, seq_len, hidden_size)).astype(compute_dtype)
+        residual = x + self.output(o)
+        mlp_in = rms_norm(residual)
+        mlp_out = self.mlp_down(nn.silu(self.mlp_gate(mlp_in)) * self.mlp_up(mlp_in))
+        return residual + mlp_out
+
+    def step_recurrent(self, x_t, state, conv_q_buf, conv_k_buf, conv_v_buf):
+        """Exact single-token recurrent step for parity testing and native kernel reference."""
+        unbatched = x_t.ndim == 1
+        if unbatched:
+            x_t = x_t[None, :]
+            state = state[None, :, :, :]
+            conv_q_buf = conv_q_buf[None, :, :]
+            conv_k_buf = conv_k_buf[None, :, :]
+            conv_v_buf = conv_v_buf[None, :, :]
+        batch_size = x_t.shape[0]
+        compute_dtype = x_t.dtype
+        u = rms_norm(x_t)
+
+        def _conv_step(raw, buf, w):
+            window = mx.concatenate([buf, raw[:, :, None]], axis=-1)  # (B, H, 4)
+            y = mx.sum(window * w[None, :, :], axis=-1)
+            return nn.silu(y), window[:, :, 1:]
+
+        q_vec, next_cq = _conv_step(self.query(u), conv_q_buf, self.conv_q)
+        k_vec, next_ck = _conv_step(self.key(u), conv_k_buf, self.conv_k)
+        v_vec, next_cv = _conv_step(self.value(u), conv_v_buf, self.conv_v)
+
+        q = _l2_normalize(q_vec.reshape((batch_size, self.n_heads, self.head_size)).astype(mx.float32))
+        k = _l2_normalize(k_vec.reshape((batch_size, self.n_heads, self.head_size)).astype(mx.float32))
+        v = v_vec.reshape((batch_size, self.n_heads, self.head_size)).astype(mx.float32)
+        alpha = mx.clip(mx.sigmoid(self.alpha_proj(u).astype(mx.float32)), 1e-4, 1.0 - 1e-6)
+        beta = mx.sigmoid(self.beta_proj(u).astype(mx.float32))
+
+        s_decayed = alpha[:, :, None, None] * state.astype(mx.float32)
+        v_old = mx.sum(s_decayed * k[:, :, None, :], axis=-1)
+        delta = beta[:, :, None] * (v - v_old)
+        next_state = s_decayed + delta[:, :, :, None] * k[:, :, None, :]
+        read = mx.sum(next_state * q[:, :, None, :], axis=-1)
+        o = rms_norm(read).reshape((batch_size, self.hidden_size)).astype(compute_dtype)
+        residual = x_t + self.output(o)
+        mlp_in = rms_norm(residual)
+        mlp_out = self.mlp_down(nn.silu(self.mlp_gate(mlp_in)) * self.mlp_up(mlp_in))
+        out = residual + mlp_out
+        if unbatched:
+            return out[0], next_state[0], next_cq[0], next_ck[0], next_cv[0]
+        return out, next_state, next_cq, next_ck, next_cv
+
+
+def _newton_schulz5(g, steps=5, eps=1e-7):
+    """5-step quintic Newton-Schulz orthogonalization for Muon optimizer."""
+    a, b, c = 3.4445, -4.7750, 2.0315
+    x = g.astype(mx.float32)
+    transposed = x.shape[0] > x.shape[1]
+    if transposed:
+        x = x.T
+    x = x / (mx.sqrt(mx.sum(x * x)) + eps)
+    for _ in range(steps):
+        aa = x @ x.T
+        bb = b * aa + c * (aa @ aa)
+        x = a * x + bb @ x
+    if transposed:
+        x = x.T
+    return x
+
+
+class MuonAdamW:
+    """Hybrid Muon (Newton-Schulz orthogonalized momentum on 2D hidden weights)
+    + AdamW (embeddings, lm_head, 1D/conv/bias parameters)."""
+
+    def __init__(self, learning_rate=1e-3, momentum=0.95, weight_decay=0.01,
+                 adam_lr_scale=0.3, betas=(0.9, 0.95), eps=1e-8, ns_steps=5):
+        require_mlx()
+        self._lr = float(learning_rate)
+        self.momentum = float(momentum)
+        self.weight_decay = float(weight_decay)
+        self.adam_lr_scale = float(adam_lr_scale)
+        self.beta1, self.beta2 = betas
+        self.eps = float(eps)
+        self.ns_steps = int(ns_steps)
+        self.state = {"step": mx.array(0, dtype=mx.float32)}
+
+    @property
+    def learning_rate(self):
+        return self._lr
+
+    @learning_rate.setter
+    def learning_rate(self, value):
+        self._lr = float(value)
+
+    @staticmethod
+    def _is_muon_param(name, param):
+        if param.ndim != 2:
+            return False
+        if name.startswith(("embedding.", "lm_head.", "mtp_proj.")):
+            return False
+        if ".conv_" in name:
+            return False
+        return True
+
+    def update(self, model, gradients):
+        step = float(np.asarray(self.state.get("step", mx.array(0.0)))) + 1.0
+        self.state["step"] = mx.array(step, dtype=mx.float32)
+        params = dict(tree_flatten(model.parameters()))
+        grads = dict(tree_flatten(gradients))
+        updated = []
+        lr = self._lr
+        adam_lr = lr * self.adam_lr_scale
+        bc1 = 1.0 - (self.beta1 ** step)
+        bc2 = 1.0 - (self.beta2 ** step)
+
+        for name, grad in grads.items():
+            if name not in params:
+                continue
+            p = params[name]
+            p_dtype = p.dtype
+            p_f32 = p.astype(mx.float32)
+            g_f32 = grad.astype(mx.float32)
+            st = self.state.setdefault(name, {})
+
+            if self._is_muon_param(name, p):
+                buf = st.get("m")
+                if buf is None:
+                    buf = mx.zeros_like(g_f32)
+                buf = self.momentum * buf + g_f32
+                # Nesterov lookahead before orthogonalization
+                ortho = _newton_schulz5(g_f32 + self.momentum * buf, steps=self.ns_steps)
+                scale = math.sqrt(max(1.0, float(p.shape[0]) / float(p.shape[1])))
+                new_p = p_f32 * (1.0 - lr * self.weight_decay) - (lr * scale) * ortho
+                st["m"] = buf
+            else:
+                m = st.get("m")
+                v = st.get("v")
+                if m is None:
+                    m = mx.zeros_like(g_f32)
+                    v = mx.zeros_like(g_f32)
+                m = self.beta1 * m + (1.0 - self.beta1) * g_f32
+                v = self.beta2 * v + (1.0 - self.beta2) * (g_f32 * g_f32)
+                m_hat = m / bc1
+                v_hat = v / bc2
+                wd = self.weight_decay if p.ndim >= 2 else 0.0
+                new_p = p_f32 * (1.0 - adam_lr * wd) - adam_lr * m_hat / (mx.sqrt(v_hat) + self.eps)
+                st["m"] = m
+                st["v"] = v
+
+            updated.append((name, new_p.astype(p_dtype)))
+        model.update(tree_unflatten(updated))
+
+
 class SCALELinear(_MLXModule):
     """Function-preserving width-expanded linear layer: W and W12=0 frozen, W21/W22 trainable."""
 
@@ -216,19 +498,27 @@ def expand_model_depth(model: "EVRModel", target_layers: int) -> "EVRModel":
 
 
 class EVRModel(_MLXModule):
-    def __init__(self, vocab_size, hidden_size, n_layers=1, n_heads=1, ffn_hidden_size=None):
+    def __init__(self, vocab_size, hidden_size, n_layers=1, n_heads=1, ffn_hidden_size=None,
+                 arch="v2", mtp_weight=0.0):
         require_mlx()
         super().__init__()
         if hidden_size <= 0 or n_layers <= 0 or n_heads <= 0 or hidden_size % n_heads:
             raise ValueError("hidden size must be divisible by positive layer and head counts")
+        if arch not in ("v2", "deltanet"):
+            raise ValueError(f"unsupported arch {arch!r}; expected 'v2' or 'deltanet'")
+        self.arch = arch
         self.hidden_size = hidden_size
         self.n_layers = n_layers
         self.n_heads = n_heads
         self.head_size = hidden_size // n_heads
         self.ffn_hidden_size = ffn_hidden_size if ffn_hidden_size is not None else 4 * hidden_size
         self.embedding = nn.Embedding(vocab_size, hidden_size)
-        self.layers = [EVRLayer(hidden_size, n_heads, self.ffn_hidden_size) for _ in range(n_layers)]
+        if arch == "deltanet":
+            self.layers = [GatedDeltaNetLayer(hidden_size, n_heads, self.ffn_hidden_size) for _ in range(n_layers)]
+        else:
+            self.layers = [EVRLayer(hidden_size, n_heads, self.ffn_hidden_size) for _ in range(n_layers)]
         self.lm_head = nn.Linear(hidden_size, vocab_size)
+        self.mtp_proj = nn.Linear(hidden_size, hidden_size, bias=False) if mtp_weight > 0 else None
 
     def encode_hidden(self, token_ids, tbptt_chunk: int = 0):
         unbatched = token_ids.ndim == 1
@@ -236,6 +526,11 @@ class EVRModel(_MLXModule):
             token_ids = token_ids[None, :]
         batch_size, seq_len = token_ids.shape
         embedded = self.embedding(token_ids)
+        if self.arch == "deltanet":
+            current = embedded
+            for layer in self.layers:
+                current = layer.forward_sequence(current, tbptt_chunk=tbptt_chunk)
+            return current[0] if unbatched else current
         compute_dtype = embedded.dtype
         states = [mx.zeros((batch_size, self.n_heads, self.head_size, self.head_size), dtype=compute_dtype) for _ in self.layers]
         previous = [mx.zeros((batch_size, self.hidden_size), dtype=compute_dtype) for _ in self.layers]
@@ -588,16 +883,25 @@ def train(args):
     base_n_layers = n_layers
     base_n_heads = n_heads
     base_ffn = ffn_hidden_size
+    arch = getattr(args, "arch", "v2")
+    optimizer_name = getattr(args, "optimizer", "adam")
+    mtp_weight = float(getattr(args, "mtp_weight", 0.0))
+    distill_alpha = float(getattr(args, "distill_alpha", 0.0))
+    distill_temp = float(getattr(args, "distill_temp", 2.0))
+    teacher_logits_path = getattr(args, "teacher_logits", None)
     if resume:
         if companion["meta"].is_file():
             prev_meta = json.loads(companion["meta"].read_text(encoding="utf-8"))
             base_hidden_size = int(prev_meta.get("hidden_size", base_hidden_size))
             base_n_layers = int(prev_meta.get("n_layers", base_n_layers))
             base_n_heads = int(prev_meta.get("n_heads", base_n_heads))
+            arch = str(prev_meta.get("arch", arch))
             if base_ffn is None and "ffn_hidden_size" in prev_meta:
                 base_ffn = int(prev_meta["ffn_hidden_size"])
         with np.load(args.weights, allow_pickle=False) as archive:
             loaded_weights = [(name, mx.array(archive[name])) for name in archive.files]
+            if "layers.0.alpha_proj.weight" in archive:
+                arch = "deltanet"
             if base_ffn is None and "layers.0.mlp_gate.weight" in archive:
                 base_ffn = int(archive["layers.0.mlp_gate.weight"].shape[0])
 
@@ -619,9 +923,14 @@ def train(args):
     model = EVRModel(
         tokenizer.vocab_size, base_hidden_size,
         n_layers=base_n_layers, n_heads=base_n_heads, ffn_hidden_size=base_ffn,
+        arch=arch, mtp_weight=mtp_weight,
     )
     if loaded_weights is not None:
-        model.load_weights(loaded_weights, strict=True)
+        has_mtp_in_ckpt = any(k.startswith("mtp_proj.") for k, _ in loaded_weights)
+        if mtp_weight > 0 and not has_mtp_in_ckpt:
+            model.load_weights(loaded_weights, strict=False)
+        else:
+            model.load_weights(loaded_weights, strict=True)
         # Split-norm is part of the trained function: without restoring it, a
         # resumed chunk computes something else with the same weights.
         sizes = prev_meta.get("base_hidden_sizes") or []
@@ -645,17 +954,33 @@ def train(args):
             layer.freeze(recurse=True)
 
     anchors = dict(tree_flatten(model.parameters()))
-    optimizer = optim.Adam(learning_rate=args.learning_rate)
+    if optimizer_name == "muon":
+        optimizer = MuonAdamW(learning_rate=args.learning_rate)
+    else:
+        optimizer = optim.Adam(learning_rate=args.learning_rate)
     if resume and expand_factor <= 1.0 and model.n_layers == base_n_layers:
         load_optimizer_state(
             optimizer, companion["opt"], target_dtype=compute_dtype if dtype_name != "fp32" else None, model=model
         )
 
+    teacher_logits_arr = None
+    if teacher_logits_path and distill_alpha > 0:
+        with np.load(teacher_logits_path, allow_pickle=False) as t_arc:
+            if "logits" in t_arc:
+                teacher_logits_arr = mx.array(t_arc["logits"], dtype=mx.float32)
+
     run_id = getattr(args, "run_id", None) or prev_meta.get("run_id") or uuid.uuid4().hex[:12]
     stage_id = getattr(args, "stage_id", None) or prev_meta.get("stage_id")
     corpus_sha = _file_sha256(args.corpus)
 
-    value_and_grad = nn.value_and_grad(model, lambda current, x, y: loss_for(current, x, y, anchors, args.anchor_strength, tbptt_chunk=tbptt_chunk))
+    value_and_grad = nn.value_and_grad(
+        model,
+        lambda current, x, y, t_logits=None: loss_for(
+            current, x, y, anchors, args.anchor_strength,
+            tbptt_chunk=tbptt_chunk, mtp_weight=mtp_weight,
+            teacher_logits=t_logits, distill_alpha=distill_alpha, distill_temp=distill_temp,
+        ),
+    )
     eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
     if initial_loss is not None:
@@ -683,8 +1008,13 @@ def train(args):
     accum_grads = None
     while (step < target_step) if target_step is not None else (epoch < args.epochs):
         randomizer.shuffle(train_examples)
-        for xs, ys in pack_minibatches(train_examples, batch_size):
-            loss, gradients = value_and_grad(model, xs, ys)
+        for batch_idx, (xs, ys) in enumerate(pack_minibatches(train_examples, batch_size)):
+            t_slice = None
+            if teacher_logits_arr is not None and teacher_logits_arr.shape[0] > batch_idx:
+                t_slice = teacher_logits_arr[batch_idx:batch_idx + xs.shape[0], :xs.shape[1], :]
+                if t_slice.shape[:2] != xs.shape:
+                    t_slice = None
+            loss, gradients = value_and_grad(model, xs, ys, t_slice)
             loss_value = float(np.asarray(loss.astype(mx.float32)))
             if not math.isfinite(loss_value):
                 raise FloatingPointError("training loss became non-finite; no checkpoint was written")
@@ -740,6 +1070,8 @@ def train(args):
                     "step": step,
                     "total_steps": total_steps,
                     "best_val_loss": best_val_loss,
+                    "arch": model.arch,
+                    "optimizer": optimizer_name,
                     "dtype": dtype_name,
                     "vocab_size": tokenizer.vocab_size,
                     "hidden_size": model.hidden_size,
@@ -786,6 +1118,8 @@ def train(args):
         "total_steps": total_steps,
         "best_val_loss": best_val_loss,
         "final_val_loss": final_loss,
+        "arch": model.arch,
+        "optimizer": optimizer_name,
         "dtype": dtype_name,
         "vocab_size": tokenizer.vocab_size,
         "hidden_size": model.hidden_size,
@@ -804,14 +1138,37 @@ def train(args):
     return step
 
 
-def loss_for(model, inputs, targets, anchors, anchor_strength, tbptt_chunk: int = 0):
-    logits = model(inputs, tbptt_chunk=tbptt_chunk).astype(mx.float32)
+def kl_distillation_loss(student_logits, teacher_logits, temperature: float = 2.0):
+    """KL(softmax(teacher/T) || softmax(student/T)) * T^2."""
+    t = max(float(temperature), 1e-3)
+    s_log_probs = nn.log_softmax(student_logits.astype(mx.float32) / t, axis=-1)
+    t_log_probs = nn.log_softmax(teacher_logits.astype(mx.float32) / t, axis=-1)
+    t_probs = mx.exp(t_log_probs)
+    kl = mx.sum(t_probs * (t_log_probs - s_log_probs), axis=-1)
+    return mx.mean(kl) * (t * t)
+
+
+def loss_for(model, inputs, targets, anchors, anchor_strength, tbptt_chunk: int = 0,
+             mtp_weight: float = 0.0, teacher_logits=None, distill_alpha: float = 0.0,
+             distill_temp: float = 2.0):
+    hidden = model.encode_hidden(inputs, tbptt_chunk=tbptt_chunk)
+    logits = model.lm_head(hidden).astype(mx.float32)
     next_token_loss = nn.losses.cross_entropy(logits, targets, reduction="mean")
+    if teacher_logits is not None and distill_alpha > 0.0:
+        kl = kl_distillation_loss(logits, teacher_logits, temperature=distill_temp)
+        total_loss = (1.0 - distill_alpha) * next_token_loss + distill_alpha * kl
+    else:
+        total_loss = next_token_loss
+    if mtp_weight > 0.0 and getattr(model, "mtp_proj", None) is not None and hidden.shape[-2] > 1:
+        mtp_h = rms_norm(hidden[..., :-1, :] + model.mtp_proj(hidden[..., :-1, :]))
+        mtp_logits = model.lm_head(mtp_h).astype(mx.float32)
+        mtp_loss = nn.losses.cross_entropy(mtp_logits, targets[..., 1:], reduction="mean")
+        total_loss = total_loss + mtp_weight * mtp_loss
     if anchor_strength <= 0:
-        return next_token_loss
+        return total_loss
     current = dict(tree_flatten(model.parameters()))
     anchor_loss = sum(mx.sum((current[name].astype(mx.float32) - initial.astype(mx.float32)) ** 2) for name, initial in anchors.items())
-    return next_token_loss + anchor_strength * anchor_loss / len(anchors)
+    return total_loss + anchor_strength * anchor_loss / len(anchors)
 
 
 def evaluate(model, batches):
@@ -826,6 +1183,12 @@ def evaluate(model, batches):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--profile", choices=sorted(MODEL_PROFILES), default=None, help="named architecture preset (27m, 200m, 385m)")
+    parser.add_argument("--arch", choices=("v2", "deltanet"), default="v2", help="layer architecture: v2 (legacy EVR) or deltanet (EVRv3 Gated DeltaNet)")
+    parser.add_argument("--optimizer", choices=("adam", "muon"), default="adam", help="optimizer: adam or muon (Newton-Schulz + AdamW)")
+    parser.add_argument("--mtp-weight", type=float, default=0.0, help="Multi-Token Prediction (t+2) auxiliary loss weight (0 disables)")
+    parser.add_argument("--distill-alpha", type=float, default=0.0, help="KL teacher distillation blend weight in [0, 1]")
+    parser.add_argument("--distill-temp", type=float, default=2.0, help="KL distillation softmax temperature")
+    parser.add_argument("--teacher-logits", type=Path, default=None, help="optional .npz file containing teacher logits array")
     parser.add_argument("--corpus", type=Path, default=Path("evr/corpus.generated.jsonl"))
     parser.add_argument("--tokenizer", type=Path, default=Path("evr/tokenizer.json"))
     parser.add_argument("--weights", type=Path, default=Path("evr/model.npz"))

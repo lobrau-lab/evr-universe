@@ -55,12 +55,32 @@ type providerConfig struct {
 	Providers []ProviderSpec `json:"providers"`
 }
 
-const defaultResidencyBudgetMB = 24576
+const (
+	defaultResidencyBudgetMB = 24576
+	defaultHeavyModelMB      = 10240
+	defaultFailureThreshold  = 2
+	defaultDegradedCooldown  = 30 * time.Second
+)
 
 type residentWorker struct {
 	memoryMB int
 	lastUsed time.Time
 	stop     func() bool
+}
+
+type providerHealth struct {
+	failures      int
+	degradedUntil time.Time
+}
+
+type ResidencySnapshot struct {
+	BudgetMB         int      `json:"budget_mb"`
+	UsedMB           int      `json:"used_mb"`
+	HeavyThresholdMB int      `json:"heavy_threshold_mb"`
+	ActiveWorkers    []string `json:"active_workers"`
+	Evictions        int64    `json:"evictions"`
+	Fallbacks        int64    `json:"fallbacks"`
+	DegradedModels   []string `json:"degraded_models,omitempty"`
 }
 
 type ProviderRegistry struct {
@@ -71,12 +91,27 @@ type ProviderRegistry struct {
 
 	residencyMu       sync.Mutex
 	residencyBudgetMB int
+	heavyThresholdMB  int
+	heavySlot         chan struct{}
 	residents         map[string]*residentWorker
+	evictions         int64
+	fallbacks         int64
+
+	healthMu sync.Mutex
+	health   map[string]*providerHealth
 }
 
 func NewProviderRegistry(defaultID string, defaultBackend BackendEngine) *ProviderRegistry {
-	r := &ProviderRegistry{models: make(map[string]BackendEngine), owners: make(map[string]string), defaultID: defaultID,
-		residencyBudgetMB: defaultResidencyBudgetMB, residents: make(map[string]*residentWorker)}
+	r := &ProviderRegistry{
+		models:            make(map[string]BackendEngine),
+		owners:            make(map[string]string),
+		defaultID:         defaultID,
+		residencyBudgetMB: defaultResidencyBudgetMB,
+		heavyThresholdMB:  defaultHeavyModelMB,
+		heavySlot:         make(chan struct{}, 1),
+		residents:         make(map[string]*residentWorker),
+		health:            make(map[string]*providerHealth),
+	}
 	if defaultBackend != nil {
 		r.Register(defaultID, "builtin", defaultBackend)
 	}
@@ -145,6 +180,191 @@ func (r *ProviderRegistry) SetResidencyBudgetMB(mb int) {
 	r.residencyBudgetMB = mb
 }
 
+// SetHeavyThresholdMB sets the memory threshold (MB) above which models are
+// serialized so two heavy models never load concurrently on unified memory.
+func (r *ProviderRegistry) SetHeavyThresholdMB(mb int) {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	r.heavyThresholdMB = mb
+}
+
+// ModelMemoryMB returns the configured resident memory estimate for a model.
+func (r *ProviderRegistry) ModelMemoryMB(id string) int {
+	backend, ok := r.Get(id)
+	if !ok {
+		return 0
+	}
+	if cb, ok := backend.(*CommandBackend); ok {
+		return cb.memoryMB
+	}
+	return 0
+}
+
+// AcquireMemoryGuard enforces the 32 GB Unified Memory guardrail: any model at
+// or above heavyThresholdMB acquires the single heavy-execution slot so two
+// heavy models never load or generate concurrently.
+func (r *ProviderRegistry) AcquireMemoryGuard(ctx context.Context, id string) (func(), error) {
+	r.residencyMu.Lock()
+	threshold := r.heavyThresholdMB
+	if r.heavySlot == nil {
+		r.heavySlot = make(chan struct{}, 1)
+	}
+	slot := r.heavySlot
+	r.residencyMu.Unlock()
+
+	if threshold <= 0 || r.ModelMemoryMB(id) < threshold {
+		return func() {}, nil
+	}
+	select {
+	case slot <- struct{}{}:
+		return func() { <-slot }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *ProviderRegistry) RecordSuccess(id string) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if r.health == nil {
+		return
+	}
+	if h, ok := r.health[id]; ok {
+		h.failures = 0
+		h.degradedUntil = time.Time{}
+	}
+}
+
+func (r *ProviderRegistry) RecordFailure(id string) {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if r.health == nil {
+		r.health = make(map[string]*providerHealth)
+	}
+	h, ok := r.health[id]
+	if !ok {
+		h = &providerHealth{}
+		r.health[id] = h
+	}
+	h.failures++
+	if h.failures >= defaultFailureThreshold {
+		h.degradedUntil = time.Now().Add(defaultDegradedCooldown)
+	}
+}
+
+func (r *ProviderRegistry) IsHealthy(id string) bool {
+	r.healthMu.Lock()
+	defer r.healthMu.Unlock()
+	if r.health == nil {
+		return true
+	}
+	h, ok := r.health[id]
+	if !ok || h.degradedUntil.IsZero() {
+		return true
+	}
+	return !time.Now().Before(h.degradedUntil)
+}
+
+func (r *ProviderRegistry) RecordFallback() {
+	r.residencyMu.Lock()
+	r.fallbacks++
+	r.residencyMu.Unlock()
+}
+
+// FallbackCandidates returns healthy alternative models when a provider fails,
+// preferring already-resident workers first, then lighter models that fit
+// comfortably in unified memory.
+func (r *ProviderRegistry) FallbackCandidates(excludeID string, needsTools bool) []string {
+	r.mu.RLock()
+	type cand struct {
+		id       string
+		resident bool
+		memoryMB int
+	}
+	models := make(map[string]BackendEngine, len(r.models))
+	for id, b := range r.models {
+		models[id] = b
+	}
+	r.mu.RUnlock()
+
+	r.residencyMu.Lock()
+	residentSet := make(map[string]bool, len(r.residents))
+	for id := range r.residents {
+		residentSet[id] = true
+	}
+	budget := r.residencyBudgetMB
+	r.residencyMu.Unlock()
+
+	var cands []cand
+	for id, b := range models {
+		if id == excludeID || !r.IsHealthy(id) {
+			continue
+		}
+		if needsTools {
+			if _, ok := b.(ToolBackend); !ok {
+				continue
+			}
+		}
+		mem := 0
+		if cb, ok := b.(*CommandBackend); ok {
+			mem = cb.memoryMB
+			if budget > 0 && mem > budget {
+				continue
+			}
+		}
+		cands = append(cands, cand{id: id, resident: residentSet[id], memoryMB: mem})
+	}
+	sort.Slice(cands, func(i, j int) bool {
+		if cands[i].resident != cands[j].resident {
+			return cands[i].resident
+		}
+		// Prefer models with a known positive memory footprint over 0-MB meta/builtin entries,
+		// and among those prefer lighter models for fast recovery.
+		iPos := cands[i].memoryMB > 0
+		jPos := cands[j].memoryMB > 0
+		if iPos != jPos {
+			return iPos
+		}
+		if cands[i].memoryMB != cands[j].memoryMB {
+			return cands[i].memoryMB < cands[j].memoryMB
+		}
+		return strings.ToLower(cands[i].id) < strings.ToLower(cands[j].id)
+	})
+	out := make([]string, 0, len(cands))
+	for _, c := range cands {
+		out = append(out, c.id)
+	}
+	return out
+}
+
+func (r *ProviderRegistry) ResidencyStats() ResidencySnapshot {
+	r.residencyMu.Lock()
+	snap := ResidencySnapshot{
+		BudgetMB:         r.residencyBudgetMB,
+		HeavyThresholdMB: r.heavyThresholdMB,
+		ActiveWorkers:    make([]string, 0, len(r.residents)),
+		Evictions:        r.evictions,
+		Fallbacks:        r.fallbacks,
+	}
+	for id, w := range r.residents {
+		snap.UsedMB += w.memoryMB
+		snap.ActiveWorkers = append(snap.ActiveWorkers, id)
+	}
+	r.residencyMu.Unlock()
+	sort.Strings(snap.ActiveWorkers)
+
+	now := time.Now()
+	r.healthMu.Lock()
+	for id, h := range r.health {
+		if !h.degradedUntil.IsZero() && now.Before(h.degradedUntil) {
+			snap.DegradedModels = append(snap.DegradedModels, id)
+		}
+	}
+	r.healthMu.Unlock()
+	sort.Strings(snap.DegradedModels)
+	return snap
+}
+
 func (r *ProviderRegistry) touchResident(id string) {
 	r.residencyMu.Lock()
 	defer r.residencyMu.Unlock()
@@ -200,7 +420,10 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 		}
 		if c.stop != nil && c.stop() {
 			total -= c.memoryMB
-			r.releaseResident(c.id)
+			r.residencyMu.Lock()
+			r.evictions++
+			delete(r.residents, c.id)
+			r.residencyMu.Unlock()
 		}
 	}
 }
@@ -302,6 +525,13 @@ func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message
 			Text         string `json:"text"`
 			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
+		Usage struct {
+			PromptTokens        int `json:"prompt_tokens"`
+			CompletionTokens    int `json:"completion_tokens"`
+			PromptTokensDetails struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"prompt_tokens_details"`
+		} `json:"usage"`
 	}
 	if err := b.postJSON(ctx, b.chatPath, request, &response); err != nil {
 		return ChatResult{}, err
@@ -314,9 +544,12 @@ func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message
 		content = response.Choices[0].Text
 	}
 	return ChatResult{
-		Content:   content,
-		ToolCalls: response.Choices[0].Message.ToolCalls,
-		Truncated: response.Choices[0].FinishReason == "length",
+		Content:          content,
+		ToolCalls:        response.Choices[0].Message.ToolCalls,
+		PromptTokens:     response.Usage.PromptTokens,
+		CompletionTokens: response.Usage.CompletionTokens,
+		CachedTokens:     response.Usage.PromptTokensDetails.CachedTokens,
+		Truncated:        response.Choices[0].FinishReason == "length",
 	}, nil
 }
 
@@ -461,6 +694,7 @@ type commandResponse struct {
 	Truncated        bool            `json:"truncated,omitempty"`
 	PromptTokens     int             `json:"prompt_tokens,omitempty"`
 	CompletionTokens int             `json:"completion_tokens,omitempty"`
+	CachedTokens     int             `json:"cached_tokens,omitempty"`
 	Embedding        []float32       `json:"embedding,omitempty"`
 	Data             [][]float32     `json:"data,omitempty"`
 	Error            string          `json:"error,omitempty"`
@@ -630,6 +864,7 @@ func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, o
 		ToolCalls:        response.ToolCalls,
 		PromptTokens:     response.PromptTokens,
 		CompletionTokens: response.CompletionTokens,
+		CachedTokens:     response.CachedTokens,
 		Truncated:        response.Truncated,
 	}, err
 }

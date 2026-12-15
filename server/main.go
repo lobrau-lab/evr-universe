@@ -41,6 +41,11 @@ func main() {
 			registry.SetResidencyBudgetMB(mb)
 		}
 	}
+	if heavyMB := os.Getenv("EVR_HEAVY_MODEL_MB"); heavyMB != "" {
+		if mb, err := strconv.Atoi(heavyMB); err == nil && mb > 0 {
+			registry.SetHeavyThresholdMB(mb)
+		}
+	}
 	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
 		if err := LoadProviderConfig(providersPath, registry); err != nil {
 			log.Fatal(err)
