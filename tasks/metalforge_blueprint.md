@@ -37,20 +37,31 @@ Target Baseline to Beat: `evr-qwen` (`Qwen2.5-Coder-7B-Instruct` 4-bit MLX) in e
 
 ## 3. Four-Stage Pipeline (Only After Clearing Phase 1 Gates)
 
-1. **Stage 0 (~9d):** Offline prefill-only top-32 logit scoring (`1.0B` high-density 5-language code + cAST + WRAP tokens via local 4-bit MoE teacher) + `10M–12M` execution-verified multi-turn repair & tool traces.
-2. **Stage 1 (~22d):** Distilled pretraining + 8K cAST-grounded annealing (`~4.1B–5.3B` tokens, Soft-MTP `K=3` + Top-32 KL decaying `0.7 -> 0.2`).
-3. **Stage 2 (~3d):** Verified multi-turn compiler-error repair SFT (`OpenCodeInterpreter` format) + `Semi-OPD` on student failure rollouts.
-4. **Stage 3 (~6d) + Stage 4 (~1.5d):** Entropy-preserving RLVR (`Dr. GRPO + AVSPO + FRACT` selective KL, `MURPHY` multi-turn credit, `Tool-R0` self-play, `Delta_rob < 5%`) strictly after `>= 20–25%` base `pass@1`, followed by `Self-OPD W4A16 QAT` (`~1.47 GB` binary).
+> **Timeline Calibration:** The original 41.5-day estimate assumed 42% HFU of a theoretical 15.4 TFLOPS ceiling across every stage. On measured M5 BF16 silicon (**`11.91 TFLOPS`**) and lower HFU during memory-bound SFT/RLVR/QAT phases, budget **60–75 days** for a full end-to-end run—do not start Stage 0 until the 3-day pilot clears.
+
+1. **Stage 0 (~9–12d):** Offline prefill-only top-32 logit scoring (`1.0B` high-density 5-language code + cAST + WRAP tokens via local 4-bit MoE teacher such as `Qwen3-30B-A3B-4bit`) + `10M–12M` execution-verified multi-turn repair & tool traces.
+2. **Stage 1 (~25–35d):** Distilled pretraining + 8K cAST-grounded annealing (`~4.1B–5.3B` tokens, Soft-MTP `K=3` + Top-32 KL decaying `0.7 -> 0.2`).
+3. **Stage 2 (~4–6d):** Verified multi-turn compiler-error repair SFT (`OpenCodeInterpreter` format) + `Semi-OPD` on student failure rollouts.
+4. **Stage 3 (~8–12d) + Stage 4 (~2–3d):** Entropy-preserving RLVR (`Dr. GRPO + AVSPO` + `FRACT` EMNLP 2026 Findings `2026.findings-emnlp.1720` / `arXiv:2610.11064` mode-collapse mitigation, `MURPHY` multi-turn credit, `Tool-R0` self-play, `Delta_rob < 5%`) strictly after `>= 20–25%` base `pass@1`, followed by `Self-OPD W4A16 QAT` (`~1.47 GB` binary).
 
 ---
 
-## 4. Phase 1 Falsifiable 14-Day Kill-Gate Sequence
+## 4. Measured Phase 1 Baseline & Tightened 3-Day Pilot Gate
 
-| Window | Experiment | Pass Gate | Kill / Pivot Action |
+### Empirical M5 Silicon & `evr-qwen` Baseline (Measured Dec 15, 2026)
+- **Hardware (`applegpu_g17g`, `MLX 0.32.4`, `macOS 27.2.1`):** `24.96 GiB` working-set limit (`18.72 GiB` max buffer), native `mlx.optimizers.Muon` + `MultiOptimizer` available; measured `4096×4096` GEMM peak = **`11.91 TFLOPS` BF16** / **`13.20 TFLOPS` FP16** / `8.54 TFLOPS` FP32.
+- **`evr-qwen` (`Qwen2.5-Coder-7B-Instruct` 4-bit MLX, `models/evals/eval_baseline_evr_qwen.json`):** **`20.83s`** on `2048-in / 512-out` (`24.6 tok/s`); strict JSON tool calling **`5/5`** syntax & semantic; 5-language `pass@1`: Go `2/2`, C++ `2/2`, Bash `2/2`, Python `0/2` (real 1-shot edge-case bugs), Swift pending `/usr/bin/swiftc` re-run.
+- **Initial `150m-pilot` Throughput Gate (`B=4, L=1024`, Fused Chunked CE + Soft-MTP):**
+  - `100% GQA (hd=128)`: **`4,924 tok/s`** (`0.83 s/step`, **`3.74 TFLOPS`**, **`5.36 GiB`** peak).
+  - `75/25 Hybrid GDN+GQA` (MLX autograd): `3,514 tok/s` (`1.17 s/step`, `3.02 TFLOPS`, `6.53 GiB`) — **`1.40×` slower than GQA**, tripping the `<= 1.35×` kill gate. **Active pivot:** adopt **`100% GQA (hd=128) + SWA + N-gram PLE`** unless a custom Metal GDN VJP beats `1.35×` later.
+  - `75/25 Hybrid + 500M PLE` (dense AdamW): `2,405 tok/s` (`1.70 s/step`, `11.08 GiB`) — dense sweep added `+0.53s` / `+4.55 GiB`; fix via **touched-row Sparse Adagrad + native `Muon` + `mx.compile`**.
+
+### Tightened 3-Day / 100M-Token Pilot Gate (Replaces 14-Day / 1.5B-Token Gate)
+
+| Step | Experiment | Pass Gate | Kill / Pivot Action |
 | --- | --- | --- | --- |
-| **Days 1–3** | Blind baseline + thermal floor on `evr-qwen` (4-bit MLX) across strict JSON tool calls, AST repo repair, and 5-language systems tasks, plus sustained M5 BF16 thermal check. | Reproducible equal-wall-clock (`~22s/task`) scoreboard saved in `models/evals/` + measured sustained M5 BF16 TFLOPS floor. | Recalibrate 30-day token budget to actual fanless sustained throughput, not peak burst. |
-| **Days 4–7** | Kernel & HFU unlock (`150M` pilot): fused chunked CE+KL loss (no `[B, L, V]` FP32 logits) + custom Metal chunk-wise GDN VJP vs. stock MLX fused GQA SDPA. | `>= 38%` HFU (`>= 5.85` raw TFLOPS; `>= 5,500 tok/s` at `150M`) and GDN VJP `<= 1.35x` stock GQA step time. | If GDN VJP misses `<= 1.35x`, drop DeltaNet and pivot immediately to `100% GQA (hd=128) + SWA + 2B N-gram PLE`. |
-| **Days 8–14** | PLE + distillation ablation (`150M` Dense vs. `150M + 500M PLE + Top-32 KL` on `1.5B` tokens or scaled pilot). | PLE + distill beats Dense by `>= 0.08` val loss (`>= 0.04` for PLE alone) with zero NaN/OOM under `26.75 GB`. | If PLE misses `>= 0.04` at matched wall time, drop PLE and pivot to fine-grained sparse MoE (`HobbyLM` style). |
+| **Step 1 (Today)** | Complete `/usr/bin/swiftc` baseline on `evr-qwen` + wire **touched-row Sparse Adagrad + `Muon` + `mx.compile`** on `100% GQA (hd=128) + 500M PLE`. | `100% GQA + 500M PLE` hits **`>= 5,500 tok/s`** (`>= 38%` of `11.91 TFLOPS` = `>= 4.5 TFLOPS` raw) under **`< 8 GiB`** peak RAM. | Profile remaining memory/compile bottlenecks before running any multi-hour training. |
+| **Step 2 (Days 1–3, ~24h/arm)** | 3-arm **100M-token** ablation at `150M` active (`Dense GQA` vs. `GQA + 500M PLE` vs. `GQA + 500M PLE + Top-32 KL`). | `GQA + PLE` beats `Dense GQA` by **`>= 0.04 nats`** val loss at **matched wall-clock** with zero NaN/OOM, and `Top-32 KL` adds clean measurable gain. | If PLE misses `>= 0.04 nats` at 100M tokens, drop PLE immediately and pivot to fine-grained sparse MoE (`HobbyLM` style) without spending weeks of compute. |
 
 ---
 
