@@ -11,14 +11,27 @@ language fluency before instruction/abstention SFT and strict tool-use alignment
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
+import re
+import subprocess
+import urllib.request
 from pathlib import Path
-from typing import Dict, List, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 from evr.corpus import is_english_only_text, is_safe_text
 from evr.specialists import format_evr_record
 
 DEFAULT_BASE_DIR = Path("/Users/tk/projects/models/corpora/base_1_0")
+
+_META_QUARANTINE_RE = re.compile(
+    r"(?:Both repos are now committed|Push `evr-universe`|WORK ORDER: Project EVR|"
+    r"Google Antigravity Handoff|EVR-Nova-Claw \d+|test_omlx_backend\.py:|"
+    r"Stage 2–5 EVR weights|git push origin main|Decoupled Guardian|Nova-Claw Handoff|"
+    r"Prose before the code block is forbidden|send_osc|Emit OSC)",
+    re.IGNORECASE,
+)
 
 # Stage 2 SFT: Everyday conversation + why/how discernment + abstention on missing context.
 STAGE2_SFT_SEEDS: List[Tuple[str, str]] = [
@@ -133,11 +146,241 @@ def build_base_stages(out_dir: Path = DEFAULT_BASE_DIR) -> Dict[str, Any]:
     return summary
 
 
+def _eval_prompt_sets() -> List[Tuple[str, set]]:
+    from evr import eval_base
+
+    out = []
+    for _id, _gate, prompt, *_rest in eval_base.CASES:
+        norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", prompt.lower())).strip()
+        out.append((norm, set(norm.split())))
+    return out
+
+
+def _overlaps_eval(text: str, eval_sets: List[Tuple[str, set]]) -> bool:
+    norm = re.sub(r"\s+", " ", re.sub(r"[^a-z0-9 ]+", " ", text.lower())).strip()
+    toks = set(norm.split())
+    for e_norm, e_toks in eval_sets:
+        if e_norm and e_norm in norm:
+            return True
+        union = toks | e_toks
+        if union and (len(toks & e_toks) / len(union)) >= 0.65:
+            return True
+    return False
+
+
+def _fetch_hf_range(url: str, max_bytes: int, timeout: float = 120.0) -> bytes:
+    headers = {"User-Agent": "evr-universe/1.0"}
+    if max_bytes > 0:
+        headers["Range"] = f"bytes=0-{max_bytes - 1}"
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return resp.read(max_bytes if max_bytes > 0 else None)
+
+
+def _iter_tinystories(max_bytes: int = 38 << 20) -> Iterable[str]:
+    url = "https://huggingface.co/datasets/roneneldan/TinyStories/resolve/main/TinyStoriesV2-GPT4-train.txt"
+    raw = _fetch_hf_range(url, max_bytes=max_bytes).decode("utf-8", errors="ignore")
+    parts = raw.split("<|endoftext|>")
+    # Drop final potentially truncated story from the range boundary.
+    for story in parts[:-1]:
+        cleaned = story.strip()
+        if len(cleaned) >= 120:
+            yield cleaned
+
+
+def _fetch_alpaca_cleaned() -> List[Dict[str, str]]:
+    url = "https://huggingface.co/datasets/yahma/alpaca-cleaned/resolve/main/alpaca_data_cleaned.json"
+    raw = _fetch_hf_range(url, max_bytes=0).decode("utf-8", errors="ignore")
+    data = json.loads(raw)
+    return data if isinstance(data, list) else []
+
+
+def _iter_macos_manpages(max_bytes: int = 8 << 20) -> Iterable[str]:
+    total = 0
+    for section in ("man1", "man8"):
+        man_dir = Path("/usr/share/man") / section
+        if not man_dir.is_dir():
+            continue
+        for page in sorted(man_dir.iterdir()):
+            if total >= max_bytes or not page.is_file():
+                break
+            try:
+                proc = subprocess.run(
+                    ["mandoc", "-T", "ascii", str(page)],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if proc.returncode != 0 or not proc.stdout:
+                    continue
+                cleaned = re.sub(r".\x08", "", proc.stdout)
+                cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+                if len(cleaned) < 200:
+                    continue
+                for start in range(0, min(len(cleaned), 12000), 3000):
+                    chunk = cleaned[start : start + 3000].strip()
+                    if len(chunk) >= 150:
+                        total += len(chunk.encode("utf-8"))
+                        yield f"macOS Manual ({page.name}):\n{chunk}"
+            except Exception:
+                continue
+
+
+def _iter_local_code(max_bytes: int = 12 << 20) -> Iterable[str]:
+    total = 0
+    roots = [
+        Path("/opt/homebrew/Cellar/python@3.15"),
+        Path("/opt/homebrew/Cellar/go"),
+        Path("/Users/tk/projects/evr-universe/evr"),
+        Path("/Users/tk/projects/evr-universe/server"),
+        Path("/Users/tk/projects/Nova-Claw/core"),
+        Path("/Users/tk/projects/Nova-Claw/skills"),
+    ]
+    for root in roots:
+        if not root.is_dir() or total >= max_bytes:
+            continue
+        for ext in ("*.py", "*.go"):
+            for fp in sorted(root.rglob(ext)):
+                if total >= max_bytes:
+                    break
+                if any(p in fp.parts for p in ("test", "tests", "__pycache__", "site-packages", "venv", "testdata")):
+                    continue
+                try:
+                    if fp.stat().st_size > 120_000:
+                        continue
+                    text = fp.read_text(encoding="utf-8", errors="ignore").strip()
+                except OSError:
+                    continue
+                if len(text) < 200:
+                    continue
+                for start in range(0, min(len(text), 9000), 3000):
+                    chunk = text[start : start + 3000].strip()
+                    if len(chunk) >= 150:
+                        total += len(chunk.encode("utf-8"))
+                        yield chunk
+
+
+def build_base_385m_corpora(
+    out_dir: Path = DEFAULT_BASE_DIR,
+    *,
+    tinystories_mb: int = 38,
+    manpages_mb: int = 8,
+    code_mb: int = 12,
+    sft_alpaca_count: int = 4000,
+) -> Dict[str, Any]:
+    """Assemble deduplicated Stage 1 (~20M+ tokens) and Stage 2 SFT corpora for evr-v3-385m-base."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    eval_sets = _eval_prompt_sets()
+
+    stage1_path = out_dir / "stage1_pretrain.jsonl"
+    stage2_path = out_dir / "stage2_sft.jsonl"
+
+    seen_hashes: set[str] = set()
+    stage1_counts: Dict[str, int] = {"tinystories": 0, "alpaca_prose": 0, "manpages": 0, "code": 0}
+    stage1_bytes = 0
+
+    def _accept(text: str) -> Optional[str]:
+        t = text.strip()
+        if len(t) < 80 or len(t.encode("utf-8")) > 48_000:
+            return None
+        if _META_QUARANTINE_RE.search(t):
+            return None
+        if not is_safe_text(t) or not is_english_only_text(t):
+            return None
+        if _overlaps_eval(t, eval_sets):
+            return None
+        h = hashlib.sha256(t.encode("utf-8")).hexdigest()
+        if h in seen_hashes:
+            return None
+        seen_hashes.add(h)
+        return t
+
+    alpaca_rows = _fetch_alpaca_cleaned()
+    # Reserve first `sft_alpaca_count` clean short/medium rows for Stage 2 SFT,
+    # and put the remaining ~47K alpaca rows into Stage 1 pretrain (zero Stage 1 <-> Stage 2 leakage!).
+    stage2_pairs: List[Tuple[str, str]] = list(STAGE2_SFT_SEEDS)
+    stage1_alpaca_docs: List[str] = []
+    sft_added = 0
+    for row in alpaca_rows:
+        inst = str(row.get("instruction", "")).strip()
+        inp = str(row.get("input", "")).strip()
+        out = str(row.get("output", "")).strip()
+        if not inst or not out:
+            continue
+        prompt = f"{inst}\n\n{inp}" if inp else inst
+        if _overlaps_eval(prompt, eval_sets) or _META_QUARANTINE_RE.search(prompt + "\n" + out):
+            continue
+        if not is_safe_text(prompt + "\n" + out) or not is_english_only_text(prompt + "\n" + out):
+            continue
+        if sft_added < sft_alpaca_count and 40 <= len(out) <= 2400:
+            stage2_pairs.append((prompt, out))
+            sft_added += 1
+        else:
+            stage1_alpaca_docs.append(f"Question: {prompt}\n\nAnswer: {out}")
+
+    with stage1_path.open("w", encoding="utf-8") as fh:
+        def _write_s1(source_name: str, text: str) -> None:
+            nonlocal stage1_bytes
+            clean = _accept(text)
+            if clean is None:
+                return
+            line = json.dumps({"text": clean, "source": source_name}, ensure_ascii=False) + "\n"
+            fh.write(line)
+            stage1_counts[source_name] += 1
+            stage1_bytes += len(clean.encode("utf-8"))
+
+        for story in _iter_tinystories(max_bytes=tinystories_mb << 20):
+            _write_s1("tinystories", story)
+        for doc in stage1_alpaca_docs:
+            _write_s1("alpaca_prose", doc)
+        for page in _iter_macos_manpages(max_bytes=manpages_mb << 20):
+            _write_s1("manpages", page)
+        for code_chunk in _iter_local_code(max_bytes=code_mb << 20):
+            _write_s1("code", code_chunk)
+
+    s2_seen: set[str] = set()
+    s2_written = 0
+    s2_bytes = 0
+    with stage2_path.open("w", encoding="utf-8") as fh:
+        for q, a in stage2_pairs:
+            txt = format_evr_record(q, a)
+            h = hashlib.sha256(txt.encode("utf-8")).hexdigest()
+            if h in s2_seen or not is_safe_text(txt) or not is_english_only_text(txt):
+                continue
+            s2_seen.add(h)
+            fh.write(json.dumps({"text": txt, "stage": "stage2_sft"}, ensure_ascii=False) + "\n")
+            s2_written += 1
+            s2_bytes += len(txt.encode("utf-8"))
+
+    # Also refresh stage3_tools_os seeds
+    build_base_stages(out_dir)
+
+    est_s1_tokens = stage1_bytes // 4
+    return {
+        "stage1_pretrain": {
+            "file": str(stage1_path),
+            "records": sum(stage1_counts.values()),
+            "by_source": stage1_counts,
+            "text_mb": round(stage1_bytes / (1024 * 1024), 2),
+            "est_tokens": est_s1_tokens,
+            "steps_at_8192_tok": round(est_s1_tokens / 8192, 1),
+        },
+        "stage2_sft": {
+            "file": str(stage2_path),
+            "records": s2_written,
+            "text_mb": round(s2_bytes / (1024 * 1024), 2),
+            "est_tokens": s2_bytes // 4,
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", type=Path, default=DEFAULT_BASE_DIR)
+    parser.add_argument("--full-385m", action="store_true", help="Assemble full Stage 1 (~20M+ tok) + Stage 2 SFT corpora")
     args = parser.parse_args()
-    print(json.dumps(build_base_stages(args.out_dir), indent=2))
+    if args.full_385m:
+        print(json.dumps(build_base_385m_corpora(args.out_dir), indent=2))
+    else:
+        print(json.dumps(build_base_stages(args.out_dir), indent=2))
     return 0
 
 
