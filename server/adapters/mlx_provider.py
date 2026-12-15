@@ -54,6 +54,7 @@ def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
         "\n\nAvailable tools (use strictly when needed):\n"
         f"{json.dumps(tools, separators=(',', ':'), sort_keys=True, ensure_ascii=False)}\n"
         'To call a tool, respond with ONLY a JSON object: {"tool":"<name>","arguments":{<args>}}\n'
+        "When you do NOT need a tool (or after receiving tool results), reply directly in natural plain text — never wrap normal replies in JSON.\n"
     )
     if formatted and formatted[0].get("role") == "system":
         formatted[0]["content"] = str(formatted[0].get("content", "")) + tool_instruction
