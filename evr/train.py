@@ -663,6 +663,21 @@ def make_batches(texts, tokenizer, block_size):
     return batches
 
 
+def split_documents(texts, val_split, seed):
+    """Split source documents deterministically by content hash so no document spans train and val."""
+    if val_split <= 0 or len(texts) < 2:
+        return list(texts), list(texts)
+    keyed = sorted(
+        range(len(texts)),
+        key=lambda i: hashlib.sha256(f"{seed}:{texts[i]}".encode("utf-8")).hexdigest(),
+    )
+    val_count = max(1, min(len(texts) - 1, int(round(len(texts) * val_split))))
+    val_set = set(keyed[:val_count])
+    train_texts = [t for i, t in enumerate(texts) if i not in val_set]
+    val_texts = [t for i, t in enumerate(texts) if i in val_set]
+    return train_texts, val_texts
+
+
 def split_train_val(batches, val_split, seed):
     if val_split <= 0 or len(batches) < 2:
         return list(batches), list(batches)
@@ -915,8 +930,9 @@ def train(args):
     if est_bytes > int(memory_budget_gb * (1 << 30)):
         raise ValueError(f"estimated memory ({est_bytes / (1 << 30):.2f} GiB) exceeds the {memory_budget_gb:.1f} GiB training budget")
 
-    all_batches = make_batches(texts, tokenizer, args.block_size)
-    train_examples, val_examples = split_train_val(all_batches, val_split, args.seed)
+    train_texts, val_texts = split_documents(texts, val_split, args.seed)
+    train_examples = make_batches(train_texts, tokenizer, args.block_size)
+    val_examples = make_batches(val_texts, tokenizer, args.block_size)
     mx.random.seed(args.seed)
     randomizer = random.Random(args.seed)
 
@@ -981,7 +997,8 @@ def train(args):
             teacher_logits=t_logits, distill_alpha=distill_alpha, distill_temp=distill_temp,
         ),
     )
-    eval_batches = pack_minibatches(val_examples[:min(args.eval_batches * batch_size, len(val_examples))], batch_size)
+    val_limit = len(val_examples) if args.eval_batches <= 0 else min(args.eval_batches * batch_size, len(val_examples))
+    eval_batches = pack_minibatches(val_examples[:val_limit], batch_size)
     initial_loss = evaluate(model, eval_batches) if resume else None
     if initial_loss is not None:
         print(f"initial evaluation loss={initial_loss:.4f} perplexity={math.exp(min(initial_loss, 20)):.2f}")
@@ -1207,7 +1224,7 @@ def main():
     parser.add_argument("--max-steps", type=int, default=400)
     parser.add_argument("--warmup-steps", type=int, default=None)
     parser.add_argument("--val-split", type=float, default=0.1)
-    parser.add_argument("--eval-batches", type=int, default=4)
+    parser.add_argument("--eval-batches", type=int, default=0, help="0 evaluates full validation set")
     parser.add_argument("--save-every", type=int, default=50)
     parser.add_argument("--keep-checkpoints", type=int, default=3)
     parser.add_argument("--learning-rate", type=float, default=1e-4)
@@ -1230,7 +1247,7 @@ def main():
     if (not 262 <= args.vocab_size <= 1 << 20 or not 1 <= args.hidden_size <= 4096 or
             not 1 <= args.n_layers <= 48 or not 1 <= args.n_heads <= args.hidden_size or
             args.hidden_size % args.n_heads or args.block_size <= 0 or args.epochs <= 0 or
-            args.eval_batches <= 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
+            args.eval_batches < 0 or args.max_steps < 0 or not 1 <= args.batch_size <= 64):
         parser.error("hidden size, block size, epochs, and eval batches must be positive; max steps cannot be negative")
     if not all(math.isfinite(value) for value in (args.anchor_strength, args.learning_rate, args.max_grad_norm, args.max_loss_increase, args.val_split, args.memory_budget_gb)):
         parser.error("training rates must be finite")

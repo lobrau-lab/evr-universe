@@ -37,7 +37,7 @@ SPECIALISTS: Dict[str, Dict[str, Any]] = {
         "name": "evr-v3-200m-code-sys",
         "description": "Python, Go, Zsh/Bash, C, C++, HTML, and Nova-Claw JSON tool-calling.",
         "obsidian_categories": ("Coding & Engineering",),
-        "default_teacher": "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+        "default_teacher": "google/gemma-4-26b-a4b-it",
         "system_prompt": (
             "You are a concise expert systems & coding textbook author for an English-only local model. "
             "Write a clean, accurate, idiomatic training example (no fluff, no hidden thoughts). "
@@ -64,7 +64,7 @@ SPECIALISTS: Dict[str, Dict[str, Any]] = {
         "name": "evr-v3-200m-code-apple-vr",
         "description": "Swift, C#, Udon / UdonSharp (VRChat), Metal shaders, and Apple Silicon.",
         "obsidian_categories": ("Coding & Engineering",),
-        "default_teacher": "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+        "default_teacher": "google/gemma-4-26b-a4b-it",
         "system_prompt": (
             "You are a concise expert Apple Silicon & VRChat/Unity textbook author for an English-only local model. "
             "Write a clean, accurate, idiomatic training example (no fluff). "
@@ -88,7 +88,7 @@ SPECIALISTS: Dict[str, Dict[str, Any]] = {
         "name": "evr-v3-200m-creative-music",
         "description": "Creative writing, storytelling, thesaurus/dictionary precision, and music theory.",
         "obsidian_categories": ("Creative Writing & Stories", "Music & Audio"),
-        "default_teacher": "zecanard/gemma-4-E4B-it-ultra-uncensored-heretic-MLX-4bit-mixed_4_6",
+        "default_teacher": "google/gemma-4-e4b-it",
         "system_prompt": (
             "You are a master creative writer, lexicographer, and music theorist creating clean English training pairs. "
             "Be vivid, precise, and original—never cliché. "
@@ -112,7 +112,7 @@ SPECIALISTS: Dict[str, Dict[str, Any]] = {
         "name": "evr-v3-200m-chat-culture",
         "description": "Everyday conversation, Urban Dictionary/internet slang, pop culture, politics, and conspiracy literacy.",
         "obsidian_categories": ("Culture, Politics & Ideas", "Personal & Reference"),
-        "default_teacher": "lmstudio-community/gemma-4-E4B-it-MLX-4bit",
+        "default_teacher": "gpt-oss:20b",
         "system_prompt": (
             "You are a sharp, grounded conversationalist and cultural analyst writing clean English training pairs. "
             "Be direct, nuanced, and culturally fluent across everyday speech, internet slang, pop culture, "
@@ -453,9 +453,22 @@ def train_specialist(
     if base_weights and base_weights.is_file() and base_tokenizer and base_tokenizer.is_file() and not weights_path.is_file():
         shutil.copy2(base_weights, weights_path)
         shutil.copy2(base_tokenizer, tok_path)
+        # Never copy parent best_val_loss or step verbatim into a child specialist run.
         base_meta = base_weights.with_suffix(".meta.json")
         if base_meta.is_file():
-            shutil.copy2(base_meta, weights_path.with_suffix(".meta.json"))
+            parent = json.loads(base_meta.read_text(encoding="utf-8"))
+            child_meta = {
+                "step": 0,
+                "arch": parent.get("arch", "deltanet"),
+                "dtype": parent.get("dtype", "bf16"),
+                "vocab_size": parent.get("vocab_size"),
+                "hidden_size": parent.get("hidden_size"),
+                "n_layers": parent.get("n_layers"),
+                "n_heads": parent.get("n_heads"),
+                "ffn_hidden_size": parent.get("ffn_hidden_size"),
+                "parent_checkpoint": str(base_weights),
+            }
+            weights_path.with_suffix(".meta.json").write_text(json.dumps(child_meta, indent=2), encoding="utf-8")
         resume = True
     elif weights_path.is_file() and tok_path.is_file():
         resume = True
