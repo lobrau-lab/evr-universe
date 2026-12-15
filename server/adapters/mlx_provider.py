@@ -106,6 +106,8 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
             if isinstance(obj, dict):
                 name = obj.get("tool") or obj.get("name")
                 args = obj.get("arguments")
+                if args is None and "tool" in obj:
+                    args = {}
                 if isinstance(name, str) and isinstance(args, dict):
                     tool_calls.append({
                         "id": f"call_{len(tool_calls) + 1}",
