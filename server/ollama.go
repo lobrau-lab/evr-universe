@@ -457,6 +457,10 @@ func ollamaToOpenAIToolCalls(calls []ollamaToolCall) json.RawMessage {
 func ollamaModelMeta(modelID string) (family, paramSize, quant string) {
 	low := strings.ToLower(modelID)
 	switch {
+	case strings.Contains(low, "evr-luni") || strings.Contains(low, "evrluni"):
+		return "qwen3", "9B", "Q4_K_M"
+	case strings.Contains(low, "evrqwenheretic") || strings.Contains(low, "evrqwenheritic"):
+		return "qwen3", "27B", "Q4_K_M"
 	case strings.Contains(low, "evr-qwen:3.5") || strings.Contains(low, "qwen3.5"):
 		return "qwen3", "9B", "Q8_0"
 	case strings.Contains(low, "evr-qwen:3-coder") || strings.Contains(low, "qwen3-coder"):
@@ -486,7 +490,7 @@ func ollamaModelMeta(modelID string) (family, paramSize, quant string) {
 func ollamaContextLength(modelID string) int {
 	low := strings.ToLower(modelID)
 	switch {
-	case strings.Contains(low, "evr-qwen:3.5") || strings.Contains(low, "evr-qwen:3-coder") || strings.Contains(low, "qwen3.5") || strings.Contains(low, "qwen3-coder"):
+	case strings.Contains(low, "evr-luni") || strings.Contains(low, "evrluni") || strings.Contains(low, "evrqwenheretic") || strings.Contains(low, "evrqwenheritic") || strings.Contains(low, "evr-qwen:3.5") || strings.Contains(low, "evr-qwen:3-coder") || strings.Contains(low, "qwen3.5") || strings.Contains(low, "qwen3-coder"):
 		return 262144
 	case strings.Contains(low, "evr-v3-200m"):
 		return 4096
