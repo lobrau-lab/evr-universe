@@ -678,9 +678,38 @@ func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
 		persistent: spec.Persistent, memoryMB: spec.MemoryMB, specID: spec.ID}, nil
 }
 
+type sessionCtxKey struct{}
+
+func withSessionID(ctx context.Context, sessionID string) context.Context {
+	if strings.TrimSpace(sessionID) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, sessionCtxKey{}, strings.TrimSpace(sessionID))
+}
+
+func sessionIDFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	if v, ok := ctx.Value(sessionCtxKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+func requestSessionScope(req *http.Request) string {
+	for _, hdr := range []string{"X-StarNet-Agent", "X-EVR-Session"} {
+		if v := strings.TrimSpace(req.Header.Get(hdr)); v != "" {
+			return v
+		}
+	}
+	return "default"
+}
+
 type commandRequest struct {
 	Operation   string          `json:"operation"`
 	Model       string          `json:"model,omitempty"`
+	SessionID   string          `json:"session_id,omitempty"`
 	Messages    []Message       `json:"messages,omitempty"`
 	Inputs      []string        `json:"inputs,omitempty"`
 	Tools       json.RawMessage `json:"tools,omitempty"`
@@ -853,7 +882,13 @@ func (b *CommandBackend) Generate(ctx context.Context, messages []Message) (stri
 }
 
 func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage) (ChatResult, error) {
-	req := commandRequest{Operation: "chat", Messages: messages, Tools: tools, MaxTokens: opts.MaxTokens}
+	req := commandRequest{
+		Operation: "chat",
+		SessionID: sessionIDFromContext(ctx),
+		Messages:  messages,
+		Tools:     tools,
+		MaxTokens: opts.MaxTokens,
+	}
 	if opts.Temperature >= 0 {
 		temp := opts.Temperature
 		req.Temperature = &temp

@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+from collections import OrderedDict
 from dataclasses import dataclass, field
+import hashlib
 import html
 import json
 import os
@@ -13,13 +15,19 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
+class _KVSlot:
+    cache: Any = None
+    tokens: List[int] = field(default_factory=list)
+
+
+@dataclass
 class _LoadedModel:
     kind: str
     model: Any
     tok: Any
     vlm_cache_state: Any = None
-    lm_cache: Any = None
-    lm_cached_tokens: List[int] = field(default_factory=list)
+    lm_slots: "OrderedDict[str, _KVSlot]" = field(default_factory=OrderedDict)
+    vlm_slots: "OrderedDict[str, Any]" = field(default_factory=OrderedDict)
 
 
 @dataclass
@@ -35,7 +43,28 @@ def _prompt_cache_enabled() -> bool:
     return v not in ("0", "false", "no", "off")
 
 
-def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+def _kv_slot_limit() -> int:
+    try:
+        return max(1, int(os.environ.get("EVR_MLX_KV_SLOTS", "4")))
+    except ValueError:
+        return 4
+
+
+def _slot_key(session_id: Optional[str], messages: List[Dict[str, Any]]) -> str:
+    sid = (session_id or "").strip()
+    if sid and sid != "default":
+        return "sid:" + sid
+    sys_prefix = ""
+    for m in messages:
+        if isinstance(m, dict) and m.get("role") == "system":
+            sys_prefix = str(m.get("content") or "")[:4096]
+            break
+    if not sys_prefix:
+        return "default"
+    return "sys:" + hashlib.sha256(sys_prefix.encode("utf-8")).hexdigest()[:16]
+
+
+def _normalize_messages(messages: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     formatted = []
     for m in messages:
         if not isinstance(m, dict):
@@ -46,6 +75,11 @@ def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
         if item.get("tool_calls") and not item["content"]:
             item["content"] = json.dumps({"tool_calls": item["tool_calls"]}, sort_keys=True, ensure_ascii=False)
         formatted.append(item)
+    return formatted
+
+
+def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]]) -> List[Dict[str, Any]]:
+    formatted = _normalize_messages(messages)
     if not tools:
         return formatted
     # sort_keys=True keeps serialized tool schemas byte-identical across turns
@@ -63,8 +97,18 @@ def _inject_tools(messages: List[Dict[str, Any]], tools: Optional[List[Dict[str,
     return formatted
 
 
-def _format_prompt(tokenizer: Any, messages: List[Dict[str, Any]]) -> str:
+def _format_prompt(tokenizer: Any, messages: List[Dict[str, Any]], tools: Optional[List[Dict[str, Any]]] = None) -> str:
     if hasattr(tokenizer, "apply_chat_template"):
+        if tools:
+            # Prefer native chat template tool schemas (Qwen3 / Qwen3.5 / Qwen2.5).
+            for extra in ({"tools": tools, "enable_thinking": False}, {"tools": tools}):
+                try:
+                    return tokenizer.apply_chat_template(
+                        messages, tokenize=False, add_generation_prompt=True, **extra
+                    )
+                except Exception:
+                    continue
+            messages = _inject_tools(messages, tools)
         try:
             return tokenizer.apply_chat_template(
                 messages, tokenize=False, add_generation_prompt=True, enable_thinking=False
@@ -78,6 +122,8 @@ def _format_prompt(tokenizer: Any, messages: List[Dict[str, Any]]) -> str:
                 pass
         except Exception:
             pass
+    elif tools:
+        messages = _inject_tools(messages, tools)
     lines = [f"{str(m.get('role', 'user')).upper()}: {m.get('content', '')}" for m in messages]
     lines.append("ASSISTANT:")
     return "\n".join(lines)
@@ -105,16 +151,35 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
         try:
             obj, end_idx = decoder.raw_decode(text, brace)
             if isinstance(obj, dict):
-                name = obj.get("tool") or obj.get("name")
-                args = obj.get("arguments")
-                if args is None and "tool" in obj:
-                    args = {}
-                if isinstance(name, str) and isinstance(args, dict):
-                    tool_calls.append({
-                        "id": f"call_{len(tool_calls) + 1}",
-                        "type": "function",
-                        "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
-                    })
+                if isinstance(obj.get("tool_calls"), list):
+                    for entry in obj["tool_calls"]:
+                        if not isinstance(entry, dict):
+                            continue
+                        fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+                        fname = fn.get("name") or fn.get("tool")
+                        fargs = fn.get("arguments", {})
+                        if isinstance(fargs, str):
+                            try:
+                                fargs = json.loads(fargs)
+                            except Exception:
+                                continue
+                        if isinstance(fname, str) and isinstance(fargs, dict):
+                            tool_calls.append({
+                                "id": f"call_{len(tool_calls) + 1}",
+                                "type": "function",
+                                "function": {"name": fname, "arguments": json.dumps(fargs, ensure_ascii=False)},
+                            })
+                else:
+                    name = obj.get("tool") or obj.get("name")
+                    args = obj.get("arguments")
+                    if args is None and "tool" in obj:
+                        args = {}
+                    if isinstance(name, str) and isinstance(args, dict):
+                        tool_calls.append({
+                            "id": f"call_{len(tool_calls) + 1}",
+                            "type": "function",
+                            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                        })
             idx = end_idx
         except Exception:
             idx = brace + 1
@@ -169,14 +234,19 @@ def _new_vlm_cache_state() -> Any:
         return None
 
 
-def _load_model(model_path: str) -> _LoadedModel:
-    """Load an MLX model once and attach a persistent KV prompt cache."""
+def _is_vlm_model_dir(model_path: str) -> bool:
+    cfg_path = os.path.join(model_path, "config.json")
     try:
-        from mlx_lm import load
-
-        model, tokenizer = load(model_path)
-        return _LoadedModel(kind="lm", model=model, tok=tokenizer)
+        with open(cfg_path, "r", encoding="utf-8") as fh:
+            cfg = json.load(fh)
+        return isinstance(cfg, dict) and ("vision_config" in cfg or "vision_tower" in cfg)
     except Exception:
+        return False
+
+
+def _load_model(model_path: str) -> _LoadedModel:
+    """Load an MLX model once using only mlx_lm OR mlx_vlm (never both in one process)."""
+    if _is_vlm_model_dir(model_path):
         from mlx_vlm import load
 
         model, processor = load(model_path)
@@ -186,6 +256,10 @@ def _load_model(model_path: str) -> _LoadedModel:
             tok=processor,
             vlm_cache_state=_new_vlm_cache_state(),
         )
+    from mlx_lm import load
+
+    model, tokenizer = load(model_path)
+    return _LoadedModel(kind="lm", model=model, tok=tokenizer)
 
 
 def _as_loaded(loaded: Any) -> _LoadedModel:
@@ -203,10 +277,17 @@ def _common_prefix_len(a: List[int], b: List[int]) -> int:
     return i
 
 
-def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> _GenOutput:
+def _generate_lm(
+    loaded: _LoadedModel,
+    messages: List[Dict[str, Any]],
+    max_tokens: int,
+    temp: float,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    slot_key: str = "default",
+) -> _GenOutput:
     from mlx_lm import generate
 
-    prompt = _format_prompt(loaded.tok, messages)
+    prompt = _format_prompt(loaded.tok, messages, tools=tools)
     kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
     try:
         from mlx_lm.sample_utils import make_sampler
@@ -216,6 +297,14 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
         pass
 
     if _prompt_cache_enabled() and hasattr(loaded.tok, "encode"):
+        slot = loaded.lm_slots.get(slot_key)
+        if slot is None:
+            while len(loaded.lm_slots) >= _kv_slot_limit():
+                loaded.lm_slots.popitem(last=False)
+            slot = _KVSlot()
+            loaded.lm_slots[slot_key] = slot
+        else:
+            loaded.lm_slots.move_to_end(slot_key)
         try:
             from mlx_lm import stream_generate
             from mlx_lm.models.cache import can_trim_prompt_cache, make_prompt_cache, trim_prompt_cache
@@ -228,33 +317,33 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
 
             token_ids = list(loaded.tok.encode(prompt))
             cached_tokens = 0
-            cur_offset = _cache_offset(loaded.lm_cache)
+            cur_offset = _cache_offset(slot.cache)
             if (
-                loaded.lm_cache is not None
-                and loaded.lm_cached_tokens
+                slot.cache is not None
+                and slot.tokens
                 and cur_offset is not None
-                and cur_offset == len(loaded.lm_cached_tokens)
+                and cur_offset == len(slot.tokens)
                 and len(token_ids) > 1
             ):
-                lcp = _common_prefix_len(loaded.lm_cached_tokens, token_ids)
+                lcp = _common_prefix_len(slot.tokens, token_ids)
                 # Keep at least 1 suffix token so the model produces next-token logits.
                 if lcp >= len(token_ids):
                     lcp = len(token_ids) - 1
-                if lcp > 0 and can_trim_prompt_cache(loaded.lm_cache):
+                if lcp > 0 and can_trim_prompt_cache(slot.cache):
                     trim_amount = cur_offset - lcp
                     if trim_amount > 0:
-                        trim_prompt_cache(loaded.lm_cache, trim_amount)
-                    if _cache_offset(loaded.lm_cache) == lcp:
+                        trim_prompt_cache(slot.cache, trim_amount)
+                    if _cache_offset(slot.cache) == lcp:
                         cached_tokens = lcp
                     else:
-                        loaded.lm_cache = make_prompt_cache(loaded.model)
-                        loaded.lm_cached_tokens = []
+                        slot.cache = make_prompt_cache(loaded.model)
+                        slot.tokens = []
                 else:
-                    loaded.lm_cache = make_prompt_cache(loaded.model)
-                    loaded.lm_cached_tokens = []
+                    slot.cache = make_prompt_cache(loaded.model)
+                    slot.tokens = []
             else:
-                loaded.lm_cache = make_prompt_cache(loaded.model)
-                loaded.lm_cached_tokens = []
+                slot.cache = make_prompt_cache(loaded.model)
+                slot.tokens = []
 
             suffix_ids = token_ids[cached_tokens:]
             pieces: List[str] = []
@@ -263,7 +352,7 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
                 loaded.model,
                 loaded.tok,
                 prompt=suffix_ids,
-                prompt_cache=loaded.lm_cache,
+                prompt_cache=slot.cache,
                 **kwargs,
             ):
                 pieces.append(getattr(resp, "text", ""))
@@ -271,13 +360,13 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
                 if isinstance(tok_id, int):
                     gen_ids.append(tok_id)
 
-            new_offset = _cache_offset(loaded.lm_cache)
+            new_offset = _cache_offset(slot.cache)
             full_seq = token_ids + gen_ids
             if new_offset is not None and 0 < new_offset <= len(full_seq):
-                loaded.lm_cached_tokens = full_seq[:new_offset]
+                slot.tokens = full_seq[:new_offset]
             else:
-                loaded.lm_cache = None
-                loaded.lm_cached_tokens = []
+                slot.cache = None
+                slot.tokens = []
             return _GenOutput(
                 text="".join(pieces).strip(),
                 prompt_tokens=len(token_ids),
@@ -285,14 +374,20 @@ def _generate_lm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_token
                 cached_tokens=cached_tokens,
             )
         except Exception:
-            loaded.lm_cache = None
-            loaded.lm_cached_tokens = []
+            slot.cache = None
+            slot.tokens = []
 
     text = str(generate(loaded.model, loaded.tok, prompt=prompt, verbose=False, **kwargs)).strip()
     return _GenOutput(text=text)
 
 
-def _generate_vlm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> _GenOutput:
+def _generate_vlm(
+    loaded: _LoadedModel,
+    messages: List[Dict[str, Any]],
+    max_tokens: int,
+    temp: float,
+    slot_key: str = "default",
+) -> _GenOutput:
     from mlx_vlm import generate
 
     prompt = _format_vlm_prompt(loaded.tok, loaded.model.config, messages)
@@ -301,20 +396,32 @@ def _generate_vlm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_toke
         "temperature": temp,
         "verbose": False,
     }
-    use_cache = _prompt_cache_enabled() and loaded.vlm_cache_state is not None
+    cache_state = None
+    if _prompt_cache_enabled():
+        cache_state = loaded.vlm_slots.get(slot_key)
+        if cache_state is None:
+            while len(loaded.vlm_slots) >= _kv_slot_limit():
+                loaded.vlm_slots.popitem(last=False)
+            cache_state = _new_vlm_cache_state()
+            if cache_state is not None:
+                loaded.vlm_slots[slot_key] = cache_state
+        else:
+            loaded.vlm_slots.move_to_end(slot_key)
+    use_cache = cache_state is not None
     if use_cache:
-        gen_kwargs["prompt_cache_state"] = loaded.vlm_cache_state
+        gen_kwargs["prompt_cache_state"] = cache_state
     try:
         out = generate(loaded.model, loaded.tok, prompt, **gen_kwargs)
     except Exception:
         if not use_cache:
             raise
-        # Reset cache state and retry once cold so a stale/untrimmable cache
-        # never breaks a request.
-        loaded.vlm_cache_state = _new_vlm_cache_state()
-        gen_kwargs.pop("prompt_cache_state", None)
-        if loaded.vlm_cache_state is not None:
-            gen_kwargs["prompt_cache_state"] = loaded.vlm_cache_state
+        fresh = _new_vlm_cache_state()
+        if fresh is not None:
+            loaded.vlm_slots[slot_key] = fresh
+            gen_kwargs["prompt_cache_state"] = fresh
+        else:
+            loaded.vlm_slots.pop(slot_key, None)
+            gen_kwargs.pop("prompt_cache_state", None)
         out = generate(loaded.model, loaded.tok, prompt, **gen_kwargs)
 
     text = str(getattr(out, "text", out)).strip()
@@ -326,11 +433,18 @@ def _generate_vlm(loaded: _LoadedModel, messages: List[Dict[str, Any]], max_toke
     )
 
 
-def _generate_loaded_detail(loaded: Any, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> _GenOutput:
+def _generate_loaded_detail(
+    loaded: Any,
+    messages: List[Dict[str, Any]],
+    max_tokens: int,
+    temp: float,
+    tools: Optional[List[Dict[str, Any]]] = None,
+    slot_key: str = "default",
+) -> _GenOutput:
     holder = _as_loaded(loaded)
     if holder.kind == "lm":
-        return _generate_lm(holder, messages, max_tokens, temp)
-    return _generate_vlm(holder, messages, max_tokens, temp)
+        return _generate_lm(holder, messages, max_tokens, temp, tools=tools, slot_key=slot_key)
+    return _generate_vlm(holder, _inject_tools(messages, tools), max_tokens, temp, slot_key=slot_key)
 
 
 def _generate_loaded(loaded: Any, messages: List[Dict[str, Any]], max_tokens: int, temp: float) -> str:
@@ -350,8 +464,11 @@ def _respond(loaded: Any, req: Dict[str, Any], default_max_tokens: int) -> Dict[
         return {"error": f"unsupported operation: {req.get('operation')}"}
     max_tokens = int(req.get("max_tokens") or default_max_tokens)
     temp = float(req["temperature"]) if req.get("temperature") is not None else 0.2
-    messages = _inject_tools(req.get("messages") or [], req.get("tools"))
-    gen = _generate_loaded_detail(loaded, messages, max_tokens, temp)
+    raw_messages = _normalize_messages(req.get("messages") or [])
+    tools = req.get("tools")
+    slot_key = _slot_key(req.get("session_id"), raw_messages)
+    gen = _generate_loaded_detail(loaded, raw_messages, max_tokens, temp, tools=tools, slot_key=slot_key)
+    messages = raw_messages
     raw_output = gen.text
     cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
     content = cleaned or raw_output.strip()

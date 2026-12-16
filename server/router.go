@@ -25,6 +25,7 @@ const maxRequestBytes = 4 << 20
 const maxMessages = 128
 const maxTextBytes = 512 << 10
 const snapshotLimit = 32
+const maxAllowedTokens = 16384
 
 type Router struct {
 	registry     *ProviderRegistry
@@ -92,13 +93,19 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		}
 	}
 	mux := http.NewServeMux()
-	mux.Handle("GET /v1/models", r.authenticate(http.HandlerFunc(r.models)))
+	mux.Handle("GET /v1/models", r.authenticateOllama(http.HandlerFunc(r.models)))
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
 	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
 	mux.Handle("POST /v1/actions", r.authenticate(http.HandlerFunc(r.actions)))
+	// Ollama-native surface for local harnesses (e.g., StarNet).
+	mux.Handle("GET /api/version", r.authenticateOllama(http.HandlerFunc(r.ollamaVersion)))
+	mux.Handle("GET /api/tags", r.authenticateOllama(http.HandlerFunc(r.ollamaTags)))
+	mux.Handle("POST /api/show", r.authenticateOllama(http.HandlerFunc(r.ollamaShow)))
+	mux.Handle("GET /api/ps", r.authenticateOllama(http.HandlerFunc(r.ollamaPS)))
+	mux.Handle("POST /api/chat", r.authenticateOllama(http.HandlerFunc(r.ollamaChat)))
 	return r.headers(r.cors(recoverPanics(mux)))
 }
 
@@ -190,7 +197,7 @@ func (r *Router) cors(next http.Handler) http.Handler {
 			w.Header().Add("Vary", "Origin")
 			if req.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-StarNet-Agent, X-EVR-Session, X-EVR-Cache")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -249,7 +256,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		RepetitionPenalty: 1.1,
 	}
 	if input.MaxTokens != nil {
-		if *input.MaxTokens <= 0 || *input.MaxTokens > 2048 {
+		if *input.MaxTokens <= 0 || *input.MaxTokens > maxAllowedTokens {
 			writeError(w, http.StatusBadRequest, "max_tokens out of range", "invalid_request_error")
 			return
 		}
@@ -332,12 +339,13 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
+	agentScope := requestSessionScope(req)
 	bypassCache := strings.EqualFold(req.Header.Get("X-EVR-Cache"), "bypass") ||
 		strings.Contains(strings.ToLower(req.Header.Get("Cache-Control")), "no-cache")
 	cacheEligible := !bypassCache && r.cache != nil && r.cache.Eligible(input)
 	var cacheKey string
 	if cacheEligible {
-		cacheKey = r.cache.Key(modelID, input)
+		cacheKey = r.cache.Key(agentScope, modelID, input)
 		if cached, ok := r.cache.Get(cacheKey); ok {
 			w.Header().Set("X-EVR-Cache", "HIT")
 			finishReason := "stop"
@@ -370,9 +378,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	logActivity("[LLM] -> model=%s messages=%d tools=%v stream=%v user=%q", modelID, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
+	logActivity("[LLM] -> model=%s scope=%s messages=%d tools=%v stream=%v user=%q", modelID, agentScope, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
-	result, err := r.invokeBackend(req.Context(), modelID, backend, enriched, opts, effectiveTools, samplingRequested(input))
+	callCtx := withSessionID(req.Context(), agentScope)
+	result, err := r.invokeBackend(callCtx, modelID, backend, enriched, opts, effectiveTools, samplingRequested(input))
 	if err == nil && (result.Content != "" || len(result.ToolCalls) > 0) {
 		r.registry.RecordSuccess(modelID)
 	} else if req.Context().Err() == nil {

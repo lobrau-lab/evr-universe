@@ -28,6 +28,8 @@ type CacheStats struct {
 	Evictions  int64 `json:"evictions"`
 }
 
+const cacheSchemaVersion = "v2"
+
 type cachedCompletion struct {
 	key       string
 	result    ChatResult
@@ -35,19 +37,27 @@ type cachedCompletion struct {
 	expiresAt time.Time
 }
 
+type persistedCacheEntry struct {
+	Key       string     `json:"key"`
+	ModelID   string     `json:"model_id"`
+	Result    ChatResult `json:"result"`
+	ExpiresAt time.Time  `json:"expires_at"`
+}
+
 // ResponseCache is a bounded, thread-safe LRU+TTL cache for deterministic
-// chat completion responses.
+// stateless chat completion responses, with optional atomic disk persistence.
 type ResponseCache struct {
-	mu         sync.Mutex
-	enabled    bool
-	cacheAll   bool
-	maxEntries int
-	ttl        time.Duration
-	items      map[string]*list.Element
-	order      *list.List
-	hits       int64
-	misses     int64
-	evictions  int64
+	mu          sync.Mutex
+	enabled     bool
+	cacheAll    bool
+	maxEntries  int
+	ttl         time.Duration
+	persistPath string
+	items       map[string]*list.Element
+	order       *list.List
+	hits        int64
+	misses      int64
+	evictions   int64
 }
 
 func NewResponseCache(enabled bool, maxEntries int, ttl time.Duration, cacheAll bool) *ResponseCache {
@@ -88,12 +98,38 @@ func NewResponseCacheFromEnv(defaultEnabled bool) *ResponseCache {
 		}
 	}
 	cacheAll := os.Getenv("EVR_CACHE_ALL") == "1"
-	return NewResponseCache(enabled, maxEntries, ttl, cacheAll)
+	c := NewResponseCache(enabled, maxEntries, ttl, cacheAll)
+	if enabled && strings.TrimSpace(os.Getenv("EVR_CACHE_PERSIST")) == "1" {
+		path := strings.TrimSpace(os.Getenv("EVR_CACHE_FILE"))
+		if path == "" {
+			if home, err := os.UserHomeDir(); err == nil && home != "" {
+				path = filepath.Join(home, ".evr", "cache", "responses.json")
+			}
+		}
+		c.SetPersistPath(path)
+	}
+	return c
+}
+
+func (c *ResponseCache) SetPersistPath(path string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.persistPath = strings.TrimSpace(path)
+	c.loadLocked()
+	c.mu.Unlock()
 }
 
 func (c *ResponseCache) Eligible(req chatRequest) bool {
 	if c == nil || !c.enabled {
 		return false
+	}
+	// Never cache stateful tool-loop turns so stale tool results are never replayed.
+	for _, m := range req.Messages {
+		if m.Role == "tool" || hasToolCalls(m.ToolCalls) {
+			return false
+		}
 	}
 	if c.cacheAll {
 		return true
@@ -102,8 +138,13 @@ func (c *ResponseCache) Eligible(req chatRequest) bool {
 	return req.Temperature != nil && *req.Temperature <= 0.2
 }
 
-func (c *ResponseCache) Key(modelID string, req chatRequest) string {
+func (c *ResponseCache) Key(scope, modelID string, req chatRequest) string {
+	if strings.TrimSpace(scope) == "" {
+		scope = "default"
+	}
 	payload := struct {
+		Version           string          `json:"v"`
+		Scope             string          `json:"scope"`
 		Model             string          `json:"model"`
 		Messages          []Message       `json:"messages"`
 		Tools             json.RawMessage `json:"tools,omitempty"`
@@ -113,6 +154,8 @@ func (c *ResponseCache) Key(modelID string, req chatRequest) string {
 		TopP              *float64        `json:"top_p,omitempty"`
 		RepetitionPenalty *float64        `json:"repetition_penalty,omitempty"`
 	}{
+		Version:           cacheSchemaVersion,
+		Scope:             scope,
 		Model:             modelID,
 		Messages:          req.Messages,
 		Tools:             req.Tools,
@@ -163,6 +206,7 @@ func (c *ResponseCache) Set(key, modelID string, result ChatResult) {
 		entry.modelID = modelID
 		entry.expiresAt = time.Now().Add(c.ttl)
 		c.order.MoveToFront(elem)
+		c.persistLocked()
 		return
 	}
 	for c.order.Len() >= c.maxEntries {
@@ -181,6 +225,68 @@ func (c *ResponseCache) Set(key, modelID string, result ChatResult) {
 		expiresAt: time.Now().Add(c.ttl),
 	}
 	c.items[key] = c.order.PushFront(entry)
+	c.persistLocked()
+}
+
+func (c *ResponseCache) loadLocked() {
+	if c.persistPath == "" {
+		return
+	}
+	data, err := os.ReadFile(filepath.Clean(c.persistPath))
+	if err != nil {
+		return
+	}
+	var saved []persistedCacheEntry
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return
+	}
+	now := time.Now()
+	for i := len(saved) - 1; i >= 0; i-- {
+		item := saved[i]
+		if item.Key == "" || now.After(item.ExpiresAt) || c.order.Len() >= c.maxEntries {
+			continue
+		}
+		entry := &cachedCompletion{
+			key:       item.Key,
+			result:    item.Result,
+			modelID:   item.ModelID,
+			expiresAt: item.ExpiresAt,
+		}
+		c.items[item.Key] = c.order.PushFront(entry)
+	}
+}
+
+func (c *ResponseCache) persistLocked() {
+	if c.persistPath == "" {
+		return
+	}
+	now := time.Now()
+	saved := make([]persistedCacheEntry, 0, c.order.Len())
+	for elem := c.order.Front(); elem != nil; elem = elem.Next() {
+		entry := elem.Value.(*cachedCompletion)
+		if now.After(entry.expiresAt) {
+			continue
+		}
+		saved = append(saved, persistedCacheEntry{
+			Key:       entry.key,
+			ModelID:   entry.modelID,
+			Result:    entry.result,
+			ExpiresAt: entry.expiresAt,
+		})
+	}
+	data, err := json.Marshal(saved)
+	if err != nil {
+		return
+	}
+	dir := filepath.Dir(c.persistPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	tmp := c.persistPath + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return
+	}
+	_ = os.Rename(tmp, c.persistPath)
 }
 
 func (c *ResponseCache) Stats() CacheStats {
