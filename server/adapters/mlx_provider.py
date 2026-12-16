@@ -348,6 +348,10 @@ def _generate_lm(
             suffix_ids = token_ids[cached_tokens:]
             pieces: List[str] = []
             gen_ids: List[int] = []
+            acc = ""
+            stop_markers = ("\nUSER:", "\nSYSTEM:", "\nASSISTANT:", "\nUser:", "\nSystem:", "\nAssistant:")
+            tool_end_markers = ("</tool_call>", "<tool_call|>", "<|tool_call|>")
+            stopped_early = False
             for resp in stream_generate(
                 loaded.model,
                 loaded.tok,
@@ -355,20 +359,34 @@ def _generate_lm(
                 prompt_cache=slot.cache,
                 **kwargs,
             ):
-                pieces.append(getattr(resp, "text", ""))
+                piece = getattr(resp, "text", "")
+                pieces.append(piece)
+                acc += piece
                 tok_id = getattr(resp, "token", None)
                 if isinstance(tok_id, int):
                     gen_ids.append(tok_id)
+                hit_pos = -1
+                for marker in stop_markers:
+                    pos = acc.find(marker)
+                    if pos > 0 and (hit_pos == -1 or pos < hit_pos):
+                        hit_pos = pos
+                if hit_pos != -1:
+                    acc = acc[:hit_pos]
+                    stopped_early = True
+                    break
+                if tools and any(m in acc for m in tool_end_markers):
+                    stopped_early = True
+                    break
 
             new_offset = _cache_offset(slot.cache)
             full_seq = token_ids + gen_ids
-            if new_offset is not None and 0 < new_offset <= len(full_seq):
+            if not stopped_early and new_offset is not None and 0 < new_offset <= len(full_seq):
                 slot.tokens = full_seq[:new_offset]
             else:
                 slot.cache = None
                 slot.tokens = []
             return _GenOutput(
-                text="".join(pieces).strip(),
+                text=acc.strip(),
                 prompt_tokens=len(token_ids),
                 completion_tokens=len(gen_ids),
                 cached_tokens=cached_tokens,
@@ -378,6 +396,10 @@ def _generate_lm(
             slot.tokens = []
 
     text = str(generate(loaded.model, loaded.tok, prompt=prompt, verbose=False, **kwargs)).strip()
+    for marker in ("\nUSER:", "\nSYSTEM:", "\nASSISTANT:", "\nUser:", "\nSystem:", "\nAssistant:"):
+        pos = text.find(marker)
+        if pos > 0:
+            text = text[:pos].strip()
     return _GenOutput(text=text)
 
 
