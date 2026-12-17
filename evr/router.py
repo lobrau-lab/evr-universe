@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import atexit
 import hashlib
 import json
 import os
 import random
 import re
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
@@ -69,6 +71,60 @@ class EVRRouteClassifier:
         self.b1 = np.zeros((hidden_dim,), dtype=np.float32)
         self.w2 = (rng.normal(0.0, np.sqrt(2.0 / hidden_dim), (hidden_dim, 2))).astype(np.float32)
         self.b2 = np.zeros((2,), dtype=np.float32)
+        self._ane_proc: Optional[subprocess.Popen[str]] = None
+        self._ane_eligible: bool = False
+
+    def _ane_predict_probs(self, idx: np.ndarray) -> Optional[np.ndarray]:
+        """Use persistent Swift CoreML ANE worker when router.mlmodelc exists; fallback cleanly to NumPy."""
+        if not self._ane_eligible or os.environ.get("EVR_ROUTER_DISABLE_ANE", "0") == "1":
+            return None
+        bin_path = Path(__file__).resolve().parent.parent / "ane" / "evr-ane-router" / "evr-ane-router"
+        model_path = Path(os.environ.get("EVR_ANE_ROUTER_MODEL", "/Users/tk/projects/models/ane/router.mlmodelc"))
+        if not (bin_path.is_file() and model_path.is_dir()):
+            return None
+        try:
+            if self._ane_proc is None or self._ane_proc.poll() is not None:
+                self._ane_proc = subprocess.Popen(
+                    [str(bin_path), "--model", str(model_path), "--max-len", "128", "--persistent"],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                atexit.register(self._close_ane_worker)
+                greeting = self._ane_proc.stdout.readline() if self._ane_proc.stdout else ""
+                if '"ready"' not in greeting:
+                    self._close_ane_worker()
+                    return None
+            assert self._ane_proc.stdin is not None and self._ane_proc.stdout is not None
+            capped = idx[:128].tolist()
+            payload = json.dumps({"indices": capped, "length": len(capped)}, separators=(",", ":"))
+            self._ane_proc.stdin.write(payload + "\n")
+            self._ane_proc.stdin.flush()
+            line = self._ane_proc.stdout.readline()
+            if not line:
+                self._close_ane_worker()
+                return None
+            resp = json.loads(line)
+            probs = resp.get("probs")
+            if isinstance(probs, list) and len(probs) == 2:
+                return np.array(probs, dtype=np.float32)
+        except Exception:
+            self._close_ane_worker()
+        return None
+
+    def _close_ane_worker(self) -> None:
+        if self._ane_proc is not None:
+            try:
+                self._ane_proc.terminate()
+                self._ane_proc.wait(timeout=1.0)
+            except Exception:
+                try:
+                    self._ane_proc.kill()
+                except Exception:
+                    pass
+            self._ane_proc = None
 
     def _forward(self, idx: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         x = self.emb[idx].mean(axis=0)
@@ -88,7 +144,9 @@ class EVRRouteClassifier:
         if low.startswith("/code "):
             return {"route": "code", "blueprint": "model-b", "p_chat": 0.0, "p_code": 1.0, "confidence": 1.0, "override": True, "needs_clarification": False}
         idx = featurize(stripped, self.num_buckets)
-        _, _, _, probs = self._forward(idx)
+        probs = self._ane_predict_probs(idx)
+        if probs is None:
+            _, _, _, probs = self._forward(idx)
         p_chat, p_code = float(probs[0]), float(probs[1])
         confidence = max(p_chat, p_code)
         if confidence < CONFIDENCE_THRESHOLD:
@@ -189,6 +247,14 @@ class EVRRouteClassifier:
             obj.b1 = np.asarray(archive["b1"], dtype=np.float32)
             obj.w2 = np.asarray(archive["w2"], dtype=np.float32)
             obj.b2 = np.asarray(archive["b2"], dtype=np.float32)
+        canonical_npz = (Path(__file__).resolve().parent / "router.npz").resolve()
+        if (
+            obj.num_buckets == 4096
+            and obj.embed_dim == 128
+            and obj.hidden_dim == 64
+            and (Path(path).resolve() == canonical_npz or bool(os.environ.get("EVR_ANE_ROUTER_MODEL")))
+        ):
+            obj._ane_eligible = True
         return obj
 
 
