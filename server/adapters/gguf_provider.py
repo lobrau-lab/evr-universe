@@ -116,6 +116,9 @@ class ResidentLlamaServerManager:
         self.ready_timeout_seconds = max(10.0, float(ready_timeout_seconds))
         self._lock = threading.Lock()
         self._proc: Optional[subprocess.Popen] = None
+        self._watcher: Optional[subprocess.Popen] = None
+        self._log_file: Optional[Path] = None
+        self._log_fh: Optional[Any] = None
         self._model_path: Optional[str] = None
         self._port: Optional[int] = None
         self._last_used: float = 0.0
@@ -137,12 +140,16 @@ class ResidentLlamaServerManager:
 
     def _terminate_locked(self) -> None:
         proc = self._proc
+        watcher = self._watcher
+        log_fh = self._log_fh
+        log_file = self._log_file
         self._proc = None
+        self._watcher = None
+        self._log_fh = None
+        self._log_file = None
         self._model_path = None
         self._port = None
-        if proc is None:
-            return
-        if proc.poll() is None:
+        if proc is not None and proc.poll() is None:
             try:
                 proc.terminate()
                 proc.wait(timeout=5.0)
@@ -152,21 +159,40 @@ class ResidentLlamaServerManager:
                     proc.wait(timeout=3.0)
                 except Exception:
                     pass
+        if watcher is not None and watcher.poll() is None:
+            try:
+                watcher.terminate()
+                watcher.wait(timeout=2.0)
+            except Exception:
+                try:
+                    watcher.kill()
+                except Exception:
+                    pass
+        if log_fh is not None:
+            try:
+                log_fh.close()
+            except Exception:
+                pass
+        if log_file is not None:
+            try:
+                log_file.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def close(self) -> None:
         self._stop_reaper.set()
         with self._lock:
             self._terminate_locked()
 
-    def _wait_until_ready(self, port: int, proc: subprocess.Popen) -> None:
+    def _wait_until_ready(self, port: int, proc: subprocess.Popen, log_path: Optional[Path] = None) -> None:
         deadline = time.monotonic() + self.ready_timeout_seconds
         url = f"http://127.0.0.1:{port}/health"
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 stderr_tail = ""
-                if proc.stderr is not None:
+                if log_path is not None and log_path.is_file():
                     try:
-                        stderr_tail = proc.stderr.read().decode("utf-8", errors="replace")[-400:]
+                        stderr_tail = log_path.read_text(encoding="utf-8", errors="replace")[-400:]
                     except Exception:
                         pass
                 raise RuntimeError(f"llama-server exited early ({proc.returncode}): {stderr_tail.strip()}")
@@ -206,19 +232,49 @@ class ResidentLlamaServerManager:
                 "-ctv", "q8_0",
                 "--cache-reuse", "256",
             ]
+            log_dir = Path.home() / ".evr"
+            log_dir.mkdir(parents=True, exist_ok=True)
+            log_path = log_dir / f"llama_server_{port}.log"
+            log_fh = log_path.open("wb")
             proc = subprocess.Popen(
                 cmd,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+            )
+            # Parent-PID watchdog: even if gguf_provider.py receives SIGKILL (kill -9),
+            # terminates llama-server within <=1s so 15 GB GGUFs never orphan in RAM.
+            watcher = subprocess.Popen(
+                [
+                    "/bin/sh",
+                    "-c",
+                    'while kill -0 "$1" 2>/dev/null && kill -0 "$2" 2>/dev/null; do sleep 1; done; '
+                    'if kill -0 "$2" 2>/dev/null; then kill -TERM "$2" 2>/dev/null; sleep 1; kill -KILL "$2" 2>/dev/null; fi',
+                    "_",
+                    str(os.getpid()),
+                    str(proc.pid),
+                ],
                 stdout=subprocess.DEVNULL,
-                stderr=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
             )
             try:
-                self._wait_until_ready(port, proc)
+                self._wait_until_ready(port, proc, log_path=log_path)
             except Exception:
                 if proc.poll() is None:
                     proc.kill()
                     proc.wait(timeout=3.0)
+                if watcher.poll() is None:
+                    watcher.terminate()
+                try:
+                    log_fh.close()
+                except Exception:
+                    pass
+                log_path.unlink(missing_ok=True)
                 raise
             self._proc = proc
+            self._watcher = watcher
+            self._log_file = log_path
+            self._log_fh = log_fh
             self._model_path = resolved
             self._port = port
             self._last_used = time.monotonic()
@@ -334,13 +390,23 @@ def main() -> int:
                 idle_ttl_seconds=args.idle_ttl,
             )
             atexit.register(manager.close)
+            prev_term = signal.getsignal(signal.SIGTERM)
+            prev_int = signal.getsignal(signal.SIGINT)
 
-            def _handle_signal(_signum, _frame):
-                manager.close()
-                sys.exit(0)
+            def _make_chained_handler(prev_handler):
+                def _handler(signum, frame):
+                    manager.close()
+                    if callable(prev_handler):
+                        prev_handler(signum, frame)
+                    elif prev_handler == signal.SIG_DFL:
+                        signal.signal(signum, signal.SIG_DFL)
+                        os.kill(os.getpid(), signum)
+                    else:
+                        sys.exit(0)
+                return _handler
 
-            signal.signal(signal.SIGTERM, _handle_signal)
-            signal.signal(signal.SIGINT, _handle_signal)
+            signal.signal(signal.SIGTERM, _make_chained_handler(prev_term))
+            signal.signal(signal.SIGINT, _make_chained_handler(prev_int))
 
         sys.stdout.write(json.dumps({"ready": True}) + "\n")
         sys.stdout.flush()
