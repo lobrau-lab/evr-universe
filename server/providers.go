@@ -133,14 +133,35 @@ func (r *ProviderRegistry) Register(id, provider string, backend BackendEngine) 
 	return nil
 }
 
+func (r *ProviderRegistry) resolveIDLocked(id string) (string, bool) {
+	if _, ok := r.models[id]; ok {
+		return id, true
+	}
+	if alt := strings.ReplaceAll(id, ":", "-"); alt != id {
+		if _, ok := r.models[alt]; ok {
+			return alt, true
+		}
+	}
+	if strings.HasPrefix(id, "evr-qwen-") {
+		alt := "evr-qwen:" + strings.TrimPrefix(id, "evr-qwen-")
+		if _, ok := r.models[alt]; ok {
+			return alt, true
+		}
+	}
+	return id, false
+}
+
 func (r *ProviderRegistry) Get(id string) (BackendEngine, bool) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if id == "" {
 		id = r.defaultID
 	}
-	backend, ok := r.models[id]
-	return backend, ok
+	resolved, ok := r.resolveIDLocked(id)
+	if !ok {
+		return nil, false
+	}
+	return r.models[resolved], true
 }
 
 func (r *ProviderRegistry) DefaultID() string {
@@ -152,10 +173,11 @@ func (r *ProviderRegistry) DefaultID() string {
 func (r *ProviderRegistry) SetDefault(id string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if _, ok := r.models[id]; !ok {
+	resolved, ok := r.resolveIDLocked(id)
+	if !ok {
 		return fmt.Errorf("default model %q is not registered", id)
 	}
-	r.defaultID = id
+	r.defaultID = resolved
 	return nil
 }
 

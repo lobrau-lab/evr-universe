@@ -18,3 +18,14 @@ func TestFallbackCandidatesExcludesNonChatEmbedAndRouterProviders(t *testing.T) 
 		t.Fatalf("expected only [EVR-LUNI] as chat fallback candidate, got %v", cands)
 	}
 }
+
+func TestRegistryResolvesColonHyphenAliasesForDefaultAndGet(t *testing.T) {
+	reg := NewProviderRegistry("evr-local", promoterStubBackend{reply: "local"})
+	reg.Register("evr-qwen-3.5", "command", promoterStubBackend{reply: "qwen35"})
+	if err := reg.SetDefault("evr-qwen:3.5"); err != nil {
+		t.Fatalf("SetDefault(evr-qwen:3.5) should resolve to evr-qwen-3.5: %v", err)
+	}
+	if _, ok := reg.Get("evr-qwen:3.5"); !ok {
+		t.Fatalf("Get(evr-qwen:3.5) should resolve to evr-qwen-3.5")
+	}
+}
