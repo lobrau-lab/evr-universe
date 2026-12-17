@@ -106,3 +106,49 @@ func TestPhase2NumOpsIdempotencyRestartAndMissingTelemetryNull(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+func TestEVRCOHardwareTCOSeparateFromElectricity(t *testing.T) {
+	events := []UnifiedEvent{
+		{
+			EventID:      "evt-tco-1",
+			Timestamp:    time.Now().UTC().Format(time.RFC3339),
+			EventType:    "inference.response",
+			Status:       "success",
+			Model:        "EVR-LUNI",
+			OutputTokens: 300,
+			LatencyMS:    3600000, // 1.0 active hour for clean math
+		},
+	}
+	res := ResidencySnapshot{BudgetMB: 24576}
+	t.Setenv("EVR_ELECTRICITY_USD_PER_KWH", "0.15")
+	t.Setenv("EVR_NODE_WATTS_ACTIVE", "30.0")
+	t.Setenv("EVR_HARDWARE_PURCHASE_USD", "")
+
+	// 1. Unconfigured: HardwareTCO must be nil (never fabricated)
+	base := computeNumOpsSnapshot(events, res, "all", "", "")
+	if base.Cost.HardwareTCO != nil {
+		t.Fatalf("expected nil HardwareTCO when unconfigured, got %+v", base.Cost.HardwareTCO)
+	}
+
+	// 2. Configured: separate TCO block populated, electricity cost unchanged
+	t.Setenv("EVR_HARDWARE_PURCHASE_USD", "2400")
+	t.Setenv("EVR_HARDWARE_SALVAGE_USD", "400")
+	t.Setenv("EVR_HARDWARE_LIFESPAN_YEARS", "4")
+	t.Setenv("EVR_HARDWARE_DAILY_ACTIVE_HOURS", "8")
+	withTCO := computeNumOpsSnapshot(events, res, "all", "", "")
+	if withTCO.Cost.TotalElectricityUSD != base.Cost.TotalElectricityUSD {
+		t.Fatalf("TCO mutated electricity cost: base=%f withTCO=%f", base.Cost.TotalElectricityUSD, withTCO.Cost.TotalElectricityUSD)
+	}
+	if withTCO.Cost.HardwareTCO == nil {
+		t.Fatalf("expected populated HardwareTCO block")
+	}
+	if withTCO.Cost.HardwareTCO.DepreciationHourlyUSD <= 0 {
+		t.Fatalf("expected positive depreciation_hourly_usd, got %+v", withTCO.Cost.HardwareTCO)
+	}
+	if withTCO.Cost.HardwareTCO.CombinedWindowUSD <= withTCO.Cost.TotalElectricityUSD {
+		t.Fatalf("expected combined_window_usd > total_electricity_usd, got %+v", withTCO.Cost.HardwareTCO)
+	}
+	if withTCO.Cost.HardwareTCO.CombinedCostPerCompletedOpUSD == nil {
+		t.Fatalf("expected non-nil combined_cost_per_completed_op_usd")
+	}
+}

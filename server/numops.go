@@ -86,16 +86,30 @@ type HardwareMetrics struct {
 	ResidencyBudgetMB    int      `json:"residency_budget_mb"`
 }
 
+type HardwareTCOMetrics struct {
+	Provenance                    string   `json:"provenance"`
+	HardwarePurchaseUSD           float64  `json:"hardware_purchase_usd"`
+	SalvageUSD                    float64  `json:"salvage_usd"`
+	LifespanYears                 float64  `json:"lifespan_years"`
+	DailyActiveHours              float64  `json:"daily_active_hours"`
+	DepreciationHourlyUSD         float64  `json:"depreciation_hourly_usd"`
+	WindowDepreciationUSD         float64  `json:"window_depreciation_usd"`
+	CombinedHourlyUSD             float64  `json:"combined_hourly_usd"`
+	CombinedWindowUSD             float64  `json:"combined_window_usd"`
+	CombinedCostPerCompletedOpUSD *float64 `json:"combined_cost_per_completed_op_usd"`
+}
+
 type CostMetrics struct {
-	ElectricityRateUSDPerKWh float64  `json:"electricity_rate_usd_per_kwh"`
-	MeasurementMode          string   `json:"measurement_mode"`
-	ActiveWattsAssumed       float64  `json:"active_watts_assumed"`
-	IdleWattsAssumed         float64  `json:"idle_watts_assumed"`
-	CurrentHourlyUSD         float64  `json:"current_hourly_usd"`
-	TotalEnergyKWh           float64  `json:"total_energy_kwh"`
-	TotalElectricityUSD      float64  `json:"total_electricity_usd"`
-	CostPerCompletedOpUSD    *float64 `json:"cost_per_completed_op_usd"`
-	WastedFailedUSD          float64  `json:"wasted_failed_usd"`
+	ElectricityRateUSDPerKWh float64             `json:"electricity_rate_usd_per_kwh"`
+	MeasurementMode          string              `json:"measurement_mode"`
+	ActiveWattsAssumed       float64             `json:"active_watts_assumed"`
+	IdleWattsAssumed         float64             `json:"idle_watts_assumed"`
+	CurrentHourlyUSD         float64             `json:"current_hourly_usd"`
+	TotalEnergyKWh           float64             `json:"total_energy_kwh"`
+	TotalElectricityUSD      float64             `json:"total_electricity_usd"`
+	CostPerCompletedOpUSD    *float64            `json:"cost_per_completed_op_usd"`
+	WastedFailedUSD          float64             `json:"wasted_failed_usd"`
+	HardwareTCO              *HardwareTCOMetrics `json:"hardware_tco,omitempty"`
 }
 
 type hardwareCache struct {
@@ -454,6 +468,44 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 	if completedOps > 0 {
 		v := math.Round((totalUSD/float64(completedOps))*1e8) / 1e8
 		cost.CostPerCompletedOpUSD = &v
+	}
+
+	// Optional Hardware Depreciation / TCO accounting block (kept strictly separate from electricity cost).
+	if purchaseUSD := envFloat("EVR_HARDWARE_PURCHASE_USD", 0); purchaseUSD > 0 {
+		salvageUSD := envFloat("EVR_HARDWARE_SALVAGE_USD", 0)
+		if salvageUSD > purchaseUSD {
+			salvageUSD = purchaseUSD
+		}
+		lifespanYears := envFloat("EVR_HARDWARE_LIFESPAN_YEARS", 4.0)
+		if lifespanYears <= 0 {
+			lifespanYears = 4.0
+		}
+		dailyHours := envFloat("EVR_HARDWARE_DAILY_ACTIVE_HOURS", 8.0)
+		if dailyHours <= 0 || dailyHours > 24.0 {
+			dailyHours = 8.0
+		}
+		totalAmortizedHours := lifespanYears * 365.25 * dailyHours
+		depHourly := (purchaseUSD - salvageUSD) / totalAmortizedHours
+		activeHours := totalActiveMS / 3_600_000.0
+		windowDep := depHourly * activeHours
+		combinedHourly := ((curWatts / 1000.0) * rateUSD) + depHourly
+		combinedWindow := totalUSD + windowDep
+		tco := &HardwareTCOMetrics{
+			Provenance:            "configured_tco",
+			HardwarePurchaseUSD:   math.Round(purchaseUSD*100) / 100,
+			SalvageUSD:            math.Round(salvageUSD*100) / 100,
+			LifespanYears:         lifespanYears,
+			DailyActiveHours:      dailyHours,
+			DepreciationHourlyUSD: math.Round(depHourly*100000) / 100000,
+			WindowDepreciationUSD: math.Round(windowDep*1e8) / 1e8,
+			CombinedHourlyUSD:     math.Round(combinedHourly*100000) / 100000,
+			CombinedWindowUSD:     math.Round(combinedWindow*1e8) / 1e8,
+		}
+		if completedOps > 0 {
+			v := math.Round((combinedWindow/float64(completedOps))*1e8) / 1e8
+			tco.CombinedCostPerCompletedOpUSD = &v
+		}
+		cost.HardwareTCO = tco
 	}
 
 	nodeID := strings.TrimSpace(os.Getenv("EVR_NODE_ID"))
