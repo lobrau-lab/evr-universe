@@ -372,6 +372,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			w.Header().Set("X-EVR-FastPath", fp.Rule)
 			fpResult := ChatResult{Content: fp.Content}
 			logActivity("[FASTPATH] <- rule=%s model=%s reply=%q", fp.Rule, modelID, previewText(fp.Content, 200))
+			r.recordInferenceEvent(req, modelID, fpResult, 0, "success", map[string]any{
+				"fastpath_rule": fp.Rule,
+				"tokens_saved":  true,
+			})
 			if input.Stream {
 				r.writeStream(w, modelID, fpResult, "stop")
 				return
@@ -443,6 +447,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				finishReason = "tool_calls"
 			}
 			logActivity("[LLM] <- model=%s cache=HIT finish=%s tools=%v reply=%q", modelID, finishReason, hasToolCalls(cached.ToolCalls), previewText(cached.Content, 200))
+			r.recordInferenceEvent(req, modelID, cached, 0, "success", map[string]any{
+				"cache_hit":     true,
+				"finish_reason": finishReason,
+			})
 			if input.Stream {
 				r.writeStream(w, modelID, cached, finishReason)
 				return

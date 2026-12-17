@@ -219,7 +219,11 @@ func (ec *EventCollector) Summary() map[string]any {
 	inTok := 0
 	outTok := 0
 	byModel := make(map[string]int)
+	byAgent := make(map[string]int)
 	for _, ev := range ec.events {
+		if ev.Agent != "" {
+			byAgent[ev.Agent]++
+		}
 		if strings.HasPrefix(ev.EventType, "inference.") {
 			infEvents++
 			if ev.Model != "" {
@@ -243,6 +247,7 @@ func (ec *EventCollector) Summary() map[string]any {
 		"total_input_tokens":  inTok,
 		"total_output_tokens": outTok,
 		"by_model":            byModel,
+		"by_agent":            byAgent,
 	}
 }
 
@@ -278,12 +283,29 @@ func (r *Router) telemetryEvents(w http.ResponseWriter, req *http.Request) {
 	})
 }
 
+func resolveClientAgent(req *http.Request) string {
+	for _, hdr := range []string{"X-EVR-Agent", "X-StarNet-Agent"} {
+		if v := strings.TrimSpace(req.Header.Get(hdr)); v != "" {
+			return v
+		}
+	}
+	if ua := strings.TrimSpace(req.Header.Get("User-Agent")); ua != "" {
+		if idx := strings.IndexAny(ua, "/ "); idx > 0 {
+			return strings.ToLower(ua[:idx])
+		}
+		if len(ua) <= 32 {
+			return strings.ToLower(ua)
+		}
+	}
+	return "evrd"
+}
+
 func (r *Router) recordInferenceEvent(req *http.Request, modelID string, res ChatResult, latency time.Duration, status string, meta map[string]any) {
 	if r == nil || r.events == nil {
 		return
 	}
 	_, _, _ = r.events.Record(UnifiedEvent{
-		Agent:        "evrd",
+		Agent:        resolveClientAgent(req),
 		SessionID:    strings.TrimSpace(req.Header.Get("X-EVR-Session")),
 		TaskID:       strings.TrimSpace(req.Header.Get("X-EVR-Task")),
 		RunID:        strings.TrimSpace(req.Header.Get("X-EVR-Run")),
