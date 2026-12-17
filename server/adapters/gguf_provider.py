@@ -294,6 +294,8 @@ class ResidentLlamaServerManager:
             "cache_prompt": True,
             "stream": False,
         }
+        if not req.get("enable_thinking"):
+            payload["chat_template_kwargs"] = {"enable_thinking": False}
         http_req = urllib.request.Request(
             f"{base_url}/chat/completions",
             data=json.dumps(payload).encode("utf-8"),
