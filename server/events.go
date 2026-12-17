@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -12,7 +13,7 @@ import (
 	"time"
 )
 
-// UnifiedEvent mirrors the Phase 0 TelemetryEvent schema shared between EVR-Universe and Nova-Claw.
+// UnifiedEvent mirrors the Phase 1 EVR-NO/Nova-Claw TelemetryEvent contract.
 type UnifiedEvent struct {
 	EventID      string         `json:"event_id"`
 	Agent        string         `json:"agent"`
@@ -27,20 +28,23 @@ type UnifiedEvent struct {
 	Model        string         `json:"model,omitempty"`
 	Provider     string         `json:"provider,omitempty"`
 	ToolName     string         `json:"tool_name,omitempty"`
+	AgentState   string         `json:"agent_state,omitempty"`
 	InputTokens  int            `json:"input_tokens"`
 	OutputTokens int            `json:"output_tokens"`
 	CachedTokens int            `json:"cached_tokens"`
 	LatencyMS    float64        `json:"latency_ms"`
+	TTFTMS       float64        `json:"ttft_ms,omitempty"`
 	Metadata     map[string]any `json:"metadata,omitempty"`
 }
 
-// EventCollector stores correlated inference and agent execution events in a bounded
-// ring buffer with optional append-only JSONL persistence (metadata-only, secret-redacted).
+// EventCollector stores correlated inference and agent execution events in a bounded,
+// idempotent ring buffer with append-only JSONL durability across evrd restarts.
 type EventCollector struct {
 	mu          sync.Mutex
 	maxInMemory int
 	filePath    string
 	events      []UnifiedEvent
+	seenIDs     map[string]struct{}
 	seq         int64
 }
 
@@ -51,22 +55,66 @@ func NewEventCollectorFromEnv() *EventCollector {
 			path = filepath.Join(home, ".evr", "telemetry", "agent_events.jsonl")
 		}
 	}
-	return &EventCollector{
-		maxInMemory: 2048,
+	ec := &EventCollector{
+		maxInMemory: 4096,
 		filePath:    path,
 		events:      make([]UnifiedEvent, 0, 256),
+		seenIDs:     make(map[string]struct{}, 256),
+	}
+	ec.loadExisting()
+	return ec
+}
+
+func (ec *EventCollector) loadExisting() {
+	if ec == nil || ec.filePath == "" {
+		return
+	}
+	f, err := os.Open(filepath.Clean(ec.filePath))
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var ev UnifiedEvent
+		if err := json.Unmarshal([]byte(line), &ev); err != nil {
+			continue
+		}
+		if ev.EventID != "" {
+			if _, dup := ec.seenIDs[ev.EventID]; dup {
+				continue
+			}
+			ec.seenIDs[ev.EventID] = struct{}{}
+		}
+		ec.seq++
+		if len(ec.events) >= ec.maxInMemory {
+			evicted := ec.events[0]
+			if evicted.EventID != "" {
+				delete(ec.seenIDs, evicted.EventID)
+			}
+			copy(ec.events, ec.events[1:])
+			ec.events[len(ec.events)-1] = ev
+		} else {
+			ec.events = append(ec.events, ev)
+		}
 	}
 }
 
-func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, error) {
+// Record ingests an event idempotently (returns deduplicated=true if event_id was already recorded).
+func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, bool, error) {
 	if ec == nil {
-		return ev, nil
+		return ev, false, nil
 	}
 	ev.EventType = strings.TrimSpace(ev.EventType)
 	ev.Operation = strings.TrimSpace(ev.Operation)
 	ev.Status = strings.TrimSpace(ev.Status)
 	if ev.EventType == "" || ev.Operation == "" {
-		return ev, fmt.Errorf("event_type and operation are required")
+		return ev, false, fmt.Errorf("event_type and operation are required")
 	}
 	if ev.Status == "" {
 		ev.Status = "success"
@@ -77,7 +125,6 @@ func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, error) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
-	// Strip raw prompt/response content by default (metadata-only safety rule).
 	if ev.Metadata != nil {
 		delete(ev.Metadata, "prompt_content")
 		delete(ev.Metadata, "response_content")
@@ -85,11 +132,21 @@ func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, error) {
 
 	ec.mu.Lock()
 	defer ec.mu.Unlock()
+	if ev.EventID != "" {
+		if _, dup := ec.seenIDs[ev.EventID]; dup {
+			return ev, true, nil
+		}
+	}
 	ec.seq++
 	if ev.EventID == "" {
-		ev.EventID = fmt.Sprintf("evt_%06d", ec.seq)
+		ev.EventID = fmt.Sprintf("evt_%d_%06d", time.Now().UnixNano(), ec.seq)
 	}
+	ec.seenIDs[ev.EventID] = struct{}{}
 	if len(ec.events) >= ec.maxInMemory {
+		evicted := ec.events[0]
+		if evicted.EventID != "" {
+			delete(ec.seenIDs, evicted.EventID)
+		}
 		copy(ec.events, ec.events[1:])
 		ec.events[len(ec.events)-1] = ev
 	} else {
@@ -105,7 +162,18 @@ func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, error) {
 			}
 		}
 	}
-	return ev, nil
+	return ev, false, nil
+}
+
+func (ec *EventCollector) SnapshotEvents() []UnifiedEvent {
+	if ec == nil {
+		return nil
+	}
+	ec.mu.Lock()
+	defer ec.mu.Unlock()
+	out := make([]UnifiedEvent, len(ec.events))
+	copy(out, ec.events)
+	return out
 }
 
 func (ec *EventCollector) Query(sessionID, taskID, traceID, eventType string, limit int) []UnifiedEvent {
@@ -189,9 +257,13 @@ func (r *Router) telemetryEvents(w http.ResponseWriter, req *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid telemetry event JSON", "invalid_request_error")
 			return
 		}
-		saved, err := r.events.Record(ev)
+		saved, dup, err := r.events.Record(ev)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
+			return
+		}
+		if dup {
+			writeJSON(w, http.StatusOK, map[string]any{"deduplicated": true, "event": saved})
 			return
 		}
 		writeJSON(w, http.StatusAccepted, saved)
@@ -210,7 +282,7 @@ func (r *Router) recordInferenceEvent(req *http.Request, modelID string, res Cha
 	if r == nil || r.events == nil {
 		return
 	}
-	_, _ = r.events.Record(UnifiedEvent{
+	_, _, _ = r.events.Record(UnifiedEvent{
 		Agent:        "evrd",
 		SessionID:    strings.TrimSpace(req.Header.Get("X-EVR-Session")),
 		TaskID:       strings.TrimSpace(req.Header.Get("X-EVR-Task")),

@@ -101,6 +101,8 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("GET /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
+	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
+	mux.Handle("GET /v1/numops/history", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
