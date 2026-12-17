@@ -40,6 +40,7 @@ type Router struct {
 	cache        *ResponseCache
 	telemetry    *TelemetryCollector
 	events       *EventCollector
+	umecp        *UMECPControlPlane
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
 }
@@ -86,6 +87,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		cache:      cache,
 		telemetry:  telemetry,
 		events:     NewEventCollectorFromEnv(),
+		umecp:      NewUMECPControlPlaneFromEnv(registry),
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
 	}
@@ -103,6 +105,13 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/numops/history", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
+	mux.Handle("GET /v1/umecp/status", r.authenticate(http.HandlerFunc(r.umecpStatus)))
+	mux.Handle("POST /v1/umecp/models", r.authenticate(http.HandlerFunc(r.umecpRegisterModel)))
+	mux.Handle("POST /v1/umecp/transition", r.authenticate(http.HandlerFunc(r.umecpTransition)))
+	mux.Handle("POST /v1/umecp/promote", r.authenticate(http.HandlerFunc(r.umecpPromote)))
+	mux.Handle("POST /v1/umecp/rollback", r.authenticate(http.HandlerFunc(r.umecpRollback)))
+	mux.Handle("POST /v1/umecp/reconcile", r.authenticate(http.HandlerFunc(r.umecpReconcile)))
+	mux.Handle("POST /v1/umecp/schedule", r.authenticate(http.HandlerFunc(r.umecpSchedule)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
