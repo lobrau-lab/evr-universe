@@ -274,6 +274,11 @@ func (r *ProviderRegistry) RecordFallback() {
 // FallbackCandidates returns healthy alternative models when a provider fails,
 // preferring already-resident workers first, then lighter models that fit
 // comfortably in unified memory.
+func isNonChatProviderID(id string) bool {
+	low := strings.ToLower(strings.TrimSpace(id))
+	return strings.Contains(low, "embed") || strings.Contains(low, "ane-router") || strings.Contains(low, "rerank")
+}
+
 func (r *ProviderRegistry) FallbackCandidates(excludeID string, needsTools bool) []string {
 	r.mu.RLock()
 	type cand struct {
@@ -297,7 +302,7 @@ func (r *ProviderRegistry) FallbackCandidates(excludeID string, needsTools bool)
 
 	var cands []cand
 	for id, b := range models {
-		if id == excludeID || !r.IsHealthy(id) {
+		if id == excludeID || isNonChatProviderID(id) || !r.IsHealthy(id) {
 			continue
 		}
 		if needsTools {
