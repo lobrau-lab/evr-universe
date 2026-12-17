@@ -14,18 +14,21 @@ import (
 )
 
 const (
-	defaultCacheMaxEntries = 256
-	defaultCacheTTL        = 15 * time.Minute
-	maxTelemetryLineBytes  = 256 << 10
+	defaultCacheMaxEntries  = 256
+	defaultCacheTTL         = 15 * time.Minute
+	defaultCachePromoteHits = 3
+	maxTelemetryLineBytes   = 256 << 10
 )
 
 type CacheStats struct {
-	Enabled    bool  `json:"enabled"`
-	MaxEntries int   `json:"max_entries"`
-	Entries    int   `json:"entries"`
-	Hits       int64 `json:"hits"`
-	Misses     int64 `json:"misses"`
-	Evictions  int64 `json:"evictions"`
+	Enabled     bool  `json:"enabled"`
+	MaxEntries  int   `json:"max_entries"`
+	Entries     int   `json:"entries"`
+	Hits        int64 `json:"hits"`
+	Misses      int64 `json:"misses"`
+	Evictions   int64 `json:"evictions"`
+	PromoteHits int   `json:"promote_hits"`
+	TTLSeconds  int   `json:"ttl_seconds"`
 }
 
 const cacheSchemaVersion = "v2"
@@ -35,6 +38,8 @@ type cachedCompletion struct {
 	result    ChatResult
 	modelID   string
 	expiresAt time.Time
+	hitCount  int
+	promoted  bool
 }
 
 type persistedCacheEntry struct {
@@ -52,6 +57,7 @@ type ResponseCache struct {
 	cacheAll    bool
 	maxEntries  int
 	ttl         time.Duration
+	promoteHits int
 	persistPath string
 	items       map[string]*list.Element
 	order       *list.List
@@ -68,12 +74,13 @@ func NewResponseCache(enabled bool, maxEntries int, ttl time.Duration, cacheAll 
 		ttl = defaultCacheTTL
 	}
 	return &ResponseCache{
-		enabled:    enabled,
-		cacheAll:   cacheAll,
-		maxEntries: maxEntries,
-		ttl:        ttl,
-		items:      make(map[string]*list.Element),
-		order:      list.New(),
+		enabled:     enabled,
+		cacheAll:    cacheAll,
+		maxEntries:  maxEntries,
+		ttl:         ttl,
+		promoteHits: defaultCachePromoteHits,
+		items:       make(map[string]*list.Element),
+		order:       list.New(),
 	}
 }
 
@@ -99,6 +106,11 @@ func NewResponseCacheFromEnv(defaultEnabled bool) *ResponseCache {
 	}
 	cacheAll := os.Getenv("EVR_CACHE_ALL") == "1"
 	c := NewResponseCache(enabled, maxEntries, ttl, cacheAll)
+	if raw := strings.TrimSpace(os.Getenv("EVR_CACHE_PROMOTE_HITS")); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 2 {
+			c.promoteHits = n
+		}
+	}
 	if enabled && strings.TrimSpace(os.Getenv("EVR_CACHE_PERSIST")) == "1" {
 		path := strings.TrimSpace(os.Getenv("EVR_CACHE_FILE"))
 		if path == "" {
@@ -171,27 +183,101 @@ func (c *ResponseCache) Key(scope, modelID string, req chatRequest) string {
 }
 
 func (c *ResponseCache) Get(key string) (ChatResult, bool) {
-	if c == nil || !c.enabled {
-		return ChatResult{}, false
+	res, _, _, ok := c.GetWithMeta(key)
+	return res, ok
+}
+
+func (c *ResponseCache) GetWithMeta(key string) (ChatResult, int, bool, bool) {
+	if c == nil {
+		return ChatResult{}, 0, false, false
 	}
 	now := time.Now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if !c.enabled {
+		return ChatResult{}, 0, false, false
+	}
 	elem, ok := c.items[key]
 	if !ok {
 		c.misses++
-		return ChatResult{}, false
+		return ChatResult{}, 0, false, false
 	}
 	entry := elem.Value.(*cachedCompletion)
 	if now.After(entry.expiresAt) {
 		c.order.Remove(elem)
 		delete(c.items, key)
 		c.misses++
-		return ChatResult{}, false
+		return ChatResult{}, 0, false, false
 	}
 	c.order.MoveToFront(elem)
 	c.hits++
-	return entry.result, true
+	entry.hitCount++
+	return entry.result, entry.hitCount, entry.promoted, true
+}
+
+func (c *ResponseCache) MarkPromoted(key string) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if elem, ok := c.items[key]; ok {
+		elem.Value.(*cachedCompletion).promoted = true
+	}
+	c.mu.Unlock()
+}
+
+func (c *ResponseCache) Enabled() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.enabled
+}
+
+func (c *ResponseCache) SetEnabled(enabled bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.enabled = enabled
+	c.mu.Unlock()
+}
+
+func (c *ResponseCache) TTLSeconds() int {
+	if c == nil {
+		return 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return int(c.ttl.Seconds())
+}
+
+func (c *ResponseCache) SetTTLSeconds(seconds int) {
+	if c == nil || seconds < 10 {
+		return
+	}
+	c.mu.Lock()
+	c.ttl = time.Duration(seconds) * time.Second
+	c.mu.Unlock()
+}
+
+func (c *ResponseCache) PromoteHits() int {
+	if c == nil {
+		return defaultCachePromoteHits
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.promoteHits
+}
+
+func (c *ResponseCache) SetPromoteHits(n int) {
+	if c == nil || n < 2 {
+		return
+	}
+	c.mu.Lock()
+	c.promoteHits = n
+	c.mu.Unlock()
 }
 
 func (c *ResponseCache) Set(key, modelID string, result ChatResult) {
@@ -296,12 +382,14 @@ func (c *ResponseCache) Stats() CacheStats {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return CacheStats{
-		Enabled:    c.enabled,
-		MaxEntries: c.maxEntries,
-		Entries:    c.order.Len(),
-		Hits:       c.hits,
-		Misses:     c.misses,
-		Evictions:  c.evictions,
+		Enabled:     c.enabled,
+		MaxEntries:  c.maxEntries,
+		Entries:     c.order.Len(),
+		Hits:        c.hits,
+		Misses:      c.misses,
+		Evictions:   c.evictions,
+		PromoteHits: c.promoteHits,
+		TTLSeconds:  int(c.ttl.Seconds()),
 	}
 }
 

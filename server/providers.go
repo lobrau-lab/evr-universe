@@ -337,6 +337,15 @@ func (r *ProviderRegistry) FallbackCandidates(excludeID string, needsTools bool)
 	return out
 }
 
+func (r *ProviderRegistry) ResidencyBudgetMB() int {
+	if r == nil {
+		return defaultResidencyBudgetMB
+	}
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	return r.residencyBudgetMB
+}
+
 func (r *ProviderRegistry) ResidencyStats() ResidencySnapshot {
 	r.residencyMu.Lock()
 	snap := ResidencySnapshot{

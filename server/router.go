@@ -95,6 +95,8 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux := http.NewServeMux()
 	mux.Handle("GET /v1/models", r.authenticateOllama(http.HandlerFunc(r.models)))
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
+	mux.Handle("GET /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
+	mux.Handle("POST /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
@@ -232,6 +234,60 @@ func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+type settingsPatch struct {
+	CacheEnabled      *bool `json:"cache_enabled,omitempty"`
+	CacheTTLSeconds   *int  `json:"cache_ttl_seconds,omitempty"`
+	CachePromoteHits  *int  `json:"cache_promote_hits,omitempty"`
+	FastPathEnabled   *bool `json:"fastpath_enabled,omitempty"`
+	ResidencyBudgetMB *int  `json:"residency_budget_mb,omitempty"`
+}
+
+func (r *Router) settings(w http.ResponseWriter, req *http.Request) {
+	if req.Method == http.MethodPost {
+		var patch settingsPatch
+		if err := decodeBody(w, req, &patch); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid settings JSON", "invalid_request_error")
+			return
+		}
+		if patch.CacheEnabled != nil && r.cache != nil {
+			r.cache.SetEnabled(*patch.CacheEnabled)
+		}
+		if patch.CacheTTLSeconds != nil && r.cache != nil {
+			if *patch.CacheTTLSeconds < 10 || *patch.CacheTTLSeconds > 86400 {
+				writeError(w, http.StatusBadRequest, "cache_ttl_seconds must be between 10 and 86400", "invalid_request_error")
+				return
+			}
+			r.cache.SetTTLSeconds(*patch.CacheTTLSeconds)
+		}
+		if patch.CachePromoteHits != nil && r.cache != nil {
+			if *patch.CachePromoteHits < 2 || *patch.CachePromoteHits > 100 {
+				writeError(w, http.StatusBadRequest, "cache_promote_hits must be between 2 and 100", "invalid_request_error")
+				return
+			}
+			r.cache.SetPromoteHits(*patch.CachePromoteHits)
+		}
+		if patch.FastPathEnabled != nil && r.fastPath != nil {
+			r.fastPath.SetEnabled(*patch.FastPathEnabled)
+		}
+		if patch.ResidencyBudgetMB != nil && r.registry != nil {
+			if *patch.ResidencyBudgetMB < 4096 || *patch.ResidencyBudgetMB > 28672 {
+				writeError(w, http.StatusBadRequest, "residency_budget_mb must be between 4096 and 28672", "invalid_request_error")
+				return
+			}
+			r.registry.SetResidencyBudgetMB(*patch.ResidencyBudgetMB)
+		}
+	}
+	fpStats := r.fastPath.Stats()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cache_enabled":       r.cache.Enabled(),
+		"cache_ttl_seconds":   r.cache.TTLSeconds(),
+		"cache_promote_hits":  r.cache.PromoteHits(),
+		"fastpath_enabled":    fpStats.Enabled,
+		"promoted_rules":      fpStats.PromotedRules,
+		"residency_budget_mb": r.registry.ResidencyBudgetMB(),
+	})
+}
+
 func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	var input chatRequest
 	if err := decodeBody(w, req, &input); err != nil {
@@ -346,8 +402,21 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	var cacheKey string
 	if cacheEligible {
 		cacheKey = r.cache.Key(agentScope, modelID, input)
-		if cached, ok := r.cache.Get(cacheKey); ok {
+		if cached, hitCount, alreadyPromoted, ok := r.cache.GetWithMeta(cacheKey); ok {
 			w.Header().Set("X-EVR-Cache", "HIT")
+			if !alreadyPromoted &&
+				r.fastPath != nil &&
+				r.fastPath.Enabled() &&
+				hitCount >= r.cache.PromoteHits() &&
+				!hasToolCalls(cached.ToolCalls) &&
+				!cached.Truncated &&
+				len(input.Messages) <= 2 {
+				if prompt := lastUserContent(input.Messages); prompt != "" && r.fastPath.PromoteRule(prompt, cached.Content) {
+					r.cache.MarkPromoted(cacheKey)
+					w.Header().Set("X-EVR-Promoted-Rule", "1")
+					logActivity("[FASTPATH] promoted cache hit -> 0-token rule (%d hits): %q", hitCount, previewText(prompt, 120))
+				}
+			}
 			finishReason := "stop"
 			if !hasToolCalls(cached.ToolCalls) {
 				cached.ToolCalls = nil

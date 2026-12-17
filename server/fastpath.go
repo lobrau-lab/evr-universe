@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -21,16 +22,19 @@ type FastPathResult struct {
 }
 
 type FastPathStats struct {
-	Enabled bool           `json:"enabled"`
-	Hits    int64          `json:"hits"`
-	ByRule  map[string]int64 `json:"by_rule,omitempty"`
+	Enabled       bool             `json:"enabled"`
+	Hits          int64            `json:"hits"`
+	PromotedRules int              `json:"promoted_rules"`
+	ByRule        map[string]int64 `json:"by_rule,omitempty"`
 }
 
 // FastPathRouter evaluates a flat, ordered set of deterministic zero-compute
 // short-circuits before waking any model worker.
 type FastPathRouter struct {
-	enabled     bool
-	lockedFacts map[string]string
+	enabled       bool
+	lockedFacts   map[string]string
+	promotedFacts map[string]string
+	promotedPath  string
 
 	mu     sync.Mutex
 	hits   int64
@@ -62,15 +66,103 @@ func NewFastPathRouterFromEnv(defaultEnabled bool) *FastPathRouter {
 			}
 		}
 	}
+	promotedPath := strings.TrimSpace(os.Getenv("EVR_PROMOTED_RULES_FILE"))
+	if promotedPath == "" {
+		if home, err := os.UserHomeDir(); err == nil && home != "" {
+			promotedPath = filepath.Join(home, ".evr", "cache", "promoted_rules.json")
+		}
+	}
+	promoted := make(map[string]string)
+	if promotedPath != "" {
+		if data, err := os.ReadFile(filepath.Clean(promotedPath)); err == nil {
+			var extra map[string]string
+			if json.Unmarshal(data, &extra) == nil {
+				for k, v := range extra {
+					k = normalizeFastPathKey(k)
+					if k != "" && strings.TrimSpace(v) != "" {
+						promoted[k] = strings.TrimSpace(v)
+						if _, exists := facts[k]; !exists {
+							facts[k] = strings.TrimSpace(v)
+						}
+					}
+				}
+			}
+		}
+	}
 	return &FastPathRouter{
-		enabled:     enabled,
-		lockedFacts: facts,
-		byRule:      make(map[string]int64),
+		enabled:       enabled,
+		lockedFacts:   facts,
+		promotedFacts: promoted,
+		promotedPath:  promotedPath,
+		byRule:        make(map[string]int64),
 	}
 }
 
 func (f *FastPathRouter) Enabled() bool {
-	return f != nil && f.enabled
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.enabled
+}
+
+func (f *FastPathRouter) SetEnabled(enabled bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.enabled = enabled
+	f.mu.Unlock()
+}
+
+func (f *FastPathRouter) SetPromotedPath(path string) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.promotedPath = strings.TrimSpace(path)
+	f.mu.Unlock()
+}
+
+// PromoteRule promotes a settled, verified cache Q&A pair into FastPathRouter's
+// 0-token rule table and persists it atomically to disk.
+func (f *FastPathRouter) PromoteRule(prompt, reply string) bool {
+	if f == nil {
+		return false
+	}
+	raw := strings.TrimSpace(prompt)
+	ans := strings.TrimSpace(reply)
+	if raw == "" || ans == "" || len(raw) > 160 || len(ans) > 2048 || strings.Contains(raw, "\n") || strings.Contains(raw, "```") {
+		return false
+	}
+	norm := normalizeFastPathKey(raw)
+	if len(norm) < 4 {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.lockedFacts == nil {
+		f.lockedFacts = make(map[string]string)
+	}
+	if f.promotedFacts == nil {
+		f.promotedFacts = make(map[string]string)
+	}
+	if existing, ok := f.lockedFacts[norm]; ok && existing == ans {
+		return false
+	}
+	f.lockedFacts[norm] = ans
+	f.promotedFacts[norm] = ans
+	if f.promotedPath != "" {
+		_ = os.MkdirAll(filepath.Dir(f.promotedPath), 0o700)
+		if data, err := json.MarshalIndent(f.promotedFacts, "", "  "); err == nil {
+			tmp := f.promotedPath + ".tmp"
+			if os.WriteFile(tmp, data, 0o600) == nil {
+				_ = os.Rename(tmp, f.promotedPath)
+			}
+		}
+	}
+	return true
 }
 
 func (f *FastPathRouter) Stats() FastPathStats {
@@ -84,9 +176,10 @@ func (f *FastPathRouter) Stats() FastPathStats {
 		byRule[k] = v
 	}
 	return FastPathStats{
-		Enabled: f.enabled,
-		Hits:    f.hits,
-		ByRule:  byRule,
+		Enabled:       f.enabled,
+		Hits:          f.hits,
+		PromotedRules: len(f.promotedFacts),
+		ByRule:        byRule,
 	}
 }
 
@@ -156,10 +249,18 @@ func (f *FastPathRouter) Match(r *Router, messages []Message) (FastPathResult, b
 		}, true
 	}
 
-	// 4. Locked project facts (exact normalized key match).
-	if fact, ok := f.lockedFacts[norm]; ok {
-		f.recordHit("locked_fact")
-		return FastPathResult{Rule: "locked_fact", Content: fact}, true
+	// 4. Locked & promoted project facts (exact normalized key match).
+	f.mu.Lock()
+	fact, ok := f.lockedFacts[norm]
+	_, isPromoted := f.promotedFacts[norm]
+	f.mu.Unlock()
+	if ok {
+		ruleName := "locked_fact"
+		if isPromoted {
+			ruleName = "promoted_rule"
+		}
+		f.recordHit(ruleName)
+		return FastPathResult{Rule: ruleName, Content: fact}, true
 	}
 
 	// 5. Pure arithmetic expressions (e.g., "2 + 2", "what is (15 * 4) + 7?", "2^10").
