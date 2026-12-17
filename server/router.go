@@ -39,6 +39,7 @@ type Router struct {
 	executor     *ActionExecutor
 	cache        *ResponseCache
 	telemetry    *TelemetryCollector
+	events       *EventCollector
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
 }
@@ -84,6 +85,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		executor:   executor,
 		cache:      cache,
 		telemetry:  telemetry,
+		events:     NewEventCollectorFromEnv(),
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
 	}
@@ -97,6 +99,8 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
 	mux.Handle("GET /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("POST /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
+	mux.Handle("GET /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
+	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
@@ -231,6 +235,7 @@ func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
 		"fastpath":     r.fastPath.Stats(),
 		"tool_pruning": r.toolPruner.Stats(),
 		"residency":    r.registry.ResidencyStats(),
+		"events":       r.events.Summary(),
 	})
 }
 
@@ -519,6 +524,11 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("X-EVR-Cache", "BYPASS")
 	}
 	r.telemetry.Record(modelID, input.Messages, result, finishReason, elapsed)
+	r.recordInferenceEvent(req, modelID, result, elapsed, "success", map[string]any{
+		"finish_reason": finishReason,
+		"cache_eligible": cacheEligible,
+		"has_tools": hasToolCalls(result.ToolCalls),
+	})
 	logActivity("[LLM] <- model=%s finish=%s duration=%s cached=%d tools=%v reply=%q", modelID, finishReason, elapsed, result.CachedTokens, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
 	if input.Stream {
 		r.writeStream(w, modelID, result, finishReason)
