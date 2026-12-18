@@ -8,7 +8,7 @@ EVR_ROOT="/Users/tk/projects/evr-universe"
 export EVR_WORKSPACE_ROOT="${EVR_WORKSPACE_ROOT:-$EVR_ROOT}"
 export EVR_PROVIDERS_FILE="${EVR_PROVIDERS_FILE:-$EVR_ROOT/providers.json}"
 export EVR_MODEL_PATH="${EVR_MODEL_PATH:-/Users/tk/projects/models/evr-v3/evr-v3-200m-code/evr-v3-200m-code.evrbin}"
-export EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-qwen:3.5}"
+export EVR_DEFAULT_MODEL="${EVR_DEFAULT_MODEL:-evr-qwen:3-coder}"
 
 export EVR_CACHE_ENABLED="${EVR_CACHE_ENABLED:-1}"
 export EVR_CACHE_PERSIST="${EVR_CACHE_PERSIST:-1}"
