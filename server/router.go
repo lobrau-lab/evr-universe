@@ -114,6 +114,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
 	mux.Handle("GET /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
 	mux.Handle("POST /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
+	mux.Handle("GET /v1/telemetry/summary", r.authenticate(http.HandlerFunc(r.telemetrySummary)))
 	mux.Handle("GET /v1/telemetry/traces/{trace_id}", r.authenticate(http.HandlerFunc(r.telemetryTrace)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/numops/stream", r.authenticate(http.HandlerFunc(r.numOpsStream)))
@@ -390,10 +391,16 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	if !strings.EqualFold(req.Header.Get("X-EVR-FastPath"), "bypass") && r.fastPath != nil {
 		if fp, matched := r.fastPath.Match(r, input.Messages); matched {
+			pathway := fp.Pathway
+			if pathway == "" {
+				pathway = "L1_deterministic"
+			}
 			w.Header().Set("X-EVR-FastPath", fp.Rule)
+			w.Header().Set("X-EVR-Pathway", pathway)
 			fpResult := ChatResult{Content: fp.Content}
-			logActivity("[FASTPATH] <- rule=%s model=%s reply=%q", fp.Rule, modelID, previewText(fp.Content, 200))
+			logActivity("[FASTPATH] <- pathway=%s rule=%s model=%s reply=%q", pathway, fp.Rule, modelID, previewText(fp.Content, 200))
 			r.recordInferenceEvent(req, modelID, fpResult, 0, "success", map[string]any{
+				"pathway":       pathway,
 				"fastpath_rule": fp.Rule,
 				"tokens_saved":  true,
 			})
@@ -445,6 +452,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		cacheKey = r.cache.Key(agentScope, modelID, input)
 		if cached, hitCount, alreadyPromoted, ok := r.cache.GetWithMeta(cacheKey); ok {
 			w.Header().Set("X-EVR-Cache", "HIT")
+			w.Header().Set("X-EVR-Pathway", "L0_cache")
 			if !alreadyPromoted &&
 				r.fastPath != nil &&
 				r.fastPath.Enabled() &&
@@ -469,6 +477,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			}
 			logActivity("[LLM] <- model=%s cache=HIT finish=%s tools=%v reply=%q", modelID, finishReason, hasToolCalls(cached.ToolCalls), previewText(cached.Content, 200))
 			r.recordInferenceEvent(req, modelID, cached, 0, "success", map[string]any{
+				"pathway":       "L0_cache",
 				"cache_hit":     true,
 				"finish_reason": finishReason,
 			})
@@ -517,6 +526,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			flush, _ := w.(http.Flusher)
 			sendSSE := func(delta map[string]any, reason any) error {
 				if !headersSent {
+					w.Header().Set("X-EVR-Pathway", "L5_neural")
 					w.Header().Set("Content-Type", "text/event-stream")
 					w.Header().Set("Cache-Control", "no-cache")
 					w.Header().Set("Connection", "keep-alive")
@@ -564,8 +574,9 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			if streamErr != nil {
 				r.registry.RecordFailure(modelID)
 				r.recordInferenceEvent(req, modelID, streamRes, elapsed, "error", map[string]any{
-					"stream": true,
-					"error":  streamErr.Error(),
+					"pathway": "L5_neural",
+					"stream":  true,
+					"error":   streamErr.Error(),
 				})
 				if !headersSent {
 					writeError(w, http.StatusInternalServerError, streamErr.Error(), "server_error")
@@ -589,6 +600,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			}
 			r.telemetry.RecordWithRequest(req, modelID, input.Messages, streamRes, finishReason, elapsed)
 			r.recordInferenceEvent(req, modelID, streamRes, elapsed, "success", map[string]any{
+				"pathway":        "L5_neural",
 				"stream":         true,
 				"finish_reason":  finishReason,
 				"cache_eligible": cacheEligible,
@@ -670,6 +682,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else {
 		finishReason = "tool_calls"
 	}
+	w.Header().Set("X-EVR-Pathway", "L5_neural")
 	if result.CachedTokens > 0 {
 		w.Header().Set("X-EVR-Cached-Tokens", strconv.Itoa(result.CachedTokens))
 	}
@@ -681,6 +694,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	r.telemetry.RecordWithRequest(req, modelID, input.Messages, result, finishReason, elapsed)
 	r.recordInferenceEvent(req, modelID, result, elapsed, "success", map[string]any{
+		"pathway":        "L5_neural",
 		"finish_reason":  finishReason,
 		"cache_eligible": cacheEligible,
 		"has_tools":      hasToolCalls(result.ToolCalls),

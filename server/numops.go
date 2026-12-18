@@ -43,10 +43,19 @@ type ModelPerfMetrics struct {
 	AvgITLMS          *float64 `json:"avg_itl_ms"`
 }
 
+type PathwayMetrics struct {
+	Requests     int      `json:"requests"`
+	Errors       int      `json:"errors"`
+	AvgLatencyMS *float64 `json:"avg_latency_ms"`
+}
+
 type InferenceMetrics struct {
 	Requests          int                         `json:"requests"`
 	Errors            int                         `json:"errors"`
 	ErrorRate         *float64                    `json:"error_rate"`
+	AvoidedRequests   int                         `json:"avoided_requests"`
+	NeuralRequests    int                         `json:"neural_requests"`
+	NIARate           *float64                    `json:"nia_rate"`
 	TotalInputTokens  int                         `json:"total_input_tokens"`
 	TotalOutputTokens int                         `json:"total_output_tokens"`
 	TotalCachedTokens int                         `json:"total_cached_tokens"`
@@ -58,6 +67,7 @@ type InferenceMetrics struct {
 	AvgTTFTMS         *float64                    `json:"avg_ttft_ms"`
 	AvgITLMS          *float64                    `json:"avg_itl_ms"`
 	ByModel           map[string]ModelPerfMetrics `json:"by_model"`
+	ByPathway         map[string]PathwayMetrics   `json:"by_pathway,omitempty"`
 }
 
 type AgentMetrics struct {
@@ -291,6 +301,11 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 		itlCount                  int
 	}
 	modelMap := make(map[string]*modelAcc)
+	type pathwayAcc struct {
+		reqs, errs int
+		latMS      float64
+	}
+	pathwayMap := make(map[string]*pathwayAcc)
 
 	rateUSD := envFloat("EVR_ELECTRICITY_USD_PER_KWH", 0.15)
 	activeWatts := envFloat("EVR_NODE_WATTS_ACTIVE", 28.0)
@@ -383,6 +398,22 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 				ma.itlSum += evITL
 				ma.itlCount++
 			}
+			pathway := eventPathway(ev)
+			pa, pok := pathwayMap[pathway]
+			if !pok {
+				pa = &pathwayAcc{}
+				pathwayMap[pathway] = pa
+			}
+			pa.reqs++
+			pa.latMS += ev.LatencyMS
+			if isFailed {
+				pa.errs++
+			}
+			if isAvoidedPathway(pathway) {
+				inf.AvoidedRequests++
+			} else {
+				inf.NeuralRequests++
+			}
 
 		case "task.completed", "agent.decision":
 			if isFailed {
@@ -432,6 +463,22 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 	// Inference aggregates
 	if inf.Requests > 0 {
 		inf.ErrorRate = floatPtr(float64(inf.Errors) / float64(inf.Requests))
+		if totalPath := inf.AvoidedRequests + inf.NeuralRequests; totalPath > 0 {
+			inf.NIARate = floatPtr(float64(inf.AvoidedRequests) / float64(totalPath))
+		}
+	}
+	if len(pathwayMap) > 0 {
+		inf.ByPathway = make(map[string]PathwayMetrics, len(pathwayMap))
+		for pName, pa := range pathwayMap {
+			pm := PathwayMetrics{
+				Requests: pa.reqs,
+				Errors:   pa.errs,
+			}
+			if pa.reqs > 0 {
+				pm.AvgLatencyMS = floatPtr(pa.latMS / float64(pa.reqs))
+			}
+			inf.ByPathway[pName] = pm
+		}
 	}
 	if len(latencies) > 0 {
 		sort.Float64s(latencies)
@@ -586,8 +633,51 @@ func (r *Router) buildNumOpsSnapshot(req *http.Request) NumOpsSnapshot {
 	return snap
 }
 
+func eventPathway(ev UnifiedEvent) string {
+	if ev.Metadata != nil {
+		if p, ok := ev.Metadata["pathway"].(string); ok && strings.TrimSpace(p) != "" {
+			return strings.TrimSpace(p)
+		}
+		if rule, ok := ev.Metadata["fastpath_rule"].(string); ok && strings.TrimSpace(rule) != "" {
+			if rule == "locked_fact" || rule == "promoted_rule" {
+				return "L0_rule"
+			}
+			return "L1_deterministic"
+		}
+		if hit, ok := ev.Metadata["cache_hit"].(bool); ok && hit {
+			return "L0_cache"
+		}
+	}
+	return "L5_neural"
+}
+
+func isAvoidedPathway(pathway string) bool {
+	return strings.HasPrefix(pathway, "L0_") || strings.HasPrefix(pathway, "L1_")
+}
+
 func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, r.buildNumOpsSnapshot(req))
+}
+
+func (r *Router) telemetrySummary(w http.ResponseWriter, req *http.Request) {
+	snap := r.buildNumOpsSnapshot(req)
+	total := snap.Inference.AvoidedRequests + snap.Inference.NeuralRequests
+	writeJSON(w, http.StatusOK, map[string]any{
+		"schema_version": "1.0",
+		"generated_at":   snap.GeneratedAt,
+		"window":         snap.Window,
+		"agent":          strings.TrimSpace(req.URL.Query().Get("agent")),
+		"nia": map[string]any{
+			"avoided_requests": snap.Inference.AvoidedRequests,
+			"neural_requests":  snap.Inference.NeuralRequests,
+			"total_requests":   total,
+			"nia_rate":         snap.Inference.NIARate,
+			"by_pathway":       snap.Inference.ByPathway,
+		},
+		"by_model":    snap.Inference.ByModel,
+		"reliability": snap.Reliability,
+		"scores":      snap.Scores,
+	})
 }
 
 // numOpsStream streams live NumOpsSnapshot frames over Server-Sent Events (SSE)

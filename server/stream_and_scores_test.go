@@ -389,3 +389,87 @@ func TestFallbackTriesMultipleCandidates(t *testing.T) {
 		t.Fatalf("expected X-EVR-Fallback-To=fb-2, got %q", got)
 	}
 }
+
+func TestPathwayHeadersAndNIASummary(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("EVR_AGENT_EVENTS_FILE", filepath.Join(tmp, "events.jsonl"))
+	t.Setenv("EVR_OUTCOMES_FILE", filepath.Join(tmp, "outcomes.jsonl"))
+	t.Setenv("EVR_SCORES_FILE", filepath.Join(tmp, "scores.jsonl"))
+	t.Setenv("EVR_FASTPATH", "1")
+	t.Setenv("EVR_CACHE_ENABLED", "1")
+	t.Setenv("EVR_PROMOTED_RULES_FILE", filepath.Join(tmp, "promoted.json"))
+
+	reg := NewProviderRegistry("stub-model", &stubFailBackend{id: "stub-model", fail: false, reply: "neural-answer"})
+	router := NewRouterWithRegistry(reg, "tok", nil, nil)
+
+	send := func(prompt string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"model":       "stub-model",
+			"temperature": 0,
+			"messages":    []map[string]string{{"role": "user", "content": prompt}},
+		})
+		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer tok")
+		req.Header.Set("X-EVR-Agent", "local-spark")
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("prompt %q failed (%d): %s", prompt, rec.Code, rec.Body.String())
+		}
+		return rec
+	}
+
+	// 1. L0 rule (locked fact)
+	if got := send("evr default port").Header().Get("X-EVR-Pathway"); got != "L0_rule" {
+		t.Fatalf("expected L0_rule, got %q", got)
+	}
+	// 2. L1 deterministic (arithmetic)
+	rMath := send("what is 125 * 48?")
+	if got := rMath.Header().Get("X-EVR-Pathway"); got != "L1_deterministic" {
+		t.Fatalf("expected L1_deterministic, got %q", got)
+	}
+	if !strings.Contains(rMath.Body.String(), "6000") {
+		t.Fatalf("expected 6000 in math response, got %s", rMath.Body.String())
+	}
+	// 3. L5 neural (novel prompt)
+	if got := send("explain Rust borrow checker lifetimes briefly").Header().Get("X-EVR-Pathway"); got != "L5_neural" {
+		t.Fatalf("expected L5_neural, got %q", got)
+	}
+	// 4. L0 cache (exact repeat of neural prompt)
+	if got := send("explain Rust borrow checker lifetimes briefly").Header().Get("X-EVR-Pathway"); got != "L0_cache" {
+		t.Fatalf("expected L0_cache on repeat, got %q", got)
+	}
+
+	// 5. Verify GET /v1/telemetry/summary computes exact NIA = 3/4 = 0.75
+	reqSum := httptest.NewRequest(http.MethodGet, "/v1/telemetry/summary?agent=local-spark", nil)
+	reqSum.Header.Set("Authorization", "Bearer tok")
+	recSum := httptest.NewRecorder()
+	router.ServeHTTP(recSum, reqSum)
+	if recSum.Code != http.StatusOK {
+		t.Fatalf("summary failed (%d): %s", recSum.Code, recSum.Body.String())
+	}
+	var payload struct {
+		NIA struct {
+			AvoidedRequests int                       `json:"avoided_requests"`
+			NeuralRequests  int                       `json:"neural_requests"`
+			TotalRequests   int                       `json:"total_requests"`
+			NIARate         *float64                  `json:"nia_rate"`
+			ByPathway       map[string]PathwayMetrics `json:"by_pathway"`
+		} `json:"nia"`
+	}
+	if err := json.Unmarshal(recSum.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode summary: %v", err)
+	}
+	if payload.NIA.AvoidedRequests != 3 || payload.NIA.NeuralRequests != 1 || payload.NIA.TotalRequests != 4 {
+		t.Fatalf("unexpected NIA counts: %+v", payload.NIA)
+	}
+	if payload.NIA.NIARate == nil || *payload.NIA.NIARate != 0.75 {
+		t.Fatalf("expected nia_rate=0.75, got %v", payload.NIA.NIARate)
+	}
+	for _, key := range []string{"L0_rule", "L1_deterministic", "L0_cache", "L5_neural"} {
+		if payload.NIA.ByPathway[key].Requests != 1 {
+			t.Fatalf("expected pathway %s count=1, got %+v", key, payload.NIA.ByPathway)
+		}
+	}
+}

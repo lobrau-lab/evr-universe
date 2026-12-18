@@ -17,6 +17,7 @@ import (
 // FastPathResult describes a zero-compute deterministic response that bypasses
 // LLM inference completely.
 type FastPathResult struct {
+	Pathway string
 	Rule    string
 	Content string
 }
@@ -26,6 +27,7 @@ type FastPathStats struct {
 	Hits          int64            `json:"hits"`
 	PromotedRules int              `json:"promoted_rules"`
 	ByRule        map[string]int64 `json:"by_rule,omitempty"`
+	ByPathway     map[string]int64 `json:"by_pathway,omitempty"`
 }
 
 // FastPathRouter evaluates a flat, ordered set of deterministic zero-compute
@@ -36,9 +38,10 @@ type FastPathRouter struct {
 	promotedFacts map[string]string
 	promotedPath  string
 
-	mu     sync.Mutex
-	hits   int64
-	byRule map[string]int64
+	mu        sync.Mutex
+	hits      int64
+	byRule    map[string]int64
+	byPathway map[string]int64
 }
 
 func NewFastPathRouterFromEnv(defaultEnabled bool) *FastPathRouter {
@@ -95,6 +98,7 @@ func NewFastPathRouterFromEnv(defaultEnabled bool) *FastPathRouter {
 		promotedFacts: promoted,
 		promotedPath:  promotedPath,
 		byRule:        make(map[string]int64),
+		byPathway:     make(map[string]int64),
 	}
 }
 
@@ -175,18 +179,29 @@ func (f *FastPathRouter) Stats() FastPathStats {
 	for k, v := range f.byRule {
 		byRule[k] = v
 	}
+	byPathway := make(map[string]int64, len(f.byPathway))
+	for k, v := range f.byPathway {
+		byPathway[k] = v
+	}
 	return FastPathStats{
 		Enabled:       f.enabled,
 		Hits:          f.hits,
 		PromotedRules: len(f.promotedFacts),
 		ByRule:        byRule,
+		ByPathway:     byPathway,
 	}
 }
 
-func (f *FastPathRouter) recordHit(rule string) {
+func (f *FastPathRouter) recordHit(pathway, rule string) {
 	f.mu.Lock()
 	f.hits++
 	f.byRule[rule]++
+	if f.byPathway == nil {
+		f.byPathway = make(map[string]int64)
+	}
+	if pathway != "" {
+		f.byPathway[pathway]++
+	}
 	f.mu.Unlock()
 }
 
@@ -210,7 +225,10 @@ func (f *FastPathRouter) Match(r *Router, messages []Message) (FastPathResult, b
 	// 1. Explicit slash commands.
 	if strings.HasPrefix(raw, "/") {
 		if res, ok := f.matchSlash(r, raw); ok {
-			f.recordHit(res.Rule)
+			if res.Pathway == "" {
+				res.Pathway = "L1_deterministic"
+			}
+			f.recordHit(res.Pathway, res.Rule)
 			return res, true
 		}
 		return FastPathResult{}, false
@@ -224,26 +242,28 @@ func (f *FastPathRouter) Match(r *Router, messages []Message) (FastPathResult, b
 	// 2. Server status / stats / model list intents.
 	switch norm {
 	case "status", "server status", "evr status", "cache stats", "telemetry stats", "residency status":
-		f.recordHit("status")
-		return FastPathResult{Rule: "status", Content: formatServerStatus(r)}, true
+		f.recordHit("L1_deterministic", "status")
+		return FastPathResult{Pathway: "L1_deterministic", Rule: "status", Content: formatServerStatus(r)}, true
 	case "models", "list models", "show models", "what models are available", "available models", "which models do you have":
-		f.recordHit("models")
-		return FastPathResult{Rule: "models", Content: formatModelList(r)}, true
+		f.recordHit("L1_deterministic", "models")
+		return FastPathResult{Pathway: "L1_deterministic", Rule: "models", Content: formatModelList(r)}, true
 	}
 
 	// 3. Local time / date queries.
 	switch norm {
 	case "time", "what time is it", "whats the time", "what is the time", "current time", "local time":
 		now := time.Now()
-		f.recordHit("time")
+		f.recordHit("L1_deterministic", "time")
 		return FastPathResult{
+			Pathway: "L1_deterministic",
 			Rule:    "time",
 			Content: fmt.Sprintf("It is %s (%s).", now.Format("3:04 PM MST"), now.Format("Monday, January 2, 2006")),
 		}, true
 	case "date", "what is today", "whats today", "what is todays date", "whats todays date", "todays date", "current date", "what day is it", "what day is today":
 		now := time.Now()
-		f.recordHit("date")
+		f.recordHit("L1_deterministic", "date")
 		return FastPathResult{
+			Pathway: "L1_deterministic",
 			Rule:    "date",
 			Content: fmt.Sprintf("Today is %s.", now.Format("Monday, January 2, 2006")),
 		}, true
@@ -259,15 +279,16 @@ func (f *FastPathRouter) Match(r *Router, messages []Message) (FastPathResult, b
 		if isPromoted {
 			ruleName = "promoted_rule"
 		}
-		f.recordHit(ruleName)
-		return FastPathResult{Rule: ruleName, Content: fact}, true
+		f.recordHit("L0_rule", ruleName)
+		return FastPathResult{Pathway: "L0_rule", Rule: ruleName, Content: fact}, true
 	}
 
 	// 5. Pure arithmetic expressions (e.g., "2 + 2", "what is (15 * 4) + 7?", "2^10").
 	if expr, ok := extractArithmeticExpr(raw); ok {
 		if val, err := evalArithmetic(expr); err == nil && !math.IsNaN(val) && !math.IsInf(val, 0) {
-			f.recordHit("math")
+			f.recordHit("L1_deterministic", "math")
 			return FastPathResult{
+				Pathway: "L1_deterministic",
 				Rule:    "math",
 				Content: formatNumber(val),
 			}, true
