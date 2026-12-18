@@ -31,7 +31,15 @@ def _resolve_snapshot_dir(path: Path) -> Path:
     return path
 
 
+_CANONICAL_MODEL_IDS = {
+    "evr-qwen-3-coder": "evr-qwen:3-coder",
+    "evr-qwen-3.5": "evr-qwen:3.5",
+}
+
+
 def _clean_model_id(raw_name: str) -> str:
+    if raw_name in _CANONICAL_MODEL_IDS:
+        return _CANONICAL_MODEL_IDS[raw_name]
     if raw_name.startswith("models--"):
         parts = raw_name[len("models--"):].split("--", 1)
         return f"{parts[0]}/{parts[1]}" if len(parts) == 2 else raw_name
