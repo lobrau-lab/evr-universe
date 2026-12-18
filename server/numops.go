@@ -659,6 +659,19 @@ func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
 	writeJSON(w, http.StatusOK, r.buildNumOpsSnapshot(req))
 }
 
+func computeHealthState(snap NumOpsSnapshot, draining bool) string {
+	if draining {
+		return "draining"
+	}
+	if snap.Inference.Requests >= 5 && float64(snap.Agent.FailureCount)/float64(snap.Inference.Requests) >= 0.25 {
+		return "degraded"
+	}
+	if snap.Hardware.RAMPercent != nil && *snap.Hardware.RAMPercent >= 85.0 {
+		return "constrained"
+	}
+	return "normal"
+}
+
 func (r *Router) telemetrySummary(w http.ResponseWriter, req *http.Request) {
 	snap := r.buildNumOpsSnapshot(req)
 	total := snap.Inference.AvoidedRequests + snap.Inference.NeuralRequests
@@ -667,6 +680,7 @@ func (r *Router) telemetrySummary(w http.ResponseWriter, req *http.Request) {
 		"generated_at":   snap.GeneratedAt,
 		"window":         snap.Window,
 		"agent":          strings.TrimSpace(req.URL.Query().Get("agent")),
+		"health_state":   computeHealthState(snap, os.Getenv("EVR_DRAINING") == "1"),
 		"nia": map[string]any{
 			"avoided_requests": snap.Inference.AvoidedRequests,
 			"neural_requests":  snap.Inference.NeuralRequests,

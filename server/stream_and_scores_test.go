@@ -718,3 +718,24 @@ raise SystemExit(0)
 		t.Fatalf("expected worker to start after gate verified, marker stat err: %v", statErr)
 	}
 }
+
+func TestTelemetrySummaryHealthState(t *testing.T) {
+	f64 := func(v float64) *float64 { return &v }
+	if got := computeHealthState(NumOpsSnapshot{}, false); got != "normal" {
+		t.Fatalf("expected normal, got %q", got)
+	}
+	if got := computeHealthState(NumOpsSnapshot{}, true); got != "draining" {
+		t.Fatalf("expected draining, got %q", got)
+	}
+	constrained := NumOpsSnapshot{Hardware: HardwareMetrics{RAMPercent: f64(88.5)}}
+	if got := computeHealthState(constrained, false); got != "constrained" {
+		t.Fatalf("expected constrained at 88.5%% RAM, got %q", got)
+	}
+	degraded := NumOpsSnapshot{
+		Inference: InferenceMetrics{Requests: 8},
+		Agent:     AgentMetrics{FailureCount: 3},
+	}
+	if got := computeHealthState(degraded, false); got != "degraded" {
+		t.Fatalf("expected degraded at 3/8 failures, got %q", got)
+	}
+}
