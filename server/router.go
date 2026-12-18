@@ -21,8 +21,8 @@ import (
 	"time"
 )
 
-const maxRequestBytes = 4 << 20
-const maxMessages = 128
+const maxRequestBytes = 16 << 20
+const maxMessages = 1024
 const maxTextBytes = 512 << 10
 const snapshotLimit = 32
 const maxAllowedTokens = 16384
@@ -323,8 +323,16 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	backend, ok := r.registry.Get(input.Model)
-	if !ok || len(input.Messages) == 0 || len(input.Messages) > maxMessages {
-		writeError(w, http.StatusBadRequest, "unsupported model or invalid messages", "invalid_request_error")
+	if !ok {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported model %q", input.Model), "model_not_found")
+		return
+	}
+	if len(input.Messages) == 0 {
+		writeError(w, http.StatusBadRequest, "messages must be a non-empty array", "invalid_messages")
+		return
+	}
+	if len(input.Messages) > maxMessages {
+		writeError(w, http.StatusBadRequest, fmt.Sprintf("too many messages: %d exceeds limit %d", len(input.Messages), maxMessages), "messages_limit_exceeded")
 		return
 	}
 	for _, message := range input.Messages {
