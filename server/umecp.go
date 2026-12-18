@@ -40,22 +40,22 @@ var validLifecycleStates = map[ModelLifecycleState]bool{
 }
 
 type ModelRecord struct {
-	ModelID          string              `json:"model_id"`
-	Version          string              `json:"version"`
-	Format           string              `json:"format"`
-	SHA256           string              `json:"sha256,omitempty"`
-	SizeMB           int                 `json:"size_mb"`
-	TargetNode       string              `json:"target_node"`
-	State            ModelLifecycleState `json:"state"`
-	Validated        bool                `json:"validated"`
-	Evaluated        bool                `json:"evaluated"`
-	Approved         bool                `json:"approved"`
-	ApprovedBy       string              `json:"approved_by,omitempty"`
-	PreviousVersion  string              `json:"previous_version,omitempty"`
-	PreviousSHA256   string              `json:"previous_sha256,omitempty"`
-	DesiredLoaded    bool                `json:"desired_loaded"`
-	EvalSummary      map[string]float64  `json:"eval_summary,omitempty"`
-	UpdatedAt        string              `json:"updated_at"`
+	ModelID         string              `json:"model_id"`
+	Version         string              `json:"version"`
+	Format          string              `json:"format"`
+	SHA256          string              `json:"sha256,omitempty"`
+	SizeMB          int                 `json:"size_mb"`
+	TargetNode      string              `json:"target_node"`
+	State           ModelLifecycleState `json:"state"`
+	Validated       bool                `json:"validated"`
+	Evaluated       bool                `json:"evaluated"`
+	Approved        bool                `json:"approved"`
+	ApprovedBy      string              `json:"approved_by,omitempty"`
+	PreviousVersion string              `json:"previous_version,omitempty"`
+	PreviousSHA256  string              `json:"previous_sha256,omitempty"`
+	DesiredLoaded   bool                `json:"desired_loaded"`
+	EvalSummary     map[string]float64  `json:"eval_summary,omitempty"`
+	UpdatedAt       string              `json:"updated_at"`
 }
 
 type NodeRecord struct {

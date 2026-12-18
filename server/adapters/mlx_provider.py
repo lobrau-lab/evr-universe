@@ -353,11 +353,11 @@ def _generate_lm(
             token_ids = list(loaded.tok.encode(prompt))
             cached_tokens = 0
             cur_offset = _cache_offset(slot.cache)
+            effective_offset = cur_offset if cur_offset is not None else len(slot.tokens)
             if (
                 slot.cache is not None
                 and slot.tokens
-                and cur_offset is not None
-                and cur_offset == len(slot.tokens)
+                and effective_offset == len(slot.tokens)
                 and len(token_ids) > 1
             ):
                 lcp = _common_prefix_len(slot.tokens, token_ids)
@@ -365,10 +365,11 @@ def _generate_lm(
                 if lcp >= len(token_ids):
                     lcp = len(token_ids) - 1
                 if lcp > 0 and can_trim_prompt_cache(slot.cache):
-                    trim_amount = cur_offset - lcp
+                    trim_amount = effective_offset - lcp
                     if trim_amount > 0:
                         trim_prompt_cache(slot.cache, trim_amount)
-                    if _cache_offset(slot.cache) == lcp:
+                    post_offset = _cache_offset(slot.cache)
+                    if post_offset is None or post_offset == lcp:
                         cached_tokens = lcp
                     else:
                         slot.cache = make_prompt_cache(loaded.model)
@@ -415,8 +416,14 @@ def _generate_lm(
 
             new_offset = _cache_offset(slot.cache)
             full_seq = token_ids + gen_ids
-            if not stopped_early and new_offset is not None and 0 < new_offset <= len(full_seq):
-                slot.tokens = full_seq[:new_offset]
+            if not stopped_early and full_seq:
+                if new_offset is None:
+                    slot.tokens = full_seq
+                elif 0 < new_offset <= len(full_seq):
+                    slot.tokens = full_seq[:new_offset]
+                else:
+                    slot.cache = None
+                    slot.tokens = []
             else:
                 slot.cache = None
                 slot.tokens = []
@@ -459,9 +466,14 @@ def _generate_vlm(
         if cache_state is None:
             while len(loaded.vlm_slots) >= _kv_slot_limit():
                 loaded.vlm_slots.popitem(last=False)
-            cache_state = _new_vlm_cache_state()
+            if slot_key == "default" and loaded.vlm_cache_state is not None:
+                cache_state = loaded.vlm_cache_state
+            else:
+                cache_state = _new_vlm_cache_state()
             if cache_state is not None:
                 loaded.vlm_slots[slot_key] = cache_state
+                if slot_key == "default":
+                    loaded.vlm_cache_state = cache_state
         else:
             loaded.vlm_slots.move_to_end(slot_key)
     use_cache = cache_state is not None
@@ -475,9 +487,13 @@ def _generate_vlm(
         fresh = _new_vlm_cache_state()
         if fresh is not None:
             loaded.vlm_slots[slot_key] = fresh
+            if slot_key == "default":
+                loaded.vlm_cache_state = fresh
             gen_kwargs["prompt_cache_state"] = fresh
         else:
             loaded.vlm_slots.pop(slot_key, None)
+            if slot_key == "default":
+                loaded.vlm_cache_state = None
             gen_kwargs.pop("prompt_cache_state", None)
         out = generate(loaded.model, loaded.tok, prompt, **gen_kwargs)
 

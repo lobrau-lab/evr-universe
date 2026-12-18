@@ -225,10 +225,10 @@ func (s *OutcomeStore) loadExisting() {
 type OutcomeWriteStatus int
 
 const (
-	OutcomeCreated OutcomeWriteStatus = http.StatusCreated
-	OutcomeReplay  OutcomeWriteStatus = http.StatusOK
+	OutcomeCreated  OutcomeWriteStatus = http.StatusCreated
+	OutcomeReplay   OutcomeWriteStatus = http.StatusOK
 	OutcomeConflict OutcomeWriteStatus = http.StatusConflict
-	OutcomeInvalid OutcomeWriteStatus = http.StatusUnprocessableEntity
+	OutcomeInvalid  OutcomeWriteStatus = http.StatusUnprocessableEntity
 )
 
 func (s *OutcomeStore) Submit(sub OutcomeSubmission) (OutcomeRecord, OutcomeWriteStatus, error) {

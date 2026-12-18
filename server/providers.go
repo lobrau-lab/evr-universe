@@ -645,6 +645,7 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 	var out ChatResult
 	var fullContent strings.Builder
 	var lastToolCalls json.RawMessage
+	toolSlots := make(map[int]*streamToolCallSlot)
 	var finishReason string
 	var firstTokenAt, lastTokenAt time.Time
 	var tokenChunks int
@@ -701,7 +702,9 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 			tokenChunks++
 			fullContent.WriteString(ch.Delta.Content)
 			if hasToolCalls(ch.Delta.ToolCalls) {
-				lastToolCalls = ch.Delta.ToolCalls
+				if !mergeStreamToolCalls(toolSlots, ch.Delta.ToolCalls) {
+					lastToolCalls = ch.Delta.ToolCalls
+				}
 			}
 			if onChunk != nil {
 				if err := onChunk(StreamChunk{
@@ -718,7 +721,11 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 		return out, err
 	}
 	out.Content = fullContent.String()
-	out.ToolCalls = lastToolCalls
+	if assembled := assembleStreamToolCalls(toolSlots); len(assembled) > 0 {
+		out.ToolCalls = assembled
+	} else {
+		out.ToolCalls = lastToolCalls
+	}
 	out.Truncated = finishReason == "length"
 	if !firstTokenAt.IsZero() && lastTokenAt.After(firstTokenAt) {
 		decodeMS := float64(lastTokenAt.Sub(firstTokenAt).Microseconds()) / 1000.0
@@ -729,6 +736,93 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 		}
 	}
 	return out, nil
+}
+
+type streamToolCallSlot struct {
+	ID   string
+	Type string
+	Name strings.Builder
+	Args strings.Builder
+}
+
+func mergeStreamToolCalls(slots map[int]*streamToolCallSlot, raw json.RawMessage) bool {
+	var deltas []struct {
+		Index    int    `json:"index"`
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(raw, &deltas); err != nil || len(deltas) == 0 {
+		return false
+	}
+	for i, d := range deltas {
+		idx := d.Index
+		if idx == 0 && i > 0 && d.ID != "" {
+			idx = i
+		}
+		slot, ok := slots[idx]
+		if !ok {
+			slot = &streamToolCallSlot{Type: "function"}
+			slots[idx] = slot
+		}
+		if d.ID != "" {
+			slot.ID = d.ID
+		}
+		if d.Type != "" {
+			slot.Type = d.Type
+		}
+		if d.Function.Name != "" {
+			slot.Name.WriteString(d.Function.Name)
+		}
+		if d.Function.Arguments != "" {
+			slot.Args.WriteString(d.Function.Arguments)
+		}
+	}
+	return true
+}
+
+func assembleStreamToolCalls(slots map[int]*streamToolCallSlot) json.RawMessage {
+	if len(slots) == 0 {
+		return nil
+	}
+	indices := make([]int, 0, len(slots))
+	for idx := range slots {
+		indices = append(indices, idx)
+	}
+	sort.Ints(indices)
+	type assembledFunc struct {
+		Name      string `json:"name"`
+		Arguments string `json:"arguments"`
+	}
+	type assembledCall struct {
+		ID       string        `json:"id"`
+		Type     string        `json:"type"`
+		Function assembledFunc `json:"function"`
+	}
+	calls := make([]assembledCall, 0, len(indices))
+	for _, idx := range indices {
+		s := slots[idx]
+		callType := s.Type
+		if callType == "" {
+			callType = "function"
+		}
+		calls = append(calls, assembledCall{
+			ID:   s.ID,
+			Type: callType,
+			Function: assembledFunc{
+				Name:      s.Name.String(),
+				Arguments: s.Args.String(),
+			},
+		})
+	}
+	b, err := json.Marshal(calls)
+	if err != nil {
+		return nil
+	}
+	return json.RawMessage(b)
 }
 
 func (b *OpenAIHTTPBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {

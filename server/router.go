@@ -623,7 +623,6 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 					break
 				}
 				r.registry.RecordFailure(fallbackID)
-				break
 			}
 		}
 	}
@@ -682,9 +681,9 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	r.telemetry.RecordWithRequest(req, modelID, input.Messages, result, finishReason, elapsed)
 	r.recordInferenceEvent(req, modelID, result, elapsed, "success", map[string]any{
-		"finish_reason": finishReason,
+		"finish_reason":  finishReason,
 		"cache_eligible": cacheEligible,
-		"has_tools": hasToolCalls(result.ToolCalls),
+		"has_tools":      hasToolCalls(result.ToolCalls),
 	})
 	logActivity("[LLM] <- model=%s finish=%s duration=%s cached=%d tools=%v reply=%q", modelID, finishReason, elapsed, result.CachedTokens, hasToolCalls(result.ToolCalls), previewText(result.Content, 200))
 	if input.Stream {

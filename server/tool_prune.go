@@ -13,10 +13,10 @@ import (
 const defaultMaxPrunedTools = 6
 
 type ToolPruneStats struct {
-	Enabled         bool  `json:"enabled"`
-	RequestsPruned  int64 `json:"requests_pruned"`
-	ToolsDropped    int64 `json:"tools_dropped"`
-	EstTokensSaved  int64 `json:"est_tokens_saved"`
+	Enabled        bool  `json:"enabled"`
+	RequestsPruned int64 `json:"requests_pruned"`
+	ToolsDropped   int64 `json:"tools_dropped"`
+	EstTokensSaved int64 `json:"est_tokens_saved"`
 }
 
 type ToolPruner struct {

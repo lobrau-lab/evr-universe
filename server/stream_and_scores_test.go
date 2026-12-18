@@ -2,7 +2,9 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -282,5 +284,108 @@ func TestNumOpsSeparateTTFTITLTPS(t *testing.T) {
 	mp := snap.Inference.ByModel["EVR-LUNI"]
 	if mp.AvgTTFTMS == nil || *mp.AvgTTFTMS != 100.0 || mp.AvgITLMS == nil || *mp.AvgITLMS != 25.0 {
 		t.Fatalf("expected per-model ttft=100.0 itl=25.0, got %+v", mp)
+	}
+}
+
+func TestStreamToolCallsAccumulatedAcrossChunks(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		lines := []string{
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"read_file","arguments":"{\"path\":"}}]},"finish_reason":null}]}`,
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"a.go\"}"}}]},"finish_reason":null}]}`,
+			`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call_2","type":"function","function":{"name":"list_dir","arguments":"{\"dir\":\".\"}"}}]},"finish_reason":"tool_calls"}]}`,
+			`data: [DONE]`,
+		}
+		for _, ln := range lines {
+			_, _ = fmt.Fprintln(w, ln)
+			_, _ = fmt.Fprintln(w)
+		}
+	}))
+	defer upstream.Close()
+
+	backend, err := NewOpenAIHTTPBackend(ProviderSpec{
+		ID:      "mock-tools",
+		Kind:    "openai",
+		BaseURL: upstream.URL,
+		Model:   "mock-tools",
+	})
+	if err != nil {
+		t.Fatalf("NewOpenAIHTTPBackend failed: %v", err)
+	}
+	res, err := backend.GenerateChatStream(context.Background(), []Message{{Role: "user", Content: "check"}}, GenerateOptions{MaxTokens: 64}, nil, nil)
+	if err != nil {
+		t.Fatalf("GenerateChatStream failed: %v", err)
+	}
+	var calls []struct {
+		ID       string `json:"id"`
+		Type     string `json:"type"`
+		Function struct {
+			Name      string `json:"name"`
+			Arguments string `json:"arguments"`
+		} `json:"function"`
+	}
+	if err := json.Unmarshal(res.ToolCalls, &calls); err != nil {
+		t.Fatalf("expected valid JSON tool_calls, got %q: %v", string(res.ToolCalls), err)
+	}
+	if len(calls) != 2 {
+		t.Fatalf("expected 2 accumulated tool calls, got %d (%s)", len(calls), string(res.ToolCalls))
+	}
+	if calls[0].ID != "call_1" || calls[0].Function.Name != "read_file" || calls[0].Function.Arguments != `{"path":"a.go"}` {
+		t.Fatalf("unexpected first tool call: %+v", calls[0])
+	}
+	if calls[1].ID != "call_2" || calls[1].Function.Name != "list_dir" || calls[1].Function.Arguments != `{"dir":"."}` {
+		t.Fatalf("unexpected second tool call: %+v", calls[1])
+	}
+}
+
+type stubFailBackend struct {
+	id    string
+	fail  bool
+	reply string
+}
+
+func (s *stubFailBackend) Info() ModelInfo {
+	return ModelInfo{ID: s.id, Provider: "stub", Object: "model"}
+}
+func (s *stubFailBackend) Generate(_ context.Context, _ []Message) (string, error) {
+	if s.fail {
+		return "", errors.New("boom")
+	}
+	return s.reply, nil
+}
+func (s *stubFailBackend) Embed(_ context.Context, _ []string) ([][]float32, error) {
+	return nil, errors.New("not supported")
+}
+func (s *stubFailBackend) Snapshot() ([]byte, error) { return nil, nil }
+func (s *stubFailBackend) Restore(_ []byte) error    { return nil }
+
+func TestFallbackTriesMultipleCandidates(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("EVR_AGENT_EVENTS_FILE", filepath.Join(tmp, "events.jsonl"))
+	t.Setenv("EVR_OUTCOMES_FILE", filepath.Join(tmp, "outcomes.jsonl"))
+	t.Setenv("EVR_SCORES_FILE", filepath.Join(tmp, "scores.jsonl"))
+	t.Setenv("EVR_AUTO_FALLBACK", "1")
+
+	reg := NewProviderRegistry("primary", &stubFailBackend{id: "primary", fail: true})
+	reg.Register("fb-1", "stub", &stubFailBackend{id: "fb-1", fail: true})
+	reg.Register("fb-2", "stub", &stubFailBackend{id: "fb-2", fail: false, reply: "recovered-by-second"})
+
+	router := NewRouterWithRegistry(reg, "tok", nil, nil)
+	body := `{"model":"primary","messages":[{"role":"user","content":"hello"}],"stream":false}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewBufferString(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 after second fallback succeeded, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "recovered-by-second") {
+		t.Fatalf("expected reply from second fallback candidate, got %s", rec.Body.String())
+	}
+	if got := rec.Header().Get("X-EVR-Fallback-To"); got != "fb-2" {
+		t.Fatalf("expected X-EVR-Fallback-To=fb-2, got %q", got)
 	}
 }

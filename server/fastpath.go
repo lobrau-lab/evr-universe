@@ -47,11 +47,11 @@ func NewFastPathRouterFromEnv(defaultEnabled bool) *FastPathRouter {
 		enabled = v != "0" && !strings.EqualFold(v, "false")
 	}
 	facts := map[string]string{
-		"evr default port":    "The EVR Universal Server defaults to loopback 127.0.0.1:8080 (override with EVR_ADDR).",
-		"evr server port":     "The EVR Universal Server defaults to loopback 127.0.0.1:8080 (override with EVR_ADDR).",
-		"evr default model":   "The default high-capability local model is mlx-community/Qwen3.5-35B-A3B-4bit; override with EVR_DEFAULT_MODEL.",
-		"evr telemetry path":  "Telemetry interactions are logged to ~/.evr/telemetry/interactions.jsonl (override with EVR_TELEMETRY_FILE).",
-		"evr memory budget":   "Default resident worker memory budget is 24576 MB (24 GB) to keep 32 GB Apple Silicon systems out of swap (override with EVR_RESIDENCY_BUDGET_MB).",
+		"evr default port":   "The EVR Universal Server defaults to loopback 127.0.0.1:8080 (override with EVR_ADDR).",
+		"evr server port":    "The EVR Universal Server defaults to loopback 127.0.0.1:8080 (override with EVR_ADDR).",
+		"evr default model":  "The default high-capability local model is mlx-community/Qwen3.5-35B-A3B-4bit; override with EVR_DEFAULT_MODEL.",
+		"evr telemetry path": "Telemetry interactions are logged to ~/.evr/telemetry/interactions.jsonl (override with EVR_TELEMETRY_FILE).",
+		"evr memory budget":  "Default resident worker memory budget is 24576 MB (24 GB) to keep 32 GB Apple Silicon systems out of swap (override with EVR_RESIDENCY_BUDGET_MB).",
 	}
 	if path := strings.TrimSpace(os.Getenv("EVR_LOCKED_FACTS_FILE")); path != "" {
 		if data, err := os.ReadFile(path); err == nil {
@@ -309,7 +309,7 @@ func (f *FastPathRouter) matchSlash(r *Router, raw string) (FastPathResult, bool
 		}, true
 	case "/help":
 		return FastPathResult{
-			Rule: "slash_help",
+			Rule:    "slash_help",
 			Content: "Fast-path commands: `/status` (server/cache/residency stats), `/models` (list models), `/model [id]` (show or switch default model), `/time` (local time/date). Send header `X-EVR-FastPath: bypass` to force LLM inference.",
 		}, true
 	default:

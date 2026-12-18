@@ -20,12 +20,12 @@ import (
 // to Nova-Claw HUD, /monitor, web dashboards, and CLI tools.
 // Unavailable hardware/rate fields are pointers so JSON encodes `null` (never fabricated 0).
 type NumOpsSnapshot struct {
-	SchemaVersion string           `json:"schema_version"`
-	GeneratedAt   string           `json:"generated_at"`
-	NodeID        string           `json:"node_id"`
-	Window        string           `json:"window"`
-	Inference     InferenceMetrics `json:"inference"`
-	Agent         AgentMetrics     `json:"agent"`
+	SchemaVersion string                    `json:"schema_version"`
+	GeneratedAt   string                    `json:"generated_at"`
+	NodeID        string                    `json:"node_id"`
+	Window        string                    `json:"window"`
+	Inference     InferenceMetrics          `json:"inference"`
+	Agent         AgentMetrics              `json:"agent"`
 	Hardware      HardwareMetrics           `json:"hardware"`
 	Cost          CostMetrics               `json:"cost"`
 	Scores        *ScoreSummary             `json:"scores,omitempty"`
