@@ -1,3 +1,25 @@
+## Original Development, Independence & Third-Party Policy
+
+EVR Universe is an independently conceived and developed project under its own identity and ownership.
+
+Its intended development principle is original creation from the ground up. Project-specific implementations, architectures, model experiments, interfaces, documentation, and original assets are developed specifically for EVR Universe rather than assembled from or rebranded from preexisting third-party products.
+
+### Independent Intellectual Property
+
+EVR Universe does not claim ownership of unrelated third-party intellectual property. Its own original work is distinguished from external technologies, standards, and infrastructure that may exist in the broader computing ecosystem.
+
+The project does not represent itself as affiliated with, sponsored by, endorsed by, or commercially associated with another company's brand or products.
+
+### Third-Party Model Procurement
+
+EVR Universe does not provide a third-party model marketplace, model brokerage, model procurement service, or bundled third-party model downloads.
+
+Its model-development direction prioritizes original model research and independently developed model artifacts.
+
+### Originality and Provenance
+
+Claims of originality are subject to verifiable development history, source provenance, dependency inventories, licensing records, and artifact documentation. No claim of complete third-party independence should be interpreted as established until those records support it.
+
 ---
 license: other
 license_name: evr-attribution-commercial-1.0
