@@ -19,7 +19,7 @@ const (
 	defaultCacheMaxEntries  = 256
 	defaultCacheTTL         = 15 * time.Minute
 	defaultCachePromoteHits = 3
-	maxTelemetryLineBytes   = 256 << 10
+	maxTelemetryLineBytes   = 2 << 20
 )
 
 type CacheStats struct {
@@ -414,6 +414,11 @@ type TelemetryRecord struct {
 	Model         string          `json:"model"`
 	Route         string          `json:"route"`
 	DurationMS    int64           `json:"duration_ms"`
+	TTFTMS        float64         `json:"ttft_ms,omitempty"`
+	ITLMS         float64         `json:"itl_ms,omitempty"`
+	InputTokens   int             `json:"input_tokens,omitempty"`
+	OutputTokens  int             `json:"output_tokens,omitempty"`
+	CachedTokens  int             `json:"cached_tokens,omitempty"`
 	FinishReason  string          `json:"finish_reason"`
 	PromptClipped bool            `json:"prompt_clipped,omitempty"`
 	Messages      []Message       `json:"messages"`
@@ -491,6 +496,11 @@ func (t *TelemetryCollector) RecordWithRequest(req *http.Request, modelID string
 		Model:         modelID,
 		Route:         route,
 		DurationMS:    duration.Milliseconds(),
+		TTFTMS:        result.TTFTMS,
+		ITLMS:         result.ITLMS,
+		InputTokens:   result.PromptTokens,
+		OutputTokens:  result.CompletionTokens,
+		CachedTokens:  result.CachedTokens,
 		FinishReason:  finishReason,
 		PromptClipped: result.PromptClipped,
 		Messages:      messages,

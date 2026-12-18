@@ -1,6 +1,8 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"os"
@@ -24,9 +26,10 @@ type NumOpsSnapshot struct {
 	Window        string           `json:"window"`
 	Inference     InferenceMetrics `json:"inference"`
 	Agent         AgentMetrics     `json:"agent"`
-	Hardware      HardwareMetrics  `json:"hardware"`
-	Cost          CostMetrics      `json:"cost"`
-	Scores        *ScoreSummary    `json:"scores,omitempty"`
+	Hardware      HardwareMetrics           `json:"hardware"`
+	Cost          CostMetrics               `json:"cost"`
+	Scores        *ScoreSummary             `json:"scores,omitempty"`
+	Reliability   *ReliabilityDecomposition `json:"reliability,omitempty"`
 }
 
 type ModelPerfMetrics struct {
@@ -560,7 +563,7 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 	}
 }
 
-func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
+func (r *Router) buildNumOpsSnapshot(req *http.Request) NumOpsSnapshot {
 	q := req.URL.Query()
 	snap := computeNumOpsSnapshot(
 		r.events.SnapshotEvents(),
@@ -573,5 +576,69 @@ func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
 		s := r.scores.Summary()
 		snap.Scores = &s
 	}
-	writeJSON(w, http.StatusOK, snap)
+	if r.outcomes != nil {
+		if agg := r.outcomes.Aggregate(); agg != nil {
+			if pt, ok := agg["per_task"].(AggregateBucket); ok && pt.Reliability != nil {
+				snap.Reliability = pt.Reliability
+			}
+		}
+	}
+	return snap
+}
+
+func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
+	writeJSON(w, http.StatusOK, r.buildNumOpsSnapshot(req))
+}
+
+// numOpsStream streams live NumOpsSnapshot frames over Server-Sent Events (SSE)
+// so claw and spark floating HUDs stay auto-connected and continuously updated.
+func (r *Router) numOpsStream(w http.ResponseWriter, req *http.Request) {
+	intervalMS := 1500
+	if raw := strings.TrimSpace(req.URL.Query().Get("interval_ms")); raw != "" {
+		if v, err := strconv.Atoi(raw); err == nil {
+			if v < 500 {
+				v = 500
+			}
+			if v > 10000 {
+				v = 10000
+			}
+			intervalMS = v
+		}
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
+	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+
+	emit := func() bool {
+		snap := r.buildNumOpsSnapshot(req)
+		data, err := json.Marshal(snap)
+		if err != nil {
+			return false
+		}
+		if _, err := fmt.Fprintf(w, "event: numops\ndata: %s\n\n", data); err != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		return true
+	}
+
+	if !emit() {
+		return
+	}
+	ticker := time.NewTicker(time.Duration(intervalMS) * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-req.Context().Done():
+			return
+		case <-ticker.C:
+			if !emit() {
+				return
+			}
+		}
+	}
 }

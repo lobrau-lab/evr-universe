@@ -116,6 +116,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
 	mux.Handle("GET /v1/telemetry/traces/{trace_id}", r.authenticate(http.HandlerFunc(r.telemetryTrace)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
+	mux.Handle("GET /v1/numops/stream", r.authenticate(http.HandlerFunc(r.numOpsStream)))
 	mux.Handle("GET /v1/numops/history", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/umecp/status", r.authenticate(http.HandlerFunc(r.umecpStatus)))
 	mux.Handle("POST /v1/umecp/models", r.authenticate(http.HandlerFunc(r.umecpRegisterModel)))
