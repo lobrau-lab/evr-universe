@@ -26,6 +26,7 @@ type NumOpsSnapshot struct {
 	Agent         AgentMetrics     `json:"agent"`
 	Hardware      HardwareMetrics  `json:"hardware"`
 	Cost          CostMetrics      `json:"cost"`
+	Scores        *ScoreSummary    `json:"scores,omitempty"`
 }
 
 type ModelPerfMetrics struct {
@@ -534,5 +535,9 @@ func (r *Router) numOpsSnapshot(w http.ResponseWriter, req *http.Request) {
 		q.Get("model"),
 		q.Get("agent"),
 	)
+	if r.scores != nil {
+		s := r.scores.Summary()
+		snap.Scores = &s
+	}
 	writeJSON(w, http.StatusOK, snap)
 }

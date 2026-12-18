@@ -41,6 +41,7 @@ type Router struct {
 	telemetry    *TelemetryCollector
 	events       *EventCollector
 	outcomes     *OutcomeStore
+	scores       *ScoreStore
 	umecp        *UMECPControlPlane
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
@@ -89,6 +90,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		telemetry:  telemetry,
 		events:     NewEventCollectorFromEnv(),
 		outcomes:   NewOutcomeStoreFromEnv(),
+		scores:     NewScoreStoreFromEnv(),
 		umecp:      NewUMECPControlPlaneFromEnv(registry),
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
@@ -110,6 +112,8 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("GET /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
 	mux.Handle("POST /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
+	mux.Handle("GET /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
+	mux.Handle("POST /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
 	mux.Handle("GET /v1/telemetry/traces/{trace_id}", r.authenticate(http.HandlerFunc(r.telemetryTrace)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/numops/history", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
@@ -482,6 +486,110 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	logActivity("[LLM] -> model=%s scope=%s messages=%d tools=%v stream=%v user=%q", modelID, agentScope, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
 	callCtx := withSessionID(req.Context(), agentScope)
+
+	// True incremental SSE streaming when client requests stream=true and backend supports StreamingBackend.
+	if input.Stream {
+		if sb, ok := backend.(StreamingBackend); ok {
+			rawID, idErr := requestID()
+			if idErr != nil {
+				writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
+				return
+			}
+			releaseGuard, guardErr := r.registry.AcquireMemoryGuard(callCtx, modelID)
+			if guardErr != nil {
+				writeError(w, http.StatusServiceUnavailable, guardErr.Error(), "server_error")
+				return
+			}
+			defer releaseGuard()
+			unlockModel := r.lockModel(modelID)
+			defer unlockModel()
+
+			headersSent := false
+			flush, _ := w.(http.Flusher)
+			sendSSE := func(delta map[string]any, reason any) error {
+				if !headersSent {
+					w.Header().Set("Content-Type", "text/event-stream")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.Header().Set("Connection", "keep-alive")
+					w.WriteHeader(http.StatusOK)
+					headersSent = true
+				}
+				frame, err := json.Marshal(map[string]any{
+					"id":      "chatcmpl-" + rawID,
+					"object":  "chat.completion.chunk",
+					"created": time.Now().Unix(),
+					"model":   modelID,
+					"choices": []any{map[string]any{"index": 0, "delta": delta, "finish_reason": reason}},
+				})
+				if err != nil {
+					return err
+				}
+				if _, err := fmt.Fprintf(w, "data: %s\n\n", frame); err != nil {
+					return err
+				}
+				if flush != nil {
+					flush.Flush()
+				}
+				return nil
+			}
+
+			sentRole := false
+			streamRes, streamErr := sb.GenerateChatStream(callCtx, applyInputPolicy(enriched), opts, effectiveTools, func(ch StreamChunk) error {
+				delta := map[string]any{}
+				if !sentRole {
+					delta["role"] = "assistant"
+					sentRole = true
+				}
+				if ch.DeltaContent != "" {
+					delta["content"] = ch.DeltaContent
+				}
+				if hasToolCalls(ch.ToolCalls) {
+					var calls any
+					if json.Unmarshal(ch.ToolCalls, &calls) == nil {
+						delta["tool_calls"] = calls
+					}
+				}
+				return sendSSE(delta, nil)
+			})
+			elapsed := time.Since(startedAt).Round(time.Millisecond)
+			if streamErr != nil {
+				r.registry.RecordFailure(modelID)
+				r.recordInferenceEvent(req, modelID, streamRes, elapsed, "error", map[string]any{
+					"stream": true,
+					"error":  streamErr.Error(),
+				})
+				if !headersSent {
+					writeError(w, http.StatusInternalServerError, streamErr.Error(), "server_error")
+				}
+				return
+			}
+			r.registry.RecordSuccess(modelID)
+			finishReason := "stop"
+			if hasToolCalls(streamRes.ToolCalls) {
+				finishReason = "tool_calls"
+			} else if streamRes.Truncated {
+				finishReason = "length"
+			}
+			_ = sendSSE(map[string]any{}, finishReason)
+			_, _ = io.WriteString(w, "data: [DONE]\n\n")
+			if flush != nil {
+				flush.Flush()
+			}
+			if cacheEligible {
+				r.cache.Set(cacheKey, modelID, streamRes)
+			}
+			r.telemetry.RecordWithRequest(req, modelID, input.Messages, streamRes, finishReason, elapsed)
+			r.recordInferenceEvent(req, modelID, streamRes, elapsed, "success", map[string]any{
+				"stream":         true,
+				"finish_reason":  finishReason,
+				"cache_eligible": cacheEligible,
+				"has_tools":      hasToolCalls(streamRes.ToolCalls),
+			})
+			logActivity("[LLM] <- model=%s stream=true ttft=%.1fms finish=%s duration=%s", modelID, streamRes.TTFTMS, finishReason, elapsed)
+			return
+		}
+	}
+
 	result, err := r.invokeBackend(callCtx, modelID, backend, enriched, opts, effectiveTools, samplingRequested(input))
 	if err == nil && (result.Content != "" || len(result.ToolCalls) > 0) {
 		r.registry.RecordSuccess(modelID)

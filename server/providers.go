@@ -589,6 +589,134 @@ func (b *OpenAIHTTPBackend) GenerateChat(ctx context.Context, messages []Message
 	}, nil
 }
 
+// GenerateChatStream performs true incremental SSE streaming from an upstream
+// OpenAI-compatible provider, measuring real time-to-first-token (ttft_ms) and
+// forwarding each token delta immediately via onChunk.
+func (b *OpenAIHTTPBackend) GenerateChatStream(
+	ctx context.Context,
+	messages []Message,
+	opts GenerateOptions,
+	tools json.RawMessage,
+	onChunk func(StreamChunk) error,
+) (ChatResult, error) {
+	request := map[string]any{
+		"model":          b.model,
+		"messages":       messages,
+		"stream":         true,
+		"stream_options": map[string]any{"include_usage": true},
+	}
+	if opts.MaxTokens > 0 {
+		request["max_tokens"] = opts.MaxTokens
+	}
+	if opts.Temperature >= 0 {
+		request["temperature"] = opts.Temperature
+	}
+	if len(tools) > 0 && string(tools) != "null" {
+		request["tools"] = tools
+	}
+	body, err := json.Marshal(request)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, b.baseURL+b.chatPath, bytes.NewReader(body))
+	if err != nil {
+		return ChatResult{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "text/event-stream")
+	if b.apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+b.apiKey)
+	}
+	for k, v := range b.headers {
+		req.Header.Set(k, v)
+	}
+
+	started := time.Now()
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return ChatResult{}, fmt.Errorf("upstream HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+
+	var out ChatResult
+	var fullContent strings.Builder
+	var lastToolCalls json.RawMessage
+	var finishReason string
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 64<<10), 2<<20)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if !strings.HasPrefix(line, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+		if payload == "" || payload == "[DONE]" {
+			continue
+		}
+		var chunk struct {
+			Choices []struct {
+				Delta struct {
+					Content   string          `json:"content"`
+					ToolCalls json.RawMessage `json:"tool_calls,omitempty"`
+				} `json:"delta"`
+				FinishReason string `json:"finish_reason"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens        int `json:"prompt_tokens"`
+				CompletionTokens    int `json:"completion_tokens"`
+				PromptTokensDetails struct {
+					CachedTokens int `json:"cached_tokens"`
+				} `json:"prompt_tokens_details"`
+			} `json:"usage"`
+		}
+		if err := json.Unmarshal([]byte(payload), &chunk); err != nil {
+			continue
+		}
+		if chunk.Usage != nil {
+			out.PromptTokens = chunk.Usage.PromptTokens
+			out.CompletionTokens = chunk.Usage.CompletionTokens
+			out.CachedTokens = chunk.Usage.PromptTokensDetails.CachedTokens
+		}
+		if len(chunk.Choices) == 0 {
+			continue
+		}
+		ch := chunk.Choices[0]
+		if ch.FinishReason != "" {
+			finishReason = ch.FinishReason
+		}
+		if ch.Delta.Content != "" || hasToolCalls(ch.Delta.ToolCalls) {
+			if out.TTFTMS == 0 {
+				out.TTFTMS = float64(time.Since(started).Microseconds()) / 1000.0
+			}
+			fullContent.WriteString(ch.Delta.Content)
+			if hasToolCalls(ch.Delta.ToolCalls) {
+				lastToolCalls = ch.Delta.ToolCalls
+			}
+			if onChunk != nil {
+				if err := onChunk(StreamChunk{
+					DeltaContent: ch.Delta.Content,
+					ToolCalls:    ch.Delta.ToolCalls,
+					FinishReason: ch.FinishReason,
+				}); err != nil {
+					return out, err
+				}
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return out, err
+	}
+	out.Content = fullContent.String()
+	out.ToolCalls = lastToolCalls
+	out.Truncated = finishReason == "length"
+	return out, nil
+}
+
 func (b *OpenAIHTTPBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {
 	request := map[string]any{"model": b.model, "input": inputs}
 	var response struct {

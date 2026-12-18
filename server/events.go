@@ -456,6 +456,7 @@ func (r *Router) recordInferenceEvent(req *http.Request, modelID string, res Cha
 		OutputTokens: res.CompletionTokens,
 		CachedTokens: res.CachedTokens,
 		LatencyMS:    float64(latency.Microseconds()) / 1000.0,
+		TTFTMS:       res.TTFTMS,
 		Metadata:     meta,
 	})
 }

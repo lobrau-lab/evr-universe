@@ -28,12 +28,23 @@ type ChatResult struct {
 	PromptTokens     int             `json:"prompt_tokens,omitempty"`
 	CompletionTokens int             `json:"completion_tokens,omitempty"`
 	CachedTokens     int             `json:"cached_tokens,omitempty"`
+	TTFTMS           float64         `json:"ttft_ms,omitempty"`
 	// Truncated reports that generation stopped because it hit the output
 	// token limit rather than finishing, so the API can say "length".
 	Truncated bool `json:"-"`
 	// PromptClipped reports that the context window could not hold the whole
 	// conversation, so older content was dropped before inference.
 	PromptClipped bool `json:"-"`
+}
+
+type StreamChunk struct {
+	DeltaContent string
+	ToolCalls    json.RawMessage
+	FinishReason string
+}
+
+type StreamingBackend interface {
+	GenerateChatStream(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage, onChunk func(StreamChunk) error) (ChatResult, error)
 }
 
 type BackendEngine interface {
