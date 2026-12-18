@@ -987,9 +987,12 @@ type commandRequest struct {
 	Tools       json.RawMessage `json:"tools,omitempty"`
 	MaxTokens   int             `json:"max_tokens,omitempty"`
 	Temperature *float64        `json:"temperature,omitempty"`
+	Stream      bool            `json:"stream,omitempty"`
 }
 
 type commandResponse struct {
+	Delta            string          `json:"delta,omitempty"`
+	Done             bool            `json:"done,omitempty"`
 	Content          string          `json:"content,omitempty"`
 	ToolCalls        json.RawMessage `json:"tool_calls,omitempty"`
 	Truncated        bool            `json:"truncated,omitempty"`
@@ -1174,6 +1177,190 @@ func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, o
 		CachedTokens:     response.CachedTokens,
 		Truncated:        response.Truncated,
 	}, err
+}
+
+func indexToolCallsForStream(raw json.RawMessage) json.RawMessage {
+	var calls []map[string]any
+	if err := json.Unmarshal(raw, &calls); err != nil || len(calls) == 0 {
+		return raw
+	}
+	for i := range calls {
+		if _, exists := calls[i]["index"]; !exists {
+			calls[i]["index"] = i
+		}
+	}
+	out, err := json.Marshal(calls)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage, onChunk func(StreamChunk) error) (ChatResult, error) {
+	if !b.persistent {
+		startedAt := time.Now()
+		res, err := b.GenerateChat(ctx, messages, opts, tools)
+		if err != nil {
+			return res, err
+		}
+		res.TTFTMS = float64(time.Since(startedAt).Microseconds()) / 1000.0
+		if onChunk != nil {
+			if res.Content != "" {
+				if err := onChunk(StreamChunk{DeltaContent: res.Content}); err != nil {
+					return res, err
+				}
+			}
+			if hasToolCalls(res.ToolCalls) {
+				if err := onChunk(StreamChunk{ToolCalls: indexToolCallsForStream(res.ToolCalls)}); err != nil {
+					return res, err
+				}
+			}
+		}
+		return res, nil
+	}
+
+	req := commandRequest{
+		Operation: "chat",
+		SessionID: sessionIDFromContext(ctx),
+		Messages:  messages,
+		Tools:     tools,
+		MaxTokens: opts.MaxTokens,
+		Stream:    true,
+	}
+	if opts.Temperature >= 0 {
+		temp := opts.Temperature
+		req.Temperature = &temp
+	}
+	body, err := json.Marshal(req)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	body = append(body, '\n')
+
+	ctx, cancel := context.WithTimeout(ctx, b.timeout)
+	defer cancel()
+
+	b.workerMu.Lock()
+	defer b.workerMu.Unlock()
+
+	var lastErr error
+	for attempt := 0; attempt < 2; attempt++ {
+		if b.worker == nil {
+			if err := b.startWorkerLocked(ctx); err != nil {
+				return ChatResult{}, err
+			}
+		}
+		worker := b.worker
+		startedAt := time.Now()
+		if _, err := worker.stdin.Write(body); err != nil {
+			lastErr = err
+			b.killWorkerLocked()
+			continue
+		}
+
+		var (
+			contentBuf     strings.Builder
+			ttftMS         float64
+			lastTokenAt    time.Time
+			tokenChunks    int
+			emittedContent bool
+			retryAttempt   bool
+		)
+		for {
+			line, err := worker.readLine(ctx)
+			if err != nil {
+				lastErr = err
+				b.killWorkerLocked()
+				if ctx.Err() != nil {
+					return ChatResult{}, ctx.Err()
+				}
+				if !emittedContent && attempt == 0 {
+					retryAttempt = true
+					break
+				}
+				return ChatResult{}, fmt.Errorf("provider worker stream: %w", err)
+			}
+			if len(line) > maxProviderResponseBytes {
+				b.killWorkerLocked()
+				return ChatResult{}, errors.New("provider worker response exceeded size limit")
+			}
+			var response commandResponse
+			if err := json.Unmarshal([]byte(line), &response); err != nil {
+				b.killWorkerLocked()
+				return ChatResult{}, fmt.Errorf("decode provider worker response: %w", err)
+			}
+			if response.Error != "" {
+				return ChatResult{}, fmt.Errorf("provider worker: %s", response.Error)
+			}
+			if response.Delta != "" && !response.Done {
+				now := time.Now()
+				if ttftMS == 0 {
+					ttftMS = float64(now.Sub(startedAt).Microseconds()) / 1000.0
+				}
+				lastTokenAt = now
+				tokenChunks++
+				contentBuf.WriteString(response.Delta)
+				emittedContent = true
+				if onChunk != nil {
+					if err := onChunk(StreamChunk{DeltaContent: response.Delta}); err != nil {
+						b.killWorkerLocked()
+						return ChatResult{}, err
+					}
+				}
+				continue
+			}
+
+			// Final frame (response.Done == true) or legacy single-line worker response.
+			if b.registry != nil {
+				b.registry.touchResident(b.specID)
+			}
+			if !emittedContent && response.Content != "" {
+				if ttftMS == 0 {
+					ttftMS = float64(time.Since(startedAt).Microseconds()) / 1000.0
+				}
+				if onChunk != nil {
+					if err := onChunk(StreamChunk{DeltaContent: response.Content}); err != nil {
+						return ChatResult{}, err
+					}
+				}
+			}
+			if hasToolCalls(response.ToolCalls) {
+				if ttftMS == 0 {
+					ttftMS = float64(time.Since(startedAt).Microseconds()) / 1000.0
+				}
+				if onChunk != nil {
+					if err := onChunk(StreamChunk{ToolCalls: indexToolCallsForStream(response.ToolCalls)}); err != nil {
+						return ChatResult{}, err
+					}
+				}
+			}
+			var itlMS float64
+			if tokenChunks > 1 && !lastTokenAt.IsZero() {
+				genMS := float64(lastTokenAt.Sub(startedAt).Microseconds())/1000.0 - ttftMS
+				if genMS > 0 {
+					itlMS = genMS / float64(tokenChunks-1)
+				}
+			}
+			finalContent := response.Content
+			if finalContent == "" && !hasToolCalls(response.ToolCalls) && contentBuf.Len() > 0 {
+				finalContent = contentBuf.String()
+			}
+			return ChatResult{
+				Content:          finalContent,
+				ToolCalls:        response.ToolCalls,
+				PromptTokens:     response.PromptTokens,
+				CompletionTokens: response.CompletionTokens,
+				CachedTokens:     response.CachedTokens,
+				Truncated:        response.Truncated,
+				TTFTMS:           ttftMS,
+				ITLMS:            itlMS,
+			}, nil
+		}
+		if retryAttempt {
+			continue
+		}
+	}
+	return ChatResult{}, fmt.Errorf("provider worker stream request: %w", lastErr)
 }
 
 func (b *CommandBackend) Embed(ctx context.Context, inputs []string) ([][]float32, error) {

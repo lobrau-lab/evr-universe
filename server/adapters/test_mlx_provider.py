@@ -206,6 +206,84 @@ class MLXProviderPromptCacheTests(unittest.TestCase):
         self.assertEqual(len(trimmed_amounts), 1)
         self.assertLess(len(seen_prompts[1]), len(seen_prompts[0]))
 
+    def test_lm_streaming_emits_deltas_skips_think_and_suppresses_tool_json(self):
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+        fake_models_mod = types.ModuleType("mlx_lm.models")
+
+        class _Tok:
+            def encode(self, s: str):
+                return [ord(c) for c in s]
+
+        sequences = [
+            ["<think>", "internal", "</think>", "Hello", " ", "world"],
+            ["<tool_call>", '{"name": "read_file", "arguments": {"path": "a.py"}}', "</tool_call>"],
+            ["<tool_call>", '{"name": "read_file", "arguments": {"path": "b.py"}}', "</tool_call>"],
+        ]
+        call_idx = {"n": 0}
+
+        def stream_generate(model, tok, prompt, prompt_cache=None, **kwargs):
+            seq = sequences[call_idx["n"]]
+            call_idx["n"] += 1
+            for i, piece in enumerate(seq):
+                yield types.SimpleNamespace(text=piece, token=100 + i)
+
+        fake_mlx_lm.generate = lambda *a, **kw: "fallback"
+        fake_mlx_lm.stream_generate = stream_generate
+        fake_cache_mod.make_prompt_cache = lambda model: ["kv"]
+        fake_cache_mod.can_trim_prompt_cache = lambda cache: True
+        fake_cache_mod.trim_prompt_cache = lambda cache, amount: None
+
+        loaded = mlx_provider._LoadedModel(kind="lm", model=object(), tok=_Tok())
+        deltas_plain = []
+        deltas_tool = []
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx_lm": fake_mlx_lm,
+                "mlx_lm.models": fake_models_mod,
+                "mlx_lm.models.cache": fake_cache_mod,
+            },
+        ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}):
+            r_plain = mlx_provider._respond(
+                loaded,
+                {"operation": "chat", "messages": [{"role": "user", "content": "hi"}]},
+                default_max_tokens=32,
+                stream_cb=deltas_plain.append,
+            )
+            r_tool1 = mlx_provider._respond(
+                loaded,
+                {
+                    "operation": "chat",
+                    "messages": [{"role": "user", "content": "read a"}],
+                    "tools": [{"type": "function", "function": {"name": "read_file"}}],
+                },
+                default_max_tokens=32,
+                stream_cb=deltas_tool.append,
+            )
+            r_tool2 = mlx_provider._respond(
+                loaded,
+                {
+                    "operation": "chat",
+                    "messages": [{"role": "user", "content": "read b"}],
+                    "tools": [{"type": "function", "function": {"name": "read_file"}}],
+                },
+                default_max_tokens=32,
+                stream_cb=deltas_tool.append,
+            )
+
+        self.assertEqual("".join(deltas_plain), "Hello world")
+        self.assertGreaterEqual(len(deltas_plain), 2)
+        self.assertEqual(r_plain["content"], "Hello world")
+        self.assertEqual(deltas_tool, [])
+        self.assertEqual(len(r_tool1.get("tool_calls", [])), 1)
+        self.assertEqual(len(r_tool2.get("tool_calls", [])), 1)
+        id1 = r_tool1["tool_calls"][0]["id"]
+        id2 = r_tool2["tool_calls"][0]["id"]
+        self.assertTrue(id1.startswith("call_") and len(id1) == 13)
+        self.assertNotEqual(id1, id2)
+
 
 if __name__ == "__main__":
     unittest.main()

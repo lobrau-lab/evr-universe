@@ -11,7 +11,12 @@ import json
 import os
 import re
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
+import uuid
+
+
+def _new_tool_call_id() -> str:
+    return f"call_{uuid.uuid4().hex[:8]}"
 
 
 @dataclass
@@ -174,7 +179,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                         continue
                 if isinstance(fname, str) and isinstance(fargs, dict):
                     tool_calls.append({
-                        "id": f"call_{len(tool_calls) + 1}",
+                        "id": _new_tool_call_id(),
                         "type": "function",
                         "function": {"name": fname, "arguments": json.dumps(fargs, ensure_ascii=False)},
                     })
@@ -190,7 +195,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                 args = {k: v for k, v in obj.items() if k not in ("tool", "name", "type", "id")}
             if isinstance(name, str) and isinstance(args, dict):
                 tool_calls.append({
-                    "id": f"call_{len(tool_calls) + 1}",
+                    "id": _new_tool_call_id(),
                     "type": "function",
                     "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
                 })
@@ -233,7 +238,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
             except json.JSONDecodeError:
                 arguments[key] = val
         tool_calls.append({
-            "id": f"call_{len(tool_calls) + 1}",
+            "id": _new_tool_call_id(),
             "type": "function",
             "function": {"name": name, "arguments": json.dumps(arguments, ensure_ascii=False)},
         })
@@ -249,7 +254,7 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
             parsed = json.loads(normalized)
             if isinstance(parsed, dict):
                 tool_calls.append({
-                    "id": f"call_{len(tool_calls) + 1}",
+                    "id": _new_tool_call_id(),
                     "type": "function",
                     "function": {"name": name, "arguments": json.dumps(parsed, ensure_ascii=False)},
                 })
@@ -312,6 +317,126 @@ def _common_prefix_len(a: List[int], b: List[int]) -> int:
     return i
 
 
+class _DeltaFilter:
+    """Streams plain-text deltas while suppressing <think> blocks and tool-call payloads."""
+
+    _THINK_OPEN = ("<think>", "<|channel>thought")
+    _THINK_CLOSE = ("</think>", "<channel|>")
+    _TOOL_MARKERS = ("<tool_call", "<|tool_call")
+    _HOLD_PREFIXES = (
+        "<think>",
+        "<|channel>thought",
+        "<tool_call",
+        "<|tool_call",
+        "\nUSER:",
+        "\nSYSTEM:",
+        "\nASSISTANT:",
+        "\nUser:",
+        "\nSystem:",
+        "\nAssistant:",
+    )
+
+    def __init__(self, emit: Callable[[str], None], tools_enabled: bool) -> None:
+        self._emit = emit
+        self._tools_enabled = tools_enabled
+        self._buf = ""
+        self._in_think = False
+        self._suppressed = False
+        self._emitted_any = False
+
+    def _send(self, text: str) -> None:
+        if text:
+            self._emitted_any = True
+            self._emit(text)
+
+    def _safe_split(self, text: str) -> Tuple[str, str]:
+        """Return (safe_to_emit, hold_back_tail) without splitting potential markers."""
+        hold = 0
+        max_check = min(len(text), 18)
+        for k in range(1, max_check + 1):
+            tail = text[-k:]
+            for marker in self._HOLD_PREFIXES:
+                if marker.startswith(tail):
+                    hold = max(hold, k)
+                    break
+        if hold == 0:
+            return text, ""
+        return text[:-hold], text[-hold:]
+
+    def feed(self, piece: str) -> None:
+        if self._suppressed or not piece:
+            return
+        self._buf += piece
+        while self._buf:
+            if self._in_think:
+                end_idx = -1
+                end_len = 0
+                for closer in self._THINK_CLOSE:
+                    pos = self._buf.find(closer)
+                    if pos != -1 and (end_idx == -1 or pos < end_idx):
+                        end_idx = pos
+                        end_len = len(closer)
+                if end_idx == -1:
+                    if len(self._buf) > 32:
+                        self._buf = self._buf[-32:]
+                    return
+                self._buf = self._buf[end_idx + end_len :]
+                self._in_think = False
+                continue
+
+            # Check for <think> open
+            open_idx = -1
+            open_len = 0
+            for opener in self._THINK_OPEN:
+                pos = self._buf.find(opener)
+                if pos != -1 and (open_idx == -1 or pos < open_idx):
+                    open_idx = pos
+                    open_len = len(opener)
+            if open_idx != -1:
+                self._send(self._buf[:open_idx])
+                self._buf = self._buf[open_idx + open_len :]
+                self._in_think = True
+                continue
+
+            # Check for tool-call payload start when tools are active
+            if self._tools_enabled:
+                tool_idx = -1
+                for marker in self._TOOL_MARKERS:
+                    pos = self._buf.find(marker)
+                    if pos != -1 and (tool_idx == -1 or pos < tool_idx):
+                        tool_idx = pos
+                if tool_idx != -1:
+                    self._send(self._buf[:tool_idx])
+                    self._buf = ""
+                    self._suppressed = True
+                    return
+                if not self._emitted_any:
+                    stripped = self._buf.lstrip()
+                    if not stripped:
+                        return
+                    if stripped.startswith("{") or stripped.startswith("```"):
+                        self._buf = ""
+                        self._suppressed = True
+                        return
+
+            safe, tail = self._safe_split(self._buf)
+            self._send(safe)
+            self._buf = tail
+            return
+
+    def flush(self, stop_markers: Tuple[str, ...]) -> None:
+        if self._suppressed or self._in_think or not self._buf:
+            self._buf = ""
+            return
+        rem = self._buf
+        self._buf = ""
+        for marker in stop_markers:
+            pos = rem.find(marker)
+            if pos != -1:
+                rem = rem[:pos]
+        self._send(rem)
+
+
 def _generate_lm(
     loaded: _LoadedModel,
     messages: List[Dict[str, Any]],
@@ -319,6 +444,7 @@ def _generate_lm(
     temp: float,
     tools: Optional[List[Dict[str, Any]]] = None,
     slot_key: str = "default",
+    stream_cb: Optional[Callable[[str], None]] = None,
 ) -> _GenOutput:
     from mlx_lm import generate
 
@@ -388,6 +514,7 @@ def _generate_lm(
             stop_markers = ("\nUSER:", "\nSYSTEM:", "\nASSISTANT:", "\nUser:", "\nSystem:", "\nAssistant:")
             tool_end_markers = ("</tool_call>", "<tool_call|>", "<|tool_call|>")
             stopped_early = False
+            delta_filter = _DeltaFilter(stream_cb, tools_enabled=bool(tools)) if stream_cb is not None else None
             for resp in stream_generate(
                 loaded.model,
                 loaded.tok,
@@ -410,9 +537,13 @@ def _generate_lm(
                     acc = acc[:hit_pos]
                     stopped_early = True
                     break
+                if delta_filter is not None and piece:
+                    delta_filter.feed(piece)
                 if tools and any(m in acc for m in tool_end_markers):
                     stopped_early = True
                     break
+            if delta_filter is not None:
+                delta_filter.flush(stop_markers)
 
             new_offset = _cache_offset(slot.cache)
             full_seq = token_ids + gen_ids
@@ -513,10 +644,19 @@ def _generate_loaded_detail(
     temp: float,
     tools: Optional[List[Dict[str, Any]]] = None,
     slot_key: str = "default",
+    stream_cb: Optional[Callable[[str], None]] = None,
 ) -> _GenOutput:
     holder = _as_loaded(loaded)
     if holder.kind == "lm":
-        return _generate_lm(holder, messages, max_tokens, temp, tools=tools, slot_key=slot_key)
+        return _generate_lm(
+            holder,
+            messages,
+            max_tokens,
+            temp,
+            tools=tools,
+            slot_key=slot_key,
+            stream_cb=stream_cb,
+        )
     return _generate_vlm(holder, _inject_tools(messages, tools), max_tokens, temp, slot_key=slot_key)
 
 
@@ -532,7 +672,12 @@ def _generate_mlx_vlm(model_path: str, messages: List[Dict[str, Any]], max_token
     return _generate_loaded(_load_model(model_path), messages, max_tokens, temp)
 
 
-def _respond(loaded: Any, req: Dict[str, Any], default_max_tokens: int) -> Dict[str, Any]:
+def _respond(
+    loaded: Any,
+    req: Dict[str, Any],
+    default_max_tokens: int,
+    stream_cb: Optional[Callable[[str], None]] = None,
+) -> Dict[str, Any]:
     if req.get("operation") != "chat":
         return {"error": f"unsupported operation: {req.get('operation')}"}
     max_tokens = int(req.get("max_tokens") or default_max_tokens)
@@ -540,7 +685,15 @@ def _respond(loaded: Any, req: Dict[str, Any], default_max_tokens: int) -> Dict[
     raw_messages = _normalize_messages(req.get("messages") or [])
     tools = req.get("tools")
     slot_key = _slot_key(req.get("session_id"), raw_messages)
-    gen = _generate_loaded_detail(loaded, raw_messages, max_tokens, temp, tools=tools, slot_key=slot_key)
+    gen = _generate_loaded_detail(
+        loaded,
+        raw_messages,
+        max_tokens,
+        temp,
+        tools=tools,
+        slot_key=slot_key,
+        stream_cb=stream_cb,
+    )
     messages = raw_messages
     raw_output = gen.text
     cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
@@ -588,11 +741,21 @@ def main() -> int:
             line = line.strip()
             if not line:
                 continue
+            streaming = False
             try:
                 req = json.loads(line)
-                resp = _respond(loaded, req, args.max_tokens)
+                streaming = bool(req.get("stream"))
+                stream_cb = None
+                if streaming:
+                    def _emit_delta(delta: str) -> None:
+                        sys.stdout.write(json.dumps({"delta": delta}) + "\n")
+                        sys.stdout.flush()
+                    stream_cb = _emit_delta
+                resp = _respond(loaded, req, args.max_tokens, stream_cb=stream_cb)
             except Exception as exc:
                 resp = {"error": f"mlx generation failed: {exc}"}
+            if streaming:
+                resp["done"] = True
             sys.stdout.write(json.dumps(resp) + "\n")
             sys.stdout.flush()
         return 0

@@ -473,3 +473,88 @@ func TestPathwayHeadersAndNIASummary(t *testing.T) {
 		}
 	}
 }
+
+func TestCommandBackendIncrementalSSEStreaming(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("EVR_AGENT_EVENTS_FILE", filepath.Join(tmp, "events.jsonl"))
+	t.Setenv("EVR_OUTCOMES_FILE", filepath.Join(tmp, "outcomes.jsonl"))
+	t.Setenv("EVR_SCORES_FILE", filepath.Join(tmp, "scores.jsonl"))
+
+	pyScript := `import json, sys, time
+sys.stdout.write(json.dumps({"ready": True}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    if req.get("stream"):
+        for piece in ("Hello", " ", "MLX"):
+            time.sleep(0.005)
+            sys.stdout.write(json.dumps({"delta": piece}) + "\n")
+            sys.stdout.flush()
+        sys.stdout.write(json.dumps({"done": True, "content": "Hello MLX", "prompt_tokens": 12, "completion_tokens": 3}) + "\n")
+        sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({"content": "Hello MLX", "prompt_tokens": 12, "completion_tokens": 3}) + "\n")
+        sys.stdout.flush()
+`
+	backend, err := NewCommandBackend(ProviderSpec{
+		ID:         "mlx-stream-stub",
+		Kind:       "command",
+		Command:    "python3",
+		Args:       []string{"-u", "-c", pyScript},
+		Persistent: true,
+	})
+	if err != nil {
+		t.Fatalf("command backend init: %v", err)
+	}
+	defer func() {
+		backend.workerMu.Lock()
+		backend.killWorkerLocked()
+		backend.workerMu.Unlock()
+	}()
+
+	reg := NewProviderRegistry("mlx-stream-stub", backend)
+	router := NewRouterWithRegistry(reg, "tok", nil, nil)
+
+	body, _ := json.Marshal(map[string]any{
+		"model":    "mlx-stream-stub",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "stream test please"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	req.Header.Set("X-EVR-Agent", "local-spark")
+	req.Header.Set("X-EVR-Trace", "cccccccccccccccccccccccccccccccc")
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 SSE, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-EVR-Pathway"); got != "L5_neural" {
+		t.Fatalf("expected X-EVR-Pathway=L5_neural, got %q", got)
+	}
+	rawSSE := rec.Body.String()
+	for _, tok := range []string{`"Hello"`, `" "`, `"MLX"`, "data: [DONE]"} {
+		if !strings.Contains(rawSSE, tok) {
+			t.Fatalf("expected SSE body to contain %s, got:\n%s", tok, rawSSE)
+		}
+	}
+
+	reqSnap := httptest.NewRequest(http.MethodGet, "/v1/numops/snapshot", nil)
+	reqSnap.Header.Set("Authorization", "Bearer tok")
+	recSnap := httptest.NewRecorder()
+	router.ServeHTTP(recSnap, reqSnap)
+	var snap NumOpsSnapshot
+	if err := json.Unmarshal(recSnap.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("decode numops: %v", err)
+	}
+	if snap.Inference.AvgTTFTMS == nil || *snap.Inference.AvgTTFTMS <= 0 {
+		t.Fatalf("expected positive avg_ttft_ms from CommandBackend stream, got %v", snap.Inference.AvgTTFTMS)
+	}
+	if snap.Inference.AvgITLMS == nil || *snap.Inference.AvgITLMS <= 0 {
+		t.Fatalf("expected positive avg_itl_ms from CommandBackend stream, got %v", snap.Inference.AvgITLMS)
+	}
+}
