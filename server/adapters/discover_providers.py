@@ -164,9 +164,11 @@ def collect_hf_and_mlx_models(models_dir: Path, mode: str) -> List[Dict[str, Any
             if model_id in seen_ids:
                 continue
             seen_ids.add(model_id)
-            folder_name = model_id.replace("/", "--")
-            target = models_dir / folder_name
-            if root != models_dir:
+            if root == models_dir:
+                target = snap
+            else:
+                folder_name = model_id.replace("/", "--").replace(":", "-")
+                target = models_dir / folder_name
                 _place_model(snap, target, mode)
             found.append({"id": model_id, "path": target})
     return found
