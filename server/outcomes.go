@@ -420,6 +420,10 @@ func ComputeVerifiedOutcome(events []UnifiedEvent, traceID, taskID string, attem
 		tc, _ := ev.Metadata["tool_class"].(string)
 		vr, _ := ev.Metadata["verifier_role"].(bool)
 		tr, _ := ev.Metadata["termination_reason"].(string)
+		// Exclude policy-blocked invocations from execution/verifier evaluation (UAI_SPEC §8 Lock #3).
+		if tr == "blocked" {
+			continue
+		}
 		to, _ := ev.Metadata["timed_out"].(bool)
 		var ec *int
 		if rawEC, ok := ev.Metadata["exit_code"].(float64); ok {

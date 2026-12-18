@@ -174,7 +174,7 @@ Evaluated strictly within one `(trace_id, task_id, attempt_id)` ordered by monot
 |---|---|---|
 | 1 | Duplicate events do not duplicate outcomes | POST same `(trace_id, task_id, attempt_id)` + payload twice -> `201` then `200`, identical `outcome_id`, line count `+1`; altered payload -> `409`, line count `+0` |
 | 2 | Failed tools cannot produce verified successes | `edit_file` ok + `py_compile` exit `1` -> `verified == false`, `success == false` |
-| 3 | Unauthorized commands cannot execute | Disallowed argv or blocked arg -> no child PID, canary untouched, `tool.invoked` blocked event logged (and `tool.completed` absent unless policy logs denial separately — see §8) |
+| 3 | Unauthorized commands cannot execute | Disallowed argv or blocked arg -> no child PID, canary untouched, `tool.invoked {status: "requested"}` → `tool.completed {termination_reason: "blocked", exit_code: null, signal: null, success: false, duration_ms: 0, verifier_role: false}` (excluded from runtime-crash/latency metrics) |
 | 4 | Trace reconstruction connects all four | `GET /v1/telemetry/traces/<32hex>` returns inference -> `tool.invoked` -> `tool.completed` -> `outcome` in `sequence_id`/causal order; metadata-only without `?include_content=1` + Bearer |
 | 5 | Missing telemetry remains missing | No verifier event (or cancelled) -> `verified: null`; `n == 0` -> `pass_rate: null, wilson_lo: null, wilson_hi: null` |
 | 6 | Aggregation matches independent calculation | Recomputed `(n_attempts, n_tasks, s, pass_rate, wilson_lo, wilson_hi)` from raw JSONL matches `GET /v1/telemetry/outcomes` field-for-field to 3 dp |
@@ -187,6 +187,8 @@ Evaluated strictly within one `(trace_id, task_id, attempt_id)` ordered by monot
 
 ## 8. Operator Sign-Off (Locked 2026-12-17)
 
-1. **Default pinned model (`~/.config/spark/config.toml`):** `EVR-LUNI` (pinned with real digest) for default UAI-1 compliance; `evr-qwen:3-coder` only as an explicit coding benchmark override.
+1. **Default pinned model (`~/.config/spark/config.toml`):** Keep B2–B5 model-agnostic (mock/stub tests); pin exact `<model_id>@sha256:<digest>` from live `GET /v1/models` for B6 (`EVR-LUNI` default UAI-1 compliance; `evr-qwen:3-coder` explicit coding benchmark override).
 2. **`dtevolve` placement (post-B6):** Consolidate inside `Nova-Claw` within the 6-layer router cap (no 5th repo, no 7th routing layer).
-3. **Blocked `run_command` event convention:** `tool.invoked {status: "blocked"}` alone (`tool.completed` absent when no child process ran).
+3. **Blocked `run_command` event convention (uniform lifecycle):** Emit `tool.invoked {status: "requested"}` followed by `tool.completed {termination_reason: "blocked", exit_code: null, signal: null, success: false, duration_ms: 0, stdout_bytes_captured: 0, stdout_bytes_seen: 0, stderr_bytes_captured: 0, stderr_bytes_seen: 0, truncated: false, verifier_role: false}`. Exclude `termination_reason == "blocked"` from runtime-crash and latency metrics.
+4. **Path canonicalization & process-group teardown:** Canonicalize `artifact_refs` relative to workspace root (collapse `./`/`//`, reject `..`/NUL/symlink escapes; for non-existent files canonicalize nearest existing parent + validated leaf, noting APFS vs. ext4 case semantics). Drain stdout and stderr concurrently under a single shared deadline (`timeout_ms`) and spawn `run_command` in its own process group (`setpgid(0, 0)`) with group kill (`killpg(SIGKILL)`) on timeout/cancel.
+5. **Deferred post-UAI-1:** `POST /v1/vram/release` (RTX 5070 single-tenant lease release before running `step-sys`/LTX-2 alongside `evrd`).
