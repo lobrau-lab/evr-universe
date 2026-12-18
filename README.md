@@ -21,6 +21,27 @@ It fronts local MLX, `llama.cpp` (GGUF), Apple Neural Engine (CoreML), and OpenA
 
 ---
 
+## Independence, Original Development & Model Procurement
+
+**EVR Universe is an independently conceived and originally developed project.** It is not affiliated with, sponsored by, endorsed by, or commercially associated with any third-party company, brand, model developer, hardware manufacturer, or software provider. The only brand identity represented by this project is its own.
+
+### Original Code vs. Optional Runtime Interoperability
+- **Original first-party server (`evrd`):** The core Go gateway (`server/*.go`) is written from scratch using **only the Go standard library** (zero third-party Go dependencies in [go.mod](go.mod)) plus standard macOS system frameworks (`Accelerate`, `Foundation`, `Metal`) when compiled with `-tags evr`.
+- **Optional runtime adapters:** Optional local adapters (`server/adapters/`) and scripts interoperate with user-installed open-source runtimes (such as Apple's `mlx-lm`, `llama.cpp`, or OpenAI/Ollama-compatible HTTP servers) strictly for compatibility and interoperability. Those external runtimes remain under their own respective licenses and are not claimed as EVR Universe intellectual property.
+- **Provenance discipline:** References to third-party runtimes, protocols, or hardware are for technical documentation and interoperability only and do not imply partnership, endorsement, or authorization.
+
+### Third-Party Model Files Are Not Included
+EVR Universe does **not** distribute, bundle, host, procure, broker, or automatically download third-party model files.
+
+- Users independently choose, obtain, and configure any external model files from their respective authorized sources.
+- Users are solely responsible for reviewing and complying with each external model's license, usage restrictions, attribution requirements, and applicable terms.
+- EVR Universe does not guarantee the availability, authenticity, licensing status, safety, or performance of externally obtained model files.
+- No third-party model files are required to build or run `evrd` itself. Optional from-scratch EVR model research artifacts are a separate project component governed by their own licensing terms.
+
+**In short:** EVR Universe provides original local-first infrastructure. Users independently choose, obtain, configure, and assume responsibility for any external models or runtimes they connect.
+
+---
+
 ## Why `evrd` Is Different
 
 Proxies like LiteLLM, Ollama, and LM Studio focus on routing prompts to models. `evrd` is built specifically for **local autonomous coding and ops agents** that need auditable execution evidence:
@@ -112,7 +133,8 @@ curl -sS -H "Authorization: Bearer $TOK" "http://127.0.0.1:8080/v1/telemetry/out
 | `GET` / `POST /v1/telemetry/events` | Bearer | Ingest (`tool.invoked`, strict metadata-only `tool.completed`) & query (`?agent=`, `?trace_id=`, `?task_id=`) |
 | `GET /v1/telemetry/traces/{trace_id}` | Bearer | Causal trace replay (`Cache-Control: no-store`; metadata-only default, `?include_content=1` joins interactions) |
 | `GET` / `POST /v1/telemetry/outcomes` | Bearer | Durable `fsync` outcome ledger (`201`/`200`/`409`/`422`), `VerifiedOutcome`, and Wilson `z=1.96` aggregation |
-| `GET /v1/numops/snapshot`, `/history` | Bearer | `EVR-NO` throughput/latency/hardware metrics + `EVR-CO` electricity & optional TCO |
+| `GET` / `POST /v1/telemetry/scores` | Bearer | Durable `fsync` Accuracy & Honesty ledger (wrong ≠ dishonest; auto-audits unbacked file/test claims as `-1` honesty point) |
+| `GET /v1/numops/snapshot`, `/history` | Bearer | `EVR-NO` throughput/latency/TTFT/hardware/scores metrics + `EVR-CO` electricity & optional TCO |
 | `GET` / `POST /v1/umecp/*` | Bearer | UMECP model lifecycle transitions, promotion, rollback, and drift reconciliation |
 | `GET` / `POST /v1/settings`, `GET /v1/stats` | Bearer | Runtime gateway settings, response cache stats, and promoted fastpath rules |
 | `GET /api/version`, `/api/tags`, `/api/ps`, `POST /api/show`, `/api/chat` | Loopback | Ollama-compatible local surface |
@@ -122,13 +144,13 @@ curl -sS -H "Authorization: Bearer $TOK" "http://127.0.0.1:8080/v1/telemetry/out
 ## Verification Evidence & Honest Limitations
 
 ### What Is Verified Today
-- **Go unit & UAI-1 conformance suite:** `CGO_ENABLED=1 go test ./server` passes (`~1.0s`), including UAI-1 Acceptance Tests #1–#7 in [server/uai_conformance_test.go](server/uai_conformance_test.go) (idempotency/`409`/`422`, failed-verifier `verified: false`, `422` rejection of text fields in `tool.completed`, metadata-only vs `?include_content=1` trace join, missing-evidence `null`, Wilson `4/4` = `(1.000, 0.510, 1.000)`, and crash recovery with a truncated trailing JSONL line).
+- **Go unit, streaming, Honesty & UAI-1 conformance suite:** `CGO_ENABLED=1 go test ./server` passes (`~1.0s`), including UAI-1 Acceptance Tests #1–#7 in [server/uai_conformance_test.go](server/uai_conformance_test.go) and true incremental SSE streaming (`ttft_ms`) + auto-audited Honesty score tracking in [server/stream_and_scores_test.go](server/stream_and_scores_test.go).
 - **Live end-to-end agent repair (Acceptance Test #8):** Verified against live `evrd` on M5 32 GB for both `Nova-Claw` (`EVR-LUNI`, `4/4` passing tests) and `local-spark` (`evr-qwen:3-coder`, `4/4` passing tests, `27` correlated events, with `ComputeVerifiedOutcome` honestly reporting `verified: null` when the agent hit its step cap before a post-patch verifier).
 - **M5 ANE CoreML offload:** `evr-ane-embed` (`1.494 ms` median, `41.4 MB` RSS) and `evr-ane-router` (`0.127 ms` median, `10.4 MB` RSS, `100/100` agreement).
 
 ### Known Limitations (Do Not Treat as Solved Yet)
-1. **Buffered SSE streaming:** `POST /v1/chat/completions` with `"stream": true` currently buffers the full backend completion before emitting SSE chunks (`writeStream()` in [server/router.go](server/router.go)). True incremental token streaming and measured `ttft_ms` are next on the roadmap.
-2. **Static provider config at boot:** `providers.json` is loaded once at startup (no live `POST /v1/providers/reload` or `POST /v1/models/pull` yet).
+1. **Streaming coverage by backend:** `OpenAIHTTPBackend` supports true incremental token-by-token SSE streaming and measured `ttft_ms`; non-streaming `CommandBackend` workers still fall back to buffered SSE frames until their JSON-lines protocol emits token deltas.
+2. **Static provider config at boot:** `providers.json` is loaded once at startup (no live `POST /v1/providers/reload` yet).
 3. **Loopback-only by default:** `evrd` binds `127.0.0.1:8080` and refuses non-loopback addresses unless `EVR_ALLOW_NON_LOOPBACK=1` is set; multi-host serving requires TLS/Tailscale.
 4. **Deferred items:** `POST /v1/vram/release` (for multi-tenant RTX 5070 leasing), Anthropic `/v1/messages` translation, and `zstd` `.idx` rotation are specified in [docs/UAI_SPEC.md](docs/UAI_SPEC.md) and deferred post-UAI-1.
 5. **Experimental EVR weights:** The from-scratch `.evrbin` models (`evr/`) are narrow research prototypes, not frontier-grade replacements for 7B–30B checkpoints.
