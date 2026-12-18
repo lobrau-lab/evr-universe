@@ -38,6 +38,7 @@ type UnifiedEvent struct {
 	CachedTokens  int            `json:"cached_tokens"`
 	LatencyMS     float64        `json:"latency_ms"`
 	TTFTMS        float64        `json:"ttft_ms,omitempty"`
+	ITLMS         float64        `json:"itl_ms,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
@@ -457,6 +458,7 @@ func (r *Router) recordInferenceEvent(req *http.Request, modelID string, res Cha
 		CachedTokens: res.CachedTokens,
 		LatencyMS:    float64(latency.Microseconds()) / 1000.0,
 		TTFTMS:       res.TTFTMS,
+		ITLMS:        res.ITLMS,
 		Metadata:     meta,
 	})
 }

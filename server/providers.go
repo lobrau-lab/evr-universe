@@ -646,6 +646,8 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 	var fullContent strings.Builder
 	var lastToolCalls json.RawMessage
 	var finishReason string
+	var firstTokenAt, lastTokenAt time.Time
+	var tokenChunks int
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 64<<10), 2<<20)
@@ -690,9 +692,13 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 			finishReason = ch.FinishReason
 		}
 		if ch.Delta.Content != "" || hasToolCalls(ch.Delta.ToolCalls) {
+			now := time.Now()
 			if out.TTFTMS == 0 {
-				out.TTFTMS = float64(time.Since(started).Microseconds()) / 1000.0
+				firstTokenAt = now
+				out.TTFTMS = float64(now.Sub(started).Microseconds()) / 1000.0
 			}
+			lastTokenAt = now
+			tokenChunks++
 			fullContent.WriteString(ch.Delta.Content)
 			if hasToolCalls(ch.Delta.ToolCalls) {
 				lastToolCalls = ch.Delta.ToolCalls
@@ -714,6 +720,14 @@ func (b *OpenAIHTTPBackend) GenerateChatStream(
 	out.Content = fullContent.String()
 	out.ToolCalls = lastToolCalls
 	out.Truncated = finishReason == "length"
+	if !firstTokenAt.IsZero() && lastTokenAt.After(firstTokenAt) {
+		decodeMS := float64(lastTokenAt.Sub(firstTokenAt).Microseconds()) / 1000.0
+		if out.CompletionTokens > 1 {
+			out.ITLMS = decodeMS / float64(out.CompletionTokens-1)
+		} else if tokenChunks > 1 {
+			out.ITLMS = decodeMS / float64(tokenChunks-1)
+		}
+	}
 	return out, nil
 }
 

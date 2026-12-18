@@ -187,3 +187,93 @@ func TestScoreAndHonestyTrackingAutoAudit(t *testing.T) {
 		t.Fatalf("expected NumOpsSnapshot.Scores populated with 3 records, got %+v", snap.Scores)
 	}
 }
+
+func TestChainRuleReliabilityDecomposition(t *testing.T) {
+	store := NewOutcomeStore(filepath.Join(t.TempDir(), "outcomes.jsonl"))
+	boolPtr := func(b bool) *bool { return &b }
+	intPtr := func(i int) *int { return &i }
+
+	// Empty store: all rates must be nil (never fabricated).
+	emptyAgg := store.Aggregate()
+	emptyBucket := emptyAgg["per_task"].(AggregateBucket)
+	if emptyBucket.Reliability.PAuthorize != nil || emptyBucket.Reliability.RTask != nil {
+		t.Fatalf("expected nil reliability on empty store, got %+v", emptyBucket.Reliability)
+	}
+
+	// 4 tasks:
+	// t1: blocked (authorized=false)
+	// t2: authorized, failed execution (success=false)
+	// t3: authorized, executed (success=true), unverified (verified=nil)
+	// t4: authorized, executed (success=true), verified (verified=true)
+	subs := []OutcomeSubmission{
+		{TraceID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", TaskID: "t1", AttemptID: intPtr(1), Authorized: boolPtr(false), Success: boolPtr(false)},
+		{TraceID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb", TaskID: "t2", AttemptID: intPtr(1), Authorized: boolPtr(true), Success: boolPtr(false)},
+		{TraceID: "cccccccccccccccccccccccccccccccc", TaskID: "t3", AttemptID: intPtr(1), Authorized: boolPtr(true), Success: boolPtr(true), Verified: nil},
+		{TraceID: "dddddddddddddddddddddddddddddddd", TaskID: "t4", AttemptID: intPtr(1), Authorized: boolPtr(true), Success: boolPtr(true), Verified: boolPtr(true)},
+	}
+	for _, s := range subs {
+		if _, st, err := store.Submit(s); err != nil || st != OutcomeCreated {
+			t.Fatalf("submit failed: status=%v err=%v", st, err)
+		}
+	}
+
+	agg := store.Aggregate()
+	rel := agg["per_task"].(AggregateBucket).Reliability
+	if rel == nil {
+		t.Fatalf("expected reliability decomposition")
+	}
+	if rel.NTotal != 4 || rel.NAuthorized != 3 || rel.NExecuted != 2 || rel.NVerified != 1 {
+		t.Fatalf("unexpected counts: %+v", rel)
+	}
+	if *rel.PAuthorize != 0.75 || *rel.PExecuteGivenA != 0.667 || *rel.PVerifyGivenEA != 0.5 || *rel.RTask != 0.25 {
+		t.Fatalf("unexpected chain-rule probabilities: P(A)=%.3f P(E|A)=%.3f P(V|E,A)=%.3f R=%.3f",
+			*rel.PAuthorize, *rel.PExecuteGivenA, *rel.PVerifyGivenEA, *rel.RTask)
+	}
+}
+
+func TestNumOpsSeparateTTFTITLTPS(t *testing.T) {
+	events := []UnifiedEvent{
+		{
+			EventID:      "e1",
+			Agent:        "local-spark",
+			Timestamp:    time.Now().UTC().Format(time.RFC3339),
+			EventType:    "inference.response",
+			Operation:    "chat_completion",
+			Status:       "success",
+			Model:        "EVR-LUNI",
+			InputTokens:  100,
+			OutputTokens: 21,
+			LatencyMS:    500.0,
+			TTFTMS:       100.0,
+			ITLMS:        20.0,
+		},
+		{
+			EventID:      "e2",
+			Agent:        "local-spark",
+			Timestamp:    time.Now().UTC().Format(time.RFC3339),
+			EventType:    "inference.response",
+			Operation:    "chat_completion",
+			Status:       "success",
+			Model:        "EVR-LUNI",
+			InputTokens:  100,
+			OutputTokens: 11,
+			LatencyMS:    400.0,
+			TTFTMS:       100.0,
+			// ITLMS omitted -> derived fallback: (400 - 100) / (11 - 1) = 30.0 ms
+		},
+	}
+	snap := computeNumOpsSnapshot(events, ResidencySnapshot{BudgetMB: 24576}, "all", "", "")
+	if snap.Inference.AvgTTFTMS == nil || *snap.Inference.AvgTTFTMS != 100.0 {
+		t.Fatalf("expected avg_ttft_ms=100.0, got %v", snap.Inference.AvgTTFTMS)
+	}
+	if snap.Inference.AvgITLMS == nil || *snap.Inference.AvgITLMS != 25.0 {
+		t.Fatalf("expected avg_itl_ms=25.0, got %v", snap.Inference.AvgITLMS)
+	}
+	if snap.Inference.TokensPerSec == nil || *snap.Inference.TokensPerSec <= 0 {
+		t.Fatalf("expected positive tokens_per_sec, got %v", snap.Inference.TokensPerSec)
+	}
+	mp := snap.Inference.ByModel["EVR-LUNI"]
+	if mp.AvgTTFTMS == nil || *mp.AvgTTFTMS != 100.0 || mp.AvgITLMS == nil || *mp.AvgITLMS != 25.0 {
+		t.Fatalf("expected per-model ttft=100.0 itl=25.0, got %+v", mp)
+	}
+}

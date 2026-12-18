@@ -585,7 +585,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				"cache_eligible": cacheEligible,
 				"has_tools":      hasToolCalls(streamRes.ToolCalls),
 			})
-			logActivity("[LLM] <- model=%s stream=true ttft=%.1fms finish=%s duration=%s", modelID, streamRes.TTFTMS, finishReason, elapsed)
+			logActivity("[LLM] <- model=%s stream=true ttft=%.1fms itl=%.2fms finish=%s duration=%s", modelID, streamRes.TTFTMS, streamRes.ITLMS, finishReason, elapsed)
 			return
 		}
 	}

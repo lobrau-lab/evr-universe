@@ -36,6 +36,8 @@ type ModelPerfMetrics struct {
 	TotalOutputTokens int      `json:"total_output_tokens"`
 	TokensPerSec      *float64 `json:"tokens_per_sec"`
 	AvgLatencyMS      *float64 `json:"avg_latency_ms"`
+	AvgTTFTMS         *float64 `json:"avg_ttft_ms"`
+	AvgITLMS          *float64 `json:"avg_itl_ms"`
 }
 
 type InferenceMetrics struct {
@@ -51,6 +53,7 @@ type InferenceMetrics struct {
 	P95LatencyMS      *float64                    `json:"p95_latency_ms"`
 	P99LatencyMS      *float64                    `json:"p99_latency_ms"`
 	AvgTTFTMS         *float64                    `json:"avg_ttft_ms"`
+	AvgITLMS          *float64                    `json:"avg_itl_ms"`
 	ByModel           map[string]ModelPerfMetrics `json:"by_model"`
 }
 
@@ -273,10 +276,16 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 	var totalInfLatMS float64
 	var ttftSum float64
 	var ttftCount int
+	var itlSum float64
+	var itlCount int
 
 	type modelAcc struct {
 		reqs, errs, inTok, outTok int
 		latMS                     float64
+		ttftSum                   float64
+		ttftCount                 int
+		itlSum                    float64
+		itlCount                  int
 	}
 	modelMap := make(map[string]*modelAcc)
 
@@ -334,6 +343,14 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 				ttftSum += ev.TTFTMS
 				ttftCount++
 			}
+			evITL := ev.ITLMS
+			if evITL <= 0 && ev.TTFTMS > 0 && ev.LatencyMS > ev.TTFTMS && ev.OutputTokens > 1 {
+				evITL = (ev.LatencyMS - ev.TTFTMS) / float64(ev.OutputTokens-1)
+			}
+			if evITL > 0 {
+				itlSum += evITL
+				itlCount++
+			}
 			if isFailed {
 				inf.Errors++
 			} else {
@@ -355,6 +372,14 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 			ma.inTok += ev.InputTokens
 			ma.outTok += ev.OutputTokens
 			ma.latMS += ev.LatencyMS
+			if ev.TTFTMS > 0 {
+				ma.ttftSum += ev.TTFTMS
+				ma.ttftCount++
+			}
+			if evITL > 0 {
+				ma.itlSum += evITL
+				ma.itlCount++
+			}
 
 		case "task.completed", "agent.decision":
 			if isFailed {
@@ -418,6 +443,9 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 	if ttftCount > 0 {
 		inf.AvgTTFTMS = floatPtr(ttftSum / float64(ttftCount))
 	}
+	if itlCount > 0 {
+		inf.AvgITLMS = floatPtr(itlSum / float64(itlCount))
+	}
 	for name, ma := range modelMap {
 		mp := ModelPerfMetrics{
 			Requests:          ma.reqs,
@@ -430,6 +458,12 @@ func computeNumOpsSnapshot(events []UnifiedEvent, residency ResidencySnapshot, w
 			if ma.outTok > 0 {
 				mp.TokensPerSec = floatPtr(float64(ma.outTok) / (ma.latMS / 1000.0))
 			}
+		}
+		if ma.ttftCount > 0 {
+			mp.AvgTTFTMS = floatPtr(ma.ttftSum / float64(ma.ttftCount))
+		}
+		if ma.itlCount > 0 {
+			mp.AvgITLMS = floatPtr(ma.itlSum / float64(ma.itlCount))
 		}
 		inf.ByModel[name] = mp
 	}

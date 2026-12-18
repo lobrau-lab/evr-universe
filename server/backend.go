@@ -29,6 +29,7 @@ type ChatResult struct {
 	CompletionTokens int             `json:"completion_tokens,omitempty"`
 	CachedTokens     int             `json:"cached_tokens,omitempty"`
 	TTFTMS           float64         `json:"ttft_ms,omitempty"`
+	ITLMS            float64         `json:"itl_ms,omitempty"`
 	// Truncated reports that generation stopped because it hit the output
 	// token limit rather than finishing, so the API can say "length".
 	Truncated bool `json:"-"`

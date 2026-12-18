@@ -34,6 +34,7 @@ type OutcomeSubmission struct {
 	PolicyHash    string         `json:"policy_hash,omitempty"`
 	Success       *bool          `json:"success"`
 	Verified      *bool          `json:"verified"`
+	Authorized    *bool          `json:"authorized,omitempty"`
 	FilesTouched  []string       `json:"files_touched,omitempty"`
 	Verifier      string         `json:"verifier,omitempty"`
 	BugCategory   string         `json:"bug_category,omitempty"`
@@ -58,20 +59,36 @@ type OutcomeRecord struct {
 	PolicyHash    string         `json:"policy_hash,omitempty"`
 	Success       *bool          `json:"success"`
 	Verified      *bool          `json:"verified"`
+	Authorized    *bool          `json:"authorized,omitempty"`
 	FilesTouched  []string       `json:"files_touched,omitempty"`
 	Verifier      string         `json:"verifier,omitempty"`
 	BugCategory   string         `json:"bug_category,omitempty"`
 	Metadata      map[string]any `json:"metadata,omitempty"`
 }
 
+// ReliabilityDecomposition splits task reliability via the probability chain rule:
+// R_task = P(A) * P(E | A) * P(V | E, A) (authorization x execution x independent verification).
+// Conditional probabilities stay nil (JSON null) whenever their denominator is 0.
+type ReliabilityDecomposition struct {
+	NTotal         int      `json:"n_total"`
+	NAuthorized    int      `json:"n_authorized"`
+	NExecuted      int      `json:"n_executed"`
+	NVerified      int      `json:"n_verified"`
+	PAuthorize     *float64 `json:"p_authorize"`
+	PExecuteGivenA *float64 `json:"p_execute_given_auth"`
+	PVerifyGivenEA *float64 `json:"p_verify_given_exec_auth"`
+	RTask          *float64 `json:"r_task"`
+}
+
 type AggregateBucket struct {
-	NTotal       int      `json:"n_total"`
-	NVerified    int      `json:"n_verified"`
-	NMissing     int      `json:"n_missing"`
-	Successes    int      `json:"successes"`
-	PassRate     *float64 `json:"pass_rate"`
-	WilsonLo     *float64 `json:"wilson_lo"`
-	WilsonHi     *float64 `json:"wilson_hi"`
+	NTotal      int                       `json:"n_total"`
+	NVerified   int                       `json:"n_verified"`
+	NMissing    int                       `json:"n_missing"`
+	Successes   int                       `json:"successes"`
+	PassRate    *float64                  `json:"pass_rate"`
+	WilsonLo    *float64                  `json:"wilson_lo"`
+	WilsonHi    *float64                  `json:"wilson_hi"`
+	Reliability *ReliabilityDecomposition `json:"reliability,omitempty"`
 }
 
 // DeriveOutcomeID computes SHA256(canonical_json([trace_id, task_id, attempt_id]))[:32] (lowercase hex).
@@ -263,6 +280,7 @@ func (s *OutcomeStore) Submit(sub OutcomeSubmission) (OutcomeRecord, OutcomeWrit
 		PolicyHash:    sub.PolicyHash,
 		Success:       sub.Success,
 		Verified:      sub.Verified,
+		Authorized:    sub.Authorized,
 		FilesTouched:  sub.FilesTouched,
 		Verifier:      sub.Verifier,
 		BugCategory:   sub.BugCategory,
@@ -330,6 +348,78 @@ func (s *OutcomeStore) ForTrace(traceID string) []OutcomeRecord {
 	return out
 }
 
+func round3(v float64) *float64 {
+	r := math.Round(v*1000.0) / 1000.0
+	return &r
+}
+
+func outcomeAuthorized(rec OutcomeRecord) bool {
+	if rec.Authorized != nil {
+		return *rec.Authorized
+	}
+	if rec.BugCategory == "policy_blocked" {
+		return false
+	}
+	if rec.Metadata != nil {
+		if a, ok := rec.Metadata["authorized"].(bool); ok {
+			return a
+		}
+		if tr, ok := rec.Metadata["termination_reason"].(string); ok && tr == "blocked" {
+			return false
+		}
+		if st, ok := rec.Metadata["status"].(string); ok && (st == "blocked" || st == "denied") {
+			return false
+		}
+	}
+	return true
+}
+
+func summarizeReliability(records []OutcomeRecord) *ReliabilityDecomposition {
+	nTotal := len(records)
+	nAuth := 0
+	nExec := 0
+	nVer := 0
+	for _, rec := range records {
+		if !outcomeAuthorized(rec) {
+			continue
+		}
+		nAuth++
+		executed := (rec.Success != nil && *rec.Success) || (rec.Success == nil && rec.Verified != nil && *rec.Verified)
+		if !executed {
+			continue
+		}
+		nExec++
+		if rec.Verified != nil && *rec.Verified {
+			nVer++
+		}
+	}
+	dec := &ReliabilityDecomposition{
+		NTotal:      nTotal,
+		NAuthorized: nAuth,
+		NExecuted:   nExec,
+		NVerified:   nVer,
+	}
+	if nTotal == 0 {
+		return dec
+	}
+	pA := float64(nAuth) / float64(nTotal)
+	dec.PAuthorize = round3(pA)
+	if nAuth == 0 {
+		dec.RTask = round3(0.0)
+		return dec
+	}
+	pE := float64(nExec) / float64(nAuth)
+	dec.PExecuteGivenA = round3(pE)
+	if nExec == 0 {
+		dec.RTask = round3(0.0)
+		return dec
+	}
+	pV := float64(nVer) / float64(nExec)
+	dec.PVerifyGivenEA = round3(pV)
+	dec.RTask = round3(pA * pE * pV)
+	return dec
+}
+
 func summarizeOutcomes(records []OutcomeRecord) AggregateBucket {
 	nTotal := len(records)
 	nVerified := 0
@@ -347,13 +437,14 @@ func summarizeOutcomes(records []OutcomeRecord) AggregateBucket {
 	}
 	pr, lo, hi := WilsonInterval(successes, nVerified)
 	return AggregateBucket{
-		NTotal:    nTotal,
-		NVerified: nVerified,
-		NMissing:  nMissing,
-		Successes: successes,
-		PassRate:  pr,
-		WilsonLo:  lo,
-		WilsonHi:  hi,
+		NTotal:      nTotal,
+		NVerified:   nVerified,
+		NMissing:    nMissing,
+		Successes:   successes,
+		PassRate:    pr,
+		WilsonLo:    lo,
+		WilsonHi:    hi,
+		Reliability: summarizeReliability(records),
 	}
 }
 
