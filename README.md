@@ -191,5 +191,6 @@ curl -sS -H "Authorization: Bearer $TOK" "http://127.0.0.1:8080/v1/telemetry/out
 
 ## Licensing & Ownership Notice
 
-- **Repository files:** See [LICENSE](LICENSE), [TERMS_OF_USE.md](TERMS_OF_USE.md), [COPYRIGHT_AND_IP.md](COPYRIGHT_AND_IP.md), and [SOVEREIGNTY.md](SOVEREIGNTY.md).
-- **Gateway vs. Model Weights Note:** The current root `LICENSE` / `TERMS_OF_USE.md` reflect the EVR model-weight attribution & commercial terms. If you plan to distribute `evrd` gateway code under a standard OSI license (e.g., Apache-2.0 or MIT) while keeping custom commercial terms strictly on EVR model weights, split `LICENSE` accordingly before external distribution.
+- **Gateway Source Code & Documentation (`evrd`, scripts, docs):** **Source-Available, All Rights Reserved** (`Copyright (c) 2026 lordlobrau@gmail.com`). Publicly visible on GitHub for **read-only viewing and inspection only** — no license to copy, modify, run, redistribute, or commercially use the code is granted without prior written permission from `lordlobrau@gmail.com`. See [TERMS_OF_USE.md](TERMS_OF_USE.md) and [COPYRIGHT_AND_IP.md](COPYRIGHT_AND_IP.md).
+- **Released EVR Model Artifacts:** Explicitly published EVR model weights are governed separately by [LICENSE](LICENSE) (mandatory attribution, free non-commercial use, 10% gross revenue commercial royalty via `$lobrau64`).
+- **Sovereignty & Governance:** See [SOVEREIGNTY.md](SOVEREIGNTY.md).

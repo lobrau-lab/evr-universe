@@ -3,9 +3,15 @@ EVR Model Custom Attribution & Commercial Royalty License (v1.0)
 Copyright (c) 2026 lordlobrau@gmail.com. All Rights Reserved.
 
 1. Scope
-This License governs the EVR model weights, tokenizer, configuration, and
-derivative fine-tunes ("Model") published by lordlobrau@gmail.com on
-Hugging Face.
+This License governs ONLY the EVR model weights, tokenizer, configuration, and
+derivative fine-tunes ("Model") explicitly published by lordlobrau@gmail.com on
+Hugging Face or marked under this License.
+
+All repository source code (`evrd` gateway, adapters, scripts, tests, and
+documentation) is **Source-Available, All Rights Reserved** for public viewing
+only — no license to copy, modify, execute, redistribute, or build commercial
+derivatives is granted without prior written permission from
+lordlobrau@gmail.com (see TERMS_OF_USE.md and COPYRIGHT_AND_IP.md).
 
 2. Mandatory Attribution (All Uses)
 Any person or entity using, hosting, modifying, fine-tuning, or
