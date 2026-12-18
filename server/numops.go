@@ -674,6 +674,8 @@ func (r *Router) telemetrySummary(w http.ResponseWriter, req *http.Request) {
 			"nia_rate":         snap.Inference.NIARate,
 			"by_pathway":       snap.Inference.ByPathway,
 		},
+		"avg_ttft_ms": snap.Inference.AvgTTFTMS,
+		"avg_itl_ms":  snap.Inference.AvgITLMS,
 		"by_model":    snap.Inference.ByModel,
 		"reliability": snap.Reliability,
 		"scores":      snap.Scores,

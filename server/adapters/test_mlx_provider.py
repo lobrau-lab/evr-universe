@@ -284,6 +284,64 @@ class MLXProviderPromptCacheTests(unittest.TestCase):
         self.assertTrue(id1.startswith("call_") and len(id1) == 13)
         self.assertNotEqual(id1, id2)
 
+    def test_persistent_stream_json_lines_include_done_false_then_done_true(self):
+        import io
+        import json
+
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+        fake_models_mod = types.ModuleType("mlx_lm.models")
+
+        class _Tok:
+            def encode(self, s: str):
+                return [ord(c) for c in s]
+
+        def stream_generate(model, tok, prompt, prompt_cache=None, **kwargs):
+            for i, piece in enumerate(("Hi", " ", "there")):
+                yield types.SimpleNamespace(text=piece, token=200 + i)
+
+        fake_mlx_lm.generate = lambda *a, **kw: "fallback"
+        fake_mlx_lm.stream_generate = stream_generate
+        fake_cache_mod.make_prompt_cache = lambda model: ["kv"]
+        fake_cache_mod.can_trim_prompt_cache = lambda cache: True
+        fake_cache_mod.trim_prompt_cache = lambda cache, amount: None
+
+        loaded = mlx_provider._LoadedModel(kind="lm", model=object(), tok=_Tok())
+        req_line = json.dumps({
+            "operation": "chat",
+            "stream": True,
+            "messages": [{"role": "user", "content": "hi"}],
+        }) + "\n"
+        fake_stdin = io.StringIO(req_line)
+        fake_stdout = io.StringIO()
+
+        with mock.patch.dict(
+            sys.modules,
+            {
+                "mlx_lm": fake_mlx_lm,
+                "mlx_lm.models": fake_models_mod,
+                "mlx_lm.models.cache": fake_cache_mod,
+            },
+        ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}), \
+           mock.patch.object(mlx_provider, "_load_model", return_value=loaded), \
+           mock.patch.object(sys, "argv", ["mlx_provider.py", "--model", "stub-model", "--persistent"]), \
+           mock.patch.object(sys, "stdin", fake_stdin), \
+           mock.patch.object(sys, "stdout", fake_stdout):
+            rc = mlx_provider.main()
+
+        self.assertEqual(rc, 0)
+        lines = [json.loads(ln) for ln in fake_stdout.getvalue().splitlines() if ln.strip()]
+        self.assertEqual(lines[0], {"ready": True})
+        delta_frames = lines[1:-1]
+        self.assertGreaterEqual(len(delta_frames), 2)
+        for frame in delta_frames:
+            self.assertIn("delta", frame)
+            self.assertIs(frame.get("done"), False)
+        self.assertEqual("".join(f["delta"] for f in delta_frames), "Hi there")
+        final_frame = lines[-1]
+        self.assertIs(final_frame.get("done"), True)
+        self.assertEqual(final_frame.get("content"), "Hi there")
+
 
 if __name__ == "__main__":
     unittest.main()

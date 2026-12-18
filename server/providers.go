@@ -928,6 +928,7 @@ type CommandBackend struct {
 	persistent bool
 	memoryMB   int
 	specID     string
+	modelPath  string
 	registry   *ProviderRegistry
 
 	workerMu sync.Mutex // serializes worker lifecycle and requests
@@ -947,7 +948,7 @@ func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
 		args = append(args, "--persistent")
 	}
 	return &CommandBackend{command: spec.Command, args: args, timeout: timeout,
-		persistent: spec.Persistent, memoryMB: spec.MemoryMB, specID: spec.ID}, nil
+		persistent: spec.Persistent, memoryMB: spec.MemoryMB, specID: spec.ID, modelPath: strings.TrimSpace(spec.Model)}, nil
 }
 
 type sessionCtxKey struct{}
@@ -1032,9 +1033,92 @@ func (b *CommandBackend) stopWorkerIfIdle() bool {
 	return true
 }
 
+const defaultModelGateScript = "/Users/tk/projects/umep/storage/model_gate.py"
+
+func (b *CommandBackend) modelDirForGate() string {
+	var raw string
+	for i := 0; i < len(b.args); i++ {
+		arg := strings.TrimSpace(b.args[i])
+		if arg == "--model" && i+1 < len(b.args) {
+			raw = strings.TrimSpace(b.args[i+1])
+			break
+		}
+		if strings.HasPrefix(arg, "--model=") {
+			raw = strings.TrimSpace(strings.TrimPrefix(arg, "--model="))
+			break
+		}
+	}
+	if raw == "" {
+		raw = b.modelPath
+	}
+	if raw == "" {
+		return ""
+	}
+	if info, err := os.Stat(raw); err == nil && !info.IsDir() {
+		return filepath.Dir(raw)
+	}
+	return raw
+}
+
+func (b *CommandBackend) verifyModelGate(ctx context.Context) error {
+	registryPath := strings.TrimSpace(os.Getenv("EVR_MODEL_REGISTRY"))
+	if registryPath == "" {
+		return nil
+	}
+	modelDir := b.modelDirForGate()
+	if modelDir == "" {
+		return nil
+	}
+	gateScript := strings.TrimSpace(os.Getenv("EVR_MODEL_GATE_SCRIPT"))
+	if gateScript == "" {
+		gateScript = defaultModelGateScript
+	}
+	pubPath := strings.TrimSpace(os.Getenv("EVR_MODEL_GATE_PUB"))
+	if pubPath == "" {
+		pubPath = filepath.Join(filepath.Dir(registryPath), "model_gate_pub.pem")
+	}
+	pyBin := strings.TrimSpace(os.Getenv("EVR_MODEL_GATE_PYTHON"))
+	if pyBin == "" {
+		if strings.Contains(strings.ToLower(filepath.Base(b.command)), "python") {
+			pyBin = b.command
+		} else {
+			pyBin = "python3"
+		}
+	}
+	cmd := exec.CommandContext(
+		ctx,
+		pyBin,
+		gateScript,
+		"verify",
+		"--model-id", b.specID,
+		"--dir", modelDir,
+		"--pub", pubPath,
+		"--registry", registryPath,
+	)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		msg := strings.TrimSpace(string(out))
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 2 {
+			if msg != "" {
+				return fmt.Errorf("model gate refused %s (exit 2): %s", b.specID, msg)
+			}
+			return fmt.Errorf("model gate refused %s (exit 2)", b.specID)
+		}
+		if msg != "" {
+			return fmt.Errorf("model gate verification failed for %s: %w: %s", b.specID, err, msg)
+		}
+		return fmt.Errorf("model gate verification failed for %s: %w", b.specID, err)
+	}
+	return nil
+}
+
 func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
 	if b.worker != nil {
 		return nil
+	}
+	if err := b.verifyModelGate(ctx); err != nil {
+		return err
 	}
 	if b.registry != nil {
 		b.registry.reserveResident(b.specID, b.memoryMB, b.stopWorkerIfIdle)
@@ -1128,6 +1212,9 @@ func (b *CommandBackend) call(ctx context.Context, request commandRequest) (comm
 	}
 	ctx, cancel := context.WithTimeout(ctx, b.timeout)
 	defer cancel()
+	if err := b.verifyModelGate(ctx); err != nil {
+		return commandResponse{}, err
+	}
 	body, err := json.Marshal(request)
 	if err != nil {
 		return commandResponse{}, err

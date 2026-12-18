@@ -748,7 +748,7 @@ def main() -> int:
                 stream_cb = None
                 if streaming:
                     def _emit_delta(delta: str) -> None:
-                        sys.stdout.write(json.dumps({"delta": delta}) + "\n")
+                        sys.stdout.write(json.dumps({"delta": delta, "done": False}) + "\n")
                         sys.stdout.flush()
                     stream_cb = _emit_delta
                 resp = _respond(loaded, req, args.max_tokens, stream_cb=stream_cb)
