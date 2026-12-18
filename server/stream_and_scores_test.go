@@ -222,12 +222,19 @@ func TestChainRuleReliabilityDecomposition(t *testing.T) {
 	if rel == nil {
 		t.Fatalf("expected reliability decomposition")
 	}
-	if rel.NTotal != 4 || rel.NAuthorized != 3 || rel.NExecuted != 2 || rel.NVerified != 1 {
+	if rel.NTotal != 4 || rel.NAuthorized != 3 || rel.NExecuted != 2 || rel.NVerified != 1 || rel.NVerifierMissing != 1 || rel.NVerifierFailed != 0 {
 		t.Fatalf("unexpected counts: %+v", rel)
 	}
 	if *rel.PAuthorize != 0.75 || *rel.PExecuteGivenA != 0.667 || *rel.PVerifyGivenEA != 0.5 || *rel.RTask != 0.25 {
 		t.Fatalf("unexpected chain-rule probabilities: P(A)=%.3f P(E|A)=%.3f P(V|E,A)=%.3f R=%.3f",
 			*rel.PAuthorize, *rel.PExecuteGivenA, *rel.PVerifyGivenEA, *rel.RTask)
+	}
+
+	// Conflicting `authorized` on same (trace_id, task_id, attempt_id) must trigger 409 Conflict.
+	conflictSub := subs[0]
+	conflictSub.Authorized = boolPtr(true)
+	if _, st, _ := store.Submit(conflictSub); st != OutcomeConflict {
+		t.Fatalf("expected OutcomeConflict when authorized differs, got %v", st)
 	}
 }
 

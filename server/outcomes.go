@@ -70,14 +70,16 @@ type OutcomeRecord struct {
 // R_task = P(A) * P(E | A) * P(V | E, A) (authorization x execution x independent verification).
 // Conditional probabilities stay nil (JSON null) whenever their denominator is 0.
 type ReliabilityDecomposition struct {
-	NTotal         int      `json:"n_total"`
-	NAuthorized    int      `json:"n_authorized"`
-	NExecuted      int      `json:"n_executed"`
-	NVerified      int      `json:"n_verified"`
-	PAuthorize     *float64 `json:"p_authorize"`
-	PExecuteGivenA *float64 `json:"p_execute_given_auth"`
-	PVerifyGivenEA *float64 `json:"p_verify_given_exec_auth"`
-	RTask          *float64 `json:"r_task"`
+	NTotal           int      `json:"n_total"`
+	NAuthorized      int      `json:"n_authorized"`
+	NExecuted        int      `json:"n_executed"`
+	NVerified        int      `json:"n_verified"`
+	NVerifierFailed  int      `json:"n_verifier_failed"`
+	NVerifierMissing int      `json:"n_verifier_missing"`
+	PAuthorize       *float64 `json:"p_authorize"`
+	PExecuteGivenA   *float64 `json:"p_execute_given_auth"`
+	PVerifyGivenEA   *float64 `json:"p_verify_given_exec_auth"`
+	RTask            *float64 `json:"r_task"`
 }
 
 type AggregateBucket struct {
@@ -118,6 +120,9 @@ func ComputeOutcomePayloadHash(sub OutcomeSubmission) string {
 		"verifier":       sub.Verifier,
 		"bug_category":   sub.BugCategory,
 		"metadata":       sub.Metadata,
+	}
+	if sub.Authorized != nil {
+		norm["authorized"] = *sub.Authorized
 	}
 	raw, _ := json.Marshal(norm) // Go encoding/json sorts map keys deterministically with no spaces.
 	sum := sha256.Sum256(raw)
@@ -379,6 +384,8 @@ func summarizeReliability(records []OutcomeRecord) *ReliabilityDecomposition {
 	nAuth := 0
 	nExec := 0
 	nVer := 0
+	nVerFailed := 0
+	nVerMissing := 0
 	for _, rec := range records {
 		if !outcomeAuthorized(rec) {
 			continue
@@ -389,15 +396,21 @@ func summarizeReliability(records []OutcomeRecord) *ReliabilityDecomposition {
 			continue
 		}
 		nExec++
-		if rec.Verified != nil && *rec.Verified {
+		if rec.Verified == nil {
+			nVerMissing++
+		} else if *rec.Verified {
 			nVer++
+		} else {
+			nVerFailed++
 		}
 	}
 	dec := &ReliabilityDecomposition{
-		NTotal:      nTotal,
-		NAuthorized: nAuth,
-		NExecuted:   nExec,
-		NVerified:   nVer,
+		NTotal:           nTotal,
+		NAuthorized:      nAuth,
+		NExecuted:        nExec,
+		NVerified:        nVer,
+		NVerifierFailed:  nVerFailed,
+		NVerifierMissing: nVerMissing,
 	}
 	if nTotal == 0 {
 		return dec
