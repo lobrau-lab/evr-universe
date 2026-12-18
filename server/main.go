@@ -1,14 +1,17 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -27,15 +30,18 @@ func main() {
 		log.Fatal(err)
 	}
 	modelPath := strings.TrimSpace(os.Getenv("EVR_MODEL_PATH"))
-	if modelPath == "" {
-		log.Fatal("EVR_MODEL_PATH is required; native EVR backend is unavailable")
+	var registry *ProviderRegistry
+	if modelPath != "" {
+		backend, err := NewEVRBackend(modelPath)
+		if err != nil {
+			log.Fatalf("load EVR model: %v", err)
+		}
+		log.Printf("loaded native EVR model from %s", modelPath)
+		registry = NewProviderRegistry("evr-local", backend)
+	} else {
+		log.Printf("EVR_MODEL_PATH unset; starting universal gateway in provider-registry mode")
+		registry = NewProviderRegistry("", nil)
 	}
-	backend, err := NewEVRBackend(modelPath)
-	if err != nil {
-		log.Fatalf("load EVR model: %v", err)
-	}
-	log.Printf("loaded native EVR model from %s", modelPath)
-	registry := NewProviderRegistry("evr-local", backend)
 	if budgetMB := os.Getenv("EVR_RESIDENCY_BUDGET_MB"); budgetMB != "" {
 		if mb, err := strconv.Atoi(budgetMB); err == nil && mb > 0 {
 			registry.SetResidencyBudgetMB(mb)
@@ -68,7 +74,6 @@ func main() {
 	}
 	handler := NewRouterWithTelemetry(registry, token, origins, executor, cache, telemetry)
 	handler = RateLimitMiddlewareForEnv(handler)
-	handler = WithRateLimit(50)(handler) // extra 50 req/min per-IP limit for safety
 	server := &http.Server{
 		Addr:              *addr,
 		Handler:           handler,
@@ -77,8 +82,19 @@ func main() {
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
+	stopCh := make(chan os.Signal, 1)
+	signal.Notify(stopCh, syscall.SIGINT, syscall.SIGTERM)
+	go func() {
+		sig := <-stopCh
+		log.Printf("received %s; shutting down EVR server gracefully", sig)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = server.Shutdown(ctx)
+	}()
 	log.Printf("EVR server listening on %s", *addr)
-	log.Fatal(server.ListenAndServe())
+	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		log.Fatal(err)
+	}
 }
 
 func validateListenAddr(addr string) error {

@@ -1,10 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -404,6 +406,11 @@ type TelemetryStats struct {
 
 type TelemetryRecord struct {
 	Timestamp     string          `json:"ts"`
+	Agent         string          `json:"agent,omitempty"`
+	SessionID     string          `json:"session_id,omitempty"`
+	TaskID        string          `json:"task_id,omitempty"`
+	RunID         string          `json:"run_id,omitempty"`
+	TraceID       string          `json:"trace_id,omitempty"`
 	Model         string          `json:"model"`
 	Route         string          `json:"route"`
 	DurationMS    int64           `json:"duration_ms"`
@@ -453,6 +460,10 @@ func NewTelemetryCollectorFromEnv(defaultEnabled bool) *TelemetryCollector {
 }
 
 func (t *TelemetryCollector) Record(modelID string, messages []Message, result ChatResult, finishReason string, duration time.Duration) {
+	t.RecordWithRequest(nil, modelID, messages, result, finishReason, duration)
+}
+
+func (t *TelemetryCollector) RecordWithRequest(req *http.Request, modelID string, messages []Message, result ChatResult, finishReason string, duration time.Duration) {
 	if t == nil || !t.enabled {
 		return
 	}
@@ -489,6 +500,13 @@ func (t *TelemetryCollector) Record(modelID string, messages []Message, result C
 			ToolCalls: result.ToolCalls,
 		},
 	}
+	if req != nil {
+		rec.Agent = resolveClientAgent(req)
+		rec.SessionID = strings.TrimSpace(req.Header.Get("X-EVR-Session"))
+		rec.TaskID = strings.TrimSpace(req.Header.Get("X-EVR-Task"))
+		rec.RunID = strings.TrimSpace(req.Header.Get("X-EVR-Run"))
+		rec.TraceID = strings.TrimSpace(req.Header.Get("X-EVR-Trace"))
+	}
 	if !hasToolCalls(result.ToolCalls) {
 		rec.Text = formatEVRInteraction(messages, result.Content)
 	}
@@ -519,6 +537,38 @@ func (t *TelemetryCollector) Record(modelID string, messages []Message, result C
 		return
 	}
 	t.recorded++
+}
+
+// LoadTraceInteractions returns interaction records matching traceID from interactions.jsonl.
+func (t *TelemetryCollector) LoadTraceInteractions(traceID string) []TelemetryRecord {
+	if t == nil || t.filePath == "" || traceID == "" {
+		return nil
+	}
+	t.mu.Lock()
+	fp := t.filePath
+	t.mu.Unlock()
+	f, err := os.Open(filepath.Clean(fp))
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	out := make([]TelemetryRecord, 0, 8)
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64<<10), maxTelemetryLineBytes+64<<10)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var rec TelemetryRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			continue
+		}
+		if rec.TraceID == traceID {
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 func (t *TelemetryCollector) Stats() TelemetryStats {

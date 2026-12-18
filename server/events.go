@@ -13,28 +13,67 @@ import (
 	"time"
 )
 
-// UnifiedEvent mirrors the Phase 1 EVR-NO/Nova-Claw TelemetryEvent contract.
+// UnifiedEvent mirrors the UAI-1 / EVR-NO TelemetryEvent contract.
 type UnifiedEvent struct {
-	EventID      string         `json:"event_id"`
-	Agent        string         `json:"agent"`
-	SessionID    string         `json:"session_id,omitempty"`
-	TaskID       string         `json:"task_id,omitempty"`
-	RunID        string         `json:"run_id,omitempty"`
-	TraceID      string         `json:"trace_id,omitempty"`
-	Timestamp    string         `json:"timestamp"`
-	EventType    string         `json:"event_type"`
-	Operation    string         `json:"operation"`
-	Status       string         `json:"status"`
-	Model        string         `json:"model,omitempty"`
-	Provider     string         `json:"provider,omitempty"`
-	ToolName     string         `json:"tool_name,omitempty"`
-	AgentState   string         `json:"agent_state,omitempty"`
-	InputTokens  int            `json:"input_tokens"`
-	OutputTokens int            `json:"output_tokens"`
-	CachedTokens int            `json:"cached_tokens"`
-	LatencyMS    float64        `json:"latency_ms"`
-	TTFTMS       float64        `json:"ttft_ms,omitempty"`
-	Metadata     map[string]any `json:"metadata,omitempty"`
+	EventID       string         `json:"event_id"`
+	SchemaVersion string         `json:"schema_version,omitempty"`
+	OwnerScope    string         `json:"owner_scope,omitempty"`
+	Agent         string         `json:"agent"`
+	SessionID     string         `json:"session_id,omitempty"`
+	TaskID        string         `json:"task_id,omitempty"`
+	RunID         string         `json:"run_id,omitempty"`
+	TraceID       string         `json:"trace_id,omitempty"`
+	AttemptID     *int           `json:"attempt_id,omitempty"`
+	SequenceID    *int64         `json:"sequence_id,omitempty"`
+	Timestamp     string         `json:"timestamp"`
+	EventType     string         `json:"event_type"`
+	Operation     string         `json:"operation"`
+	Status        string         `json:"status"`
+	Model         string         `json:"model,omitempty"`
+	Provider      string         `json:"provider,omitempty"`
+	ToolName      string         `json:"tool_name,omitempty"`
+	AgentState    string         `json:"agent_state,omitempty"`
+	InputTokens   int            `json:"input_tokens"`
+	OutputTokens  int            `json:"output_tokens"`
+	CachedTokens  int            `json:"cached_tokens"`
+	LatencyMS     float64        `json:"latency_ms"`
+	TTFTMS        float64        `json:"ttft_ms,omitempty"`
+	Metadata      map[string]any `json:"metadata,omitempty"`
+}
+
+var disallowedToolCompletedFields = map[string]struct{}{
+	"stdout":           {},
+	"stderr":           {},
+	"output":           {},
+	"prefix":           {},
+	"tail":             {},
+	"body":             {},
+	"content":          {},
+	"prompt_content":   {},
+	"response_content": {},
+	"raw_output":       {},
+}
+
+func validateToolCompletedMetadata(meta map[string]any) error {
+	for k := range meta {
+		if _, banned := disallowedToolCompletedFields[strings.ToLower(strings.TrimSpace(k))]; banned {
+			return fmt.Errorf("disallowed text field %q in metadata-only tool.completed event", k)
+		}
+	}
+	return nil
+}
+
+func isHex32Lower(s string) bool {
+	if len(s) != 32 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // EventCollector stores correlated inference and agent execution events in a bounded,
@@ -125,6 +164,11 @@ func (ec *EventCollector) Record(ev UnifiedEvent) (UnifiedEvent, bool, error) {
 	if ev.Timestamp == "" {
 		ev.Timestamp = time.Now().UTC().Format(time.RFC3339)
 	}
+	if ev.EventType == "tool.completed" && ev.Metadata != nil {
+		if err := validateToolCompletedMetadata(ev.Metadata); err != nil {
+			return ev, false, err
+		}
+	}
 	if ev.Metadata != nil {
 		delete(ev.Metadata, "prompt_content")
 		delete(ev.Metadata, "response_content")
@@ -177,6 +221,10 @@ func (ec *EventCollector) SnapshotEvents() []UnifiedEvent {
 }
 
 func (ec *EventCollector) Query(sessionID, taskID, traceID, eventType string, limit int) []UnifiedEvent {
+	return ec.QueryWithAgent("", sessionID, taskID, traceID, eventType, limit)
+}
+
+func (ec *EventCollector) QueryWithAgent(agent, sessionID, taskID, traceID, eventType string, limit int) []UnifiedEvent {
 	if ec == nil {
 		return nil
 	}
@@ -187,6 +235,9 @@ func (ec *EventCollector) Query(sessionID, taskID, traceID, eventType string, li
 	defer ec.mu.Unlock()
 	out := make([]UnifiedEvent, 0, min(limit, len(ec.events)))
 	for _, ev := range ec.events {
+		if agent != "" && ev.Agent != agent {
+			continue
+		}
 		if sessionID != "" && ev.SessionID != sessionID {
 			continue
 		}
@@ -202,6 +253,88 @@ func (ec *EventCollector) Query(sessionID, taskID, traceID, eventType string, li
 		out = append(out, ev)
 		if len(out) >= limit {
 			break
+		}
+	}
+	return out
+}
+
+// TraceEvents returns all events for traceID (checking disk JSONL for durability across restarts,
+// with legacy fallback to metadata.trace_id) sorted by sequence_id then timestamp.
+func (ec *EventCollector) TraceEvents(traceID string) []UnifiedEvent {
+	if ec == nil || traceID == "" {
+		return nil
+	}
+	seen := make(map[string]struct{})
+	out := make([]UnifiedEvent, 0, 16)
+	match := func(ev UnifiedEvent) bool {
+		if ev.TraceID == traceID {
+			return true
+		}
+		if ev.TraceID == "" && ev.Metadata != nil {
+			if mt, ok := ev.Metadata["trace_id"].(string); ok && mt == traceID {
+				return true
+			}
+		}
+		return false
+	}
+	ec.mu.Lock()
+	fp := ec.filePath
+	mem := make([]UnifiedEvent, len(ec.events))
+	copy(mem, ec.events)
+	ec.mu.Unlock()
+
+	if fp != "" {
+		if f, err := os.Open(filepath.Clean(fp)); err == nil {
+			sc := bufio.NewScanner(f)
+			sc.Buffer(make([]byte, 64<<10), 1<<20)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				var ev UnifiedEvent
+				if err := json.Unmarshal([]byte(line), &ev); err != nil {
+					continue
+				}
+				if match(ev) {
+					if ev.EventID != "" {
+						if _, dup := seen[ev.EventID]; dup {
+							continue
+						}
+						seen[ev.EventID] = struct{}{}
+					}
+					out = append(out, ev)
+				}
+			}
+			_ = f.Close()
+		}
+	}
+	for _, ev := range mem {
+		if match(ev) {
+			if ev.EventID != "" {
+				if _, dup := seen[ev.EventID]; dup {
+					continue
+				}
+				seen[ev.EventID] = struct{}{}
+			}
+			out = append(out, ev)
+		}
+	}
+	// Stable causal sort: sequence_id (when both present), else timestamp.
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0; j-- {
+			a, b := out[j-1], out[j]
+			less := false
+			if a.SequenceID != nil && b.SequenceID != nil {
+				less = *b.SequenceID < *a.SequenceID
+			} else {
+				less = b.Timestamp < a.Timestamp
+			}
+			if less {
+				out[j-1], out[j] = out[j], out[j-1]
+			} else {
+				break
+			}
 		}
 	}
 	return out
@@ -264,7 +397,11 @@ func (r *Router) telemetryEvents(w http.ResponseWriter, req *http.Request) {
 		}
 		saved, dup, err := r.events.Record(ev)
 		if err != nil {
-			writeError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
+			code := http.StatusBadRequest
+			if strings.Contains(err.Error(), "disallowed text field") {
+				code = http.StatusUnprocessableEntity
+			}
+			writeError(w, code, err.Error(), "invalid_request_error")
 			return
 		}
 		if dup {
@@ -276,7 +413,7 @@ func (r *Router) telemetryEvents(w http.ResponseWriter, req *http.Request) {
 	}
 	q := req.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
-	items := r.events.Query(q.Get("session_id"), q.Get("task_id"), q.Get("trace_id"), q.Get("event_type"), limit)
+	items := r.events.QueryWithAgent(q.Get("agent"), q.Get("session_id"), q.Get("task_id"), q.Get("trace_id"), q.Get("event_type"), limit)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"summary": r.events.Summary(),
 		"events":  items,

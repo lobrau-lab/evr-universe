@@ -40,6 +40,7 @@ type Router struct {
 	cache        *ResponseCache
 	telemetry    *TelemetryCollector
 	events       *EventCollector
+	outcomes     *OutcomeStore
 	umecp        *UMECPControlPlane
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
@@ -87,6 +88,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		cache:      cache,
 		telemetry:  telemetry,
 		events:     NewEventCollectorFromEnv(),
+		outcomes:   NewOutcomeStoreFromEnv(),
 		umecp:      NewUMECPControlPlaneFromEnv(registry),
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
@@ -97,12 +99,18 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		}
 	}
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "evrd"})
+	})
 	mux.Handle("GET /v1/models", r.authenticateOllama(http.HandlerFunc(r.models)))
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
 	mux.Handle("GET /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("POST /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("GET /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
+	mux.Handle("GET /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
+	mux.Handle("POST /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
+	mux.Handle("GET /v1/telemetry/traces/{trace_id}", r.authenticate(http.HandlerFunc(r.telemetryTrace)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/numops/history", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/umecp/status", r.authenticate(http.HandlerFunc(r.umecpStatus)))
@@ -509,17 +517,30 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	if err != nil {
 		logActivity("[LLM] !! model=%s duration=%s err=%v", modelID, elapsed, err)
+		status := "error"
+		if errors.Is(err, context.DeadlineExceeded) || strings.Contains(strings.ToLower(err.Error()), "timed out") {
+			status = "timeout"
+		}
+		r.recordInferenceEvent(req, modelID, result, elapsed, status, map[string]any{
+			"error": err.Error(),
+		})
 		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
 		return
 	}
 	if result.Content == "" && len(result.ToolCalls) == 0 {
 		logActivity("[LLM] !! model=%s duration=%s err=empty_assistant_message", modelID, elapsed)
+		r.recordInferenceEvent(req, modelID, result, elapsed, "error", map[string]any{
+			"error": "empty_assistant_message",
+		})
 		writeError(w, http.StatusBadGateway, "provider returned an empty assistant message", "provider_error")
 		return
 	}
 	if !hasToolCalls(result.ToolCalls) && os.Getenv("EVR_REQUIRE_QUALITY") == "1" && os.Getenv("EVR_ALLOW_DEGRADED_OUTPUT") != "1" {
 		if issue := degradedResponseIssue(result.Content); issue != "" {
 			logActivity("[LLM] !! model=%s duration=%s err=quality_gate:%s", modelID, elapsed, issue)
+			r.recordInferenceEvent(req, modelID, result, elapsed, "error", map[string]any{
+				"error": "quality_gate:" + issue,
+			})
 			writeError(w, http.StatusBadGateway, "provider output failed quality gate: "+issue, "provider_quality_error")
 			return
 		}
@@ -542,7 +563,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	} else if bypassCache {
 		w.Header().Set("X-EVR-Cache", "BYPASS")
 	}
-	r.telemetry.Record(modelID, input.Messages, result, finishReason, elapsed)
+	r.telemetry.RecordWithRequest(req, modelID, input.Messages, result, finishReason, elapsed)
 	r.recordInferenceEvent(req, modelID, result, elapsed, "success", map[string]any{
 		"finish_reason": finishReason,
 		"cache_eligible": cacheEligible,
