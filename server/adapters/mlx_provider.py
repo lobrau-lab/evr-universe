@@ -140,9 +140,61 @@ def _format_vlm_prompt(processor: Any, config: Any, messages: List[Dict[str, Any
         return apply_chat_template(processor, config, messages, num_images=0)
 
 
+def _try_parse_relaxed_tool_obj(raw: str) -> Optional[Dict[str, Any]]:
+    """Parse a tool-call JSON object tolerating literal control chars and up to 2 missing closing braces."""
+    cand = raw.strip()
+    if not cand.startswith("{"):
+        return None
+    for suffix in ("", "}", "}}", '"}', '"}}'):
+        try:
+            obj = json.loads(cand + suffix, strict=False)
+            if isinstance(obj, dict) and (obj.get("name") or obj.get("tool") or obj.get("tool_calls")):
+                return obj
+        except Exception:
+            continue
+    return None
+
+
 def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
     tool_calls: List[Dict[str, Any]] = []
-    decoder = json.JSONDecoder()
+    decoder = json.JSONDecoder(strict=False)
+
+    def _append_from_obj(obj: Dict[str, Any]) -> None:
+        if isinstance(obj.get("tool_calls"), list):
+            for entry in obj["tool_calls"]:
+                if not isinstance(entry, dict):
+                    continue
+                fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
+                fname = fn.get("name") or fn.get("tool")
+                fargs = fn.get("arguments", {})
+                if isinstance(fargs, str):
+                    try:
+                        fargs = json.loads(fargs, strict=False)
+                    except Exception:
+                        continue
+                if isinstance(fname, str) and isinstance(fargs, dict):
+                    tool_calls.append({
+                        "id": f"call_{len(tool_calls) + 1}",
+                        "type": "function",
+                        "function": {"name": fname, "arguments": json.dumps(fargs, ensure_ascii=False)},
+                    })
+        else:
+            name = obj.get("tool") or obj.get("name")
+            args = obj.get("arguments")
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args, strict=False)
+                except Exception:
+                    args = None
+            if args is None and "tool" in obj:
+                args = {k: v for k, v in obj.items() if k not in ("tool", "name", "type", "id")}
+            if isinstance(name, str) and isinstance(args, dict):
+                tool_calls.append({
+                    "id": f"call_{len(tool_calls) + 1}",
+                    "type": "function",
+                    "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
+                })
+
     idx = 0
     while idx < len(text):
         brace = text.find("{", idx)
@@ -151,38 +203,21 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
         try:
             obj, end_idx = decoder.raw_decode(text, brace)
             if isinstance(obj, dict):
-                if isinstance(obj.get("tool_calls"), list):
-                    for entry in obj["tool_calls"]:
-                        if not isinstance(entry, dict):
-                            continue
-                        fn = entry.get("function") if isinstance(entry.get("function"), dict) else entry
-                        fname = fn.get("name") or fn.get("tool")
-                        fargs = fn.get("arguments", {})
-                        if isinstance(fargs, str):
-                            try:
-                                fargs = json.loads(fargs)
-                            except Exception:
-                                continue
-                        if isinstance(fname, str) and isinstance(fargs, dict):
-                            tool_calls.append({
-                                "id": f"call_{len(tool_calls) + 1}",
-                                "type": "function",
-                                "function": {"name": fname, "arguments": json.dumps(fargs, ensure_ascii=False)},
-                            })
-                else:
-                    name = obj.get("tool") or obj.get("name")
-                    args = obj.get("arguments")
-                    if args is None and "tool" in obj:
-                        args = {}
-                    if isinstance(name, str) and isinstance(args, dict):
-                        tool_calls.append({
-                            "id": f"call_{len(tool_calls) + 1}",
-                            "type": "function",
-                            "function": {"name": name, "arguments": json.dumps(args, ensure_ascii=False)},
-                        })
+                _append_from_obj(obj)
             idx = end_idx
         except Exception:
             idx = brace + 1
+
+    # Recovery pass: truncated <tool_call>{...}</tool_call> or fenced JSON missing 1-2 closing braces/quotes.
+    if not tool_calls:
+        for pat in (
+            re.compile(r"<tool_call>\s*(\{.*?)\s*</tool_call>", re.DOTALL | re.IGNORECASE),
+            re.compile(r"```(?:json)?\s*(\{.*?)\s*```", re.DOTALL | re.IGNORECASE),
+        ):
+            for raw in pat.findall(text):
+                obj = _try_parse_relaxed_tool_obj(raw)
+                if obj is not None:
+                    _append_from_obj(obj)
 
     xml_call = re.compile(
         r"<tool_call>\s*<function=([A-Za-z0-9_]+)>(.*?)</function>\s*</tool_call>",
