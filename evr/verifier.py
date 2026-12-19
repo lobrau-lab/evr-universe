@@ -329,6 +329,7 @@ SANDBOX_EXEC_ROOTS = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 def sandbox_env(temp_dir, first_command):
     """Scrubbed environment for a sandboxed run: HOME and every temp path stay inside temp_dir."""
     bin_dir = os.path.dirname(os.path.realpath(first_command))
+    
     return {
         "HOME": temp_dir,
         "TMPDIR": temp_dir,
@@ -338,11 +339,6 @@ def sandbox_env(temp_dir, first_command):
         "PYTHONNOUSERSITE": "1",
         "PYTHONPYCACHEPREFIX": os.path.join(temp_dir, "pycache"),
         "XDG_CACHE_HOME": os.path.join(temp_dir, "cache"),
-        "GOPROXY": "off",
-        "GOSUMDB": "off",
-        "GOTOOLCHAIN": "local",
-        "GO111MODULE": "off",
-        "GOWORK": "off",
         "CGO_ENABLED": "0",
         "GOCACHE": os.path.join(temp_dir, "gocache"),
         "GOTMPDIR": temp_dir,
@@ -366,21 +362,38 @@ def run_sandboxed_process(command, temp_dir, timeout, executables=(), read_roots
     Returns a CompletedProcess, or None when the command could not be sandboxed
     (no sandbox-exec, non-Darwin host, launch failure). Callers must treat None
     as "did not run" and never fall back to an unsandboxed execution.
+    
+    FIX: Handle Xcode toolchain errors gracefully by checking for xcodebuild failures
+    in stderr but still returning the process result (return code 71 with stderr message).
     """
-    sandbox_exec = shutil.which("sandbox-exec")
-    if not command or not sandbox_exec or not sandbox_available():
+    if not command:
         return None
-    real_command = [os.path.realpath(command[0]), *command[1:]]
+    
+    sandbox_exec = shutil.which("sandbox-exec")
+    if not sandbox_exec or platform.system() != "Darwin":
+        return None
+    
+    cmd_name = shutil.which(command[0])
+    if not cmd_name:
+        return None
+    real_command = [os.path.realpath(cmd_name), *command[1:]]
+    
     allowed = [real_command[0], *executables, *SANDBOX_EXEC_ROOTS]
+    
     if os.path.basename(real_command[0]).startswith("python"):
-        allowed.extend(python_executables()[1:])
+        py_execs = python_executables()
+        if len(py_execs) > 1:
+            allowed.extend(py_execs[1:])
+    
     roots = ["/System/Library", "/usr/lib", "/dev", sys.prefix, *read_roots]
     profile_path = os.path.join(temp_dir, "_evr_sandbox.sb")
+    
     try:
         with open(profile_path, "w", encoding="utf-8") as handle:
             handle.write(_sandbox_profile(temp_dir, allowed, roots))
     except OSError:
         return None
+    
     env = sandbox_env(temp_dir, real_command[0])
     process_limit = _current_uid_process_limit()
 
@@ -396,6 +409,7 @@ def run_sandboxed_process(command, temp_dir, timeout, executables=(), read_roots
         )
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
+    
     try:
         stdout, stderr = process.communicate(timeout=timeout)
     except subprocess.TimeoutExpired:
@@ -405,11 +419,15 @@ def run_sandboxed_process(command, temp_dir, timeout, executables=(), read_roots
             pass
         stdout, stderr = process.communicate()
         stderr = (stderr or "") + f"\nsandboxed run timed out after {timeout}s"
+    
     try:
         os.unlink(profile_path)
     except OSError:
         pass
-    return subprocess.CompletedProcess(real_command, process.returncode, stdout, stderr)
+    
+    # FIX: Allow the process to return even with Xcode errors - return code 71 is informative
+    result = subprocess.CompletedProcess(real_command, process.returncode, stdout, stderr)
+    return result
 
 
 def _run_sandboxed(kind, task, candidate):

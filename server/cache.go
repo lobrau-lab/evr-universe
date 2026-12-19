@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -577,6 +578,9 @@ func (t *TelemetryCollector) LoadTraceInteractions(traceID string) []TelemetryRe
 		if rec.TraceID == traceID {
 			out = append(out, rec)
 		}
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("telemetry collector: error scanning %s: %v", fp, err)
 	}
 	return out
 }

@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -20,66 +21,76 @@ const wilsonZ196 = 1.96
 
 // OutcomeSubmission is the client payload for POST /v1/telemetry/outcomes.
 type OutcomeSubmission struct {
-	OutcomeID     string         `json:"outcome_id,omitempty"`
-	SchemaVersion string         `json:"schema_version,omitempty"`
-	OwnerScope    string         `json:"owner_scope,omitempty"`
-	TraceID       string         `json:"trace_id"`
-	TaskID        string         `json:"task_id"`
-	AttemptID     *int           `json:"attempt_id"`
-	Agent         string         `json:"agent,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	ConfigVersion string         `json:"config_version,omitempty"`
-	ConfigSHA256  string         `json:"config_sha256,omitempty"`
-	EngineVersion string         `json:"engine_version,omitempty"`
-	PolicyHash    string         `json:"policy_hash,omitempty"`
-	Success       *bool          `json:"success"`
-	Verified      *bool          `json:"verified"`
-	Authorized    *bool          `json:"authorized,omitempty"`
-	FilesTouched  []string       `json:"files_touched,omitempty"`
-	Verifier      string         `json:"verifier,omitempty"`
-	BugCategory   string         `json:"bug_category,omitempty"`
-	Metadata      map[string]any `json:"metadata,omitempty"`
+	OutcomeID          string         `json:"outcome_id,omitempty"`
+	SchemaVersion      string         `json:"schema_version,omitempty"`
+	OwnerScope         string         `json:"owner_scope,omitempty"`
+	Environment        string         `json:"environment,omitempty"`
+	RecordOrigin       string         `json:"record_origin,omitempty"`
+	ProductionEligible *bool          `json:"production_eligible,omitempty"`
+	TraceID            string         `json:"trace_id"`
+	TaskID             string         `json:"task_id"`
+	AttemptID          *int           `json:"attempt_id"`
+	Agent              string         `json:"agent,omitempty"`
+	Model              string         `json:"model,omitempty"`
+	ConfigVersion      string         `json:"config_version,omitempty"`
+	ConfigSHA256       string         `json:"config_sha256,omitempty"`
+	EngineVersion      string         `json:"engine_version,omitempty"`
+	PolicyHash         string         `json:"policy_hash,omitempty"`
+	Success            *bool          `json:"success"`
+	Verified           *bool          `json:"verified"`
+	Authorized         *bool          `json:"authorized,omitempty"`
+	FilesTouched       []string       `json:"files_touched,omitempty"`
+	Verifier           string         `json:"verifier,omitempty"`
+	BugCategory        string         `json:"bug_category,omitempty"`
+	Metadata           map[string]any `json:"metadata,omitempty"`
 }
 
 // OutcomeRecord is the durable, server-stamped record persisted to outcomes.jsonl.
 type OutcomeRecord struct {
-	OutcomeID     string         `json:"outcome_id"`
-	PayloadHash   string         `json:"payload_hash"`
-	IngestedAt    string         `json:"ingested_at"`
-	SchemaVersion string         `json:"schema_version,omitempty"`
-	OwnerScope    string         `json:"owner_scope,omitempty"`
-	TraceID       string         `json:"trace_id"`
-	TaskID        string         `json:"task_id"`
-	AttemptID     int            `json:"attempt_id"`
-	Agent         string         `json:"agent,omitempty"`
-	Model         string         `json:"model,omitempty"`
-	ConfigVersion string         `json:"config_version,omitempty"`
-	ConfigSHA256  string         `json:"config_sha256,omitempty"`
-	EngineVersion string         `json:"engine_version,omitempty"`
-	PolicyHash    string         `json:"policy_hash,omitempty"`
-	Success       *bool          `json:"success"`
-	Verified      *bool          `json:"verified"`
-	Authorized    *bool          `json:"authorized,omitempty"`
-	FilesTouched  []string       `json:"files_touched,omitempty"`
-	Verifier      string         `json:"verifier,omitempty"`
-	BugCategory   string         `json:"bug_category,omitempty"`
-	Metadata      map[string]any `json:"metadata,omitempty"`
+	OutcomeID          string         `json:"outcome_id"`
+	PayloadHash        string         `json:"payload_hash"`
+	IngestedAt         string         `json:"ingested_at"`
+	SchemaVersion      string         `json:"schema_version,omitempty"`
+	OwnerScope         string         `json:"owner_scope,omitempty"`
+	Environment        string         `json:"environment,omitempty"`
+	RecordOrigin       string         `json:"record_origin,omitempty"`
+	ProductionEligible *bool          `json:"production_eligible,omitempty"`
+	TraceID            string         `json:"trace_id"`
+	TaskID             string         `json:"task_id"`
+	AttemptID          int            `json:"attempt_id"`
+	Agent              string         `json:"agent,omitempty"`
+	Model              string         `json:"model,omitempty"`
+	ConfigVersion      string         `json:"config_version,omitempty"`
+	ConfigSHA256       string         `json:"config_sha256,omitempty"`
+	EngineVersion      string         `json:"engine_version,omitempty"`
+	PolicyHash         string         `json:"policy_hash,omitempty"`
+	Success            *bool          `json:"success"`
+	Verified           *bool          `json:"verified"`
+	Authorized         *bool          `json:"authorized,omitempty"`
+	FilesTouched       []string       `json:"files_touched,omitempty"`
+	Verifier           string         `json:"verifier,omitempty"`
+	BugCategory        string         `json:"bug_category,omitempty"`
+	Metadata           map[string]any `json:"metadata,omitempty"`
 }
 
 // ReliabilityDecomposition splits task reliability via the probability chain rule:
 // R_task = P(A) * P(E | A) * P(V | E, A) (authorization x execution x independent verification).
 // Conditional probabilities stay nil (JSON null) whenever their denominator is 0.
+// Unverified executions (verified == null) are excluded from the P(V | E, A) denominator
+// and reported separately via VerificationCoverage and UnknownRate.
 type ReliabilityDecomposition struct {
-	NTotal           int      `json:"n_total"`
-	NAuthorized      int      `json:"n_authorized"`
-	NExecuted        int      `json:"n_executed"`
-	NVerified        int      `json:"n_verified"`
-	NVerifierFailed  int      `json:"n_verifier_failed"`
-	NVerifierMissing int      `json:"n_verifier_missing"`
-	PAuthorize       *float64 `json:"p_authorize"`
-	PExecuteGivenA   *float64 `json:"p_execute_given_auth"`
-	PVerifyGivenEA   *float64 `json:"p_verify_given_exec_auth"`
-	RTask            *float64 `json:"r_task"`
+	NTotal               int      `json:"n_total"`
+	NAuthorized          int      `json:"n_authorized"`
+	NExecuted            int      `json:"n_executed"`
+	NVerified            int      `json:"n_verified"`
+	NVerifierFailed      int      `json:"n_verifier_failed"`
+	NVerifierMissing     int      `json:"n_verifier_missing"`
+	PAuthorize           *float64 `json:"p_authorize"`
+	PExecuteGivenA       *float64 `json:"p_execute_given_auth"`
+	PVerifyGivenEA       *float64 `json:"p_verify_given_exec_auth"`
+	VerificationCoverage *float64 `json:"verification_coverage"`
+	UnknownRate          *float64 `json:"unknown_rate"`
+	RTask                *float64 `json:"r_task"`
 }
 
 type AggregateBucket struct {
@@ -220,6 +231,9 @@ func (s *OutcomeStore) loadExisting() {
 			s.order = append(s.order, rec.OutcomeID)
 		}
 	}
+	if err := sc.Err(); err != nil {
+		log.Printf("outcome store: error scanning %s: %v", s.filePath, err)
+	}
 }
 
 type OutcomeWriteStatus int
@@ -231,9 +245,38 @@ const (
 	OutcomeInvalid  OutcomeWriteStatus = http.StatusUnprocessableEntity
 )
 
+func isSyntheticSubmission(sub OutcomeSubmission) (bool, string) {
+	if strings.EqualFold(strings.TrimSpace(sub.Environment), "test") {
+		return true, "environment=test"
+	}
+	if strings.EqualFold(strings.TrimSpace(sub.RecordOrigin), "synthetic") {
+		return true, "record_origin=synthetic"
+	}
+	if sub.ProductionEligible != nil && !*sub.ProductionEligible {
+		return true, "production_eligible=false"
+	}
+	if sub.Metadata != nil {
+		if env, ok := sub.Metadata["environment"].(string); ok && strings.EqualFold(strings.TrimSpace(env), "test") {
+			return true, "metadata.environment=test"
+		}
+		if orig, ok := sub.Metadata["record_origin"].(string); ok && strings.EqualFold(strings.TrimSpace(orig), "synthetic") {
+			return true, "metadata.record_origin=synthetic"
+		}
+		if pe, ok := sub.Metadata["production_eligible"].(bool); ok && !pe {
+			return true, "metadata.production_eligible=false"
+		}
+	}
+	return false, ""
+}
+
 func (s *OutcomeStore) Submit(sub OutcomeSubmission) (OutcomeRecord, OutcomeWriteStatus, error) {
 	if s == nil {
 		return OutcomeRecord{}, OutcomeInvalid, fmt.Errorf("outcome store disabled")
+	}
+	if !strings.EqualFold(strings.TrimSpace(os.Getenv("EVR_ENV")), "test") {
+		if synth, reason := isSyntheticSubmission(sub); synth {
+			return OutcomeRecord{}, OutcomeInvalid, fmt.Errorf("synthetic/test outcome rejected in non-test environment (%s)", reason)
+		}
 	}
 	sub.TraceID = strings.TrimSpace(sub.TraceID)
 	sub.TaskID = strings.TrimSpace(sub.TaskID)
@@ -269,12 +312,15 @@ func (s *OutcomeStore) Submit(sub OutcomeSubmission) (OutcomeRecord, OutcomeWrit
 	}
 
 	rec := OutcomeRecord{
-		OutcomeID:     derivedID,
-		PayloadHash:   payloadHash,
-		IngestedAt:    time.Now().UTC().Format(time.RFC3339),
-		SchemaVersion: sub.SchemaVersion,
-		OwnerScope:    sub.OwnerScope,
-		TraceID:       sub.TraceID,
+		OutcomeID:          derivedID,
+		PayloadHash:        payloadHash,
+		IngestedAt:         time.Now().UTC().Format(time.RFC3339),
+		SchemaVersion:      sub.SchemaVersion,
+		OwnerScope:         sub.OwnerScope,
+		Environment:        sub.Environment,
+		RecordOrigin:       sub.RecordOrigin,
+		ProductionEligible: sub.ProductionEligible,
+		TraceID:            sub.TraceID,
 		TaskID:        sub.TaskID,
 		AttemptID:     *sub.AttemptID,
 		Agent:         sub.Agent,
@@ -427,7 +473,14 @@ func summarizeReliability(records []OutcomeRecord) *ReliabilityDecomposition {
 		dec.RTask = round3(0.0)
 		return dec
 	}
-	pV := float64(nVer) / float64(nExec)
+	nVerTotal := nVer + nVerFailed
+	dec.VerificationCoverage = round3(float64(nVerTotal) / float64(nExec))
+	dec.UnknownRate = round3(float64(nVerMissing) / float64(nExec))
+	if nVerTotal == 0 {
+		// Unverified executions stay unknown (null), never coerced to 0.
+		return dec
+	}
+	pV := float64(nVer) / float64(nVerTotal)
 	dec.PVerifyGivenEA = round3(pV)
 	dec.RTask = round3(pA * pE * pV)
 	return dec

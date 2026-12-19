@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"log"
 	"math"
 	"net/http"
 	"os"
@@ -116,6 +117,9 @@ func (s *ScoreStore) loadExisting() {
 		}
 		s.seq++
 		s.records = append(s.records, rec)
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("score store: error scanning %s: %v", s.filePath, err)
 	}
 }
 

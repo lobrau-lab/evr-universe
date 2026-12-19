@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -142,6 +143,9 @@ func (ec *EventCollector) loadExisting() {
 		} else {
 			ec.events = append(ec.events, ev)
 		}
+	}
+	if err := sc.Err(); err != nil {
+		log.Printf("event collector: error scanning %s: %v", ec.filePath, err)
 	}
 }
 
@@ -306,6 +310,9 @@ func (ec *EventCollector) TraceEvents(traceID string) []UnifiedEvent {
 					}
 					out = append(out, ev)
 				}
+			}
+			if err := sc.Err(); err != nil {
+				log.Printf("event collector: error scanning %s: %v", fp, err)
 			}
 			_ = f.Close()
 		}

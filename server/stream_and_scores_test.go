@@ -228,9 +228,29 @@ func TestChainRuleReliabilityDecomposition(t *testing.T) {
 	if rel.NTotal != 4 || rel.NAuthorized != 3 || rel.NExecuted != 2 || rel.NVerified != 1 || rel.NVerifierMissing != 1 || rel.NVerifierFailed != 0 {
 		t.Fatalf("unexpected counts: %+v", rel)
 	}
-	if *rel.PAuthorize != 0.75 || *rel.PExecuteGivenA != 0.667 || *rel.PVerifyGivenEA != 0.5 || *rel.RTask != 0.25 {
+	// P(V | E, A) excludes n_verifier_missing: 1 / (1 + 0) = 1.0, R_task = 0.75 * (2/3) * 1.0 = 0.500.
+	if *rel.PAuthorize != 0.75 || *rel.PExecuteGivenA != 0.667 || *rel.PVerifyGivenEA != 1.0 || *rel.RTask != 0.5 {
 		t.Fatalf("unexpected chain-rule probabilities: P(A)=%.3f P(E|A)=%.3f P(V|E,A)=%.3f R=%.3f",
 			*rel.PAuthorize, *rel.PExecuteGivenA, *rel.PVerifyGivenEA, *rel.RTask)
+	}
+	if rel.VerificationCoverage == nil || *rel.VerificationCoverage != 0.5 || rel.UnknownRate == nil || *rel.UnknownRate != 0.5 {
+		t.Fatalf("unexpected verification_coverage/unknown_rate: cov=%v unk=%v", rel.VerificationCoverage, rel.UnknownRate)
+	}
+
+	// Unverified-only store: P(V|E,A) and R_task must remain nil (never coerced to 0).
+	unvStore := NewOutcomeStore(filepath.Join(t.TempDir(), "unverified.jsonl"))
+	if _, st, err := unvStore.Submit(OutcomeSubmission{
+		TraceID: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", TaskID: "u1", AttemptID: intPtr(1),
+		Authorized: boolPtr(true), Success: boolPtr(true), Verified: nil,
+	}); err != nil || st != OutcomeCreated {
+		t.Fatalf("unverified submit failed: status=%v err=%v", st, err)
+	}
+	unvRel := unvStore.Aggregate()["per_task"].(AggregateBucket).Reliability
+	if unvRel.PVerifyGivenEA != nil || unvRel.RTask != nil {
+		t.Fatalf("expected nil P(V|E,A) and R_task when no verifier ran, got %+v", unvRel)
+	}
+	if unvRel.VerificationCoverage == nil || *unvRel.VerificationCoverage != 0.0 || unvRel.UnknownRate == nil || *unvRel.UnknownRate != 1.0 {
+		t.Fatalf("expected coverage=0.0 unknown_rate=1.0, got cov=%v unk=%v", unvRel.VerificationCoverage, unvRel.UnknownRate)
 	}
 
 	// Conflicting `authorized` on same (trace_id, task_id, attempt_id) must trigger 409 Conflict.
@@ -238,6 +258,32 @@ func TestChainRuleReliabilityDecomposition(t *testing.T) {
 	conflictSub.Authorized = boolPtr(true)
 	if _, st, _ := store.Submit(conflictSub); st != OutcomeConflict {
 		t.Fatalf("expected OutcomeConflict when authorized differs, got %v", st)
+	}
+}
+
+func TestOutcomeStoreRejectsSyntheticInProduction(t *testing.T) {
+	store := NewOutcomeStore(filepath.Join(t.TempDir(), "prod_outcomes.jsonl"))
+	boolPtr := func(b bool) *bool { return &b }
+	intPtr := func(i int) *int { return &i }
+
+	// Production mode (EVR_ENV != "test") must reject synthetic/test records with 422.
+	t.Setenv("EVR_ENV", "prod")
+	badCases := []OutcomeSubmission{
+		{TraceID: "11111111111111111111111111111111", TaskID: "s1", AttemptID: intPtr(0), Environment: "test", Success: boolPtr(true)},
+		{TraceID: "22222222222222222222222222222222", TaskID: "s2", AttemptID: intPtr(0), RecordOrigin: "synthetic", Success: boolPtr(true)},
+		{TraceID: "33333333333333333333333333333333", TaskID: "s3", AttemptID: intPtr(0), ProductionEligible: boolPtr(false), Success: boolPtr(true)},
+		{TraceID: "44444444444444444444444444444444", TaskID: "s4", AttemptID: intPtr(0), Metadata: map[string]any{"record_origin": "synthetic"}, Success: boolPtr(true)},
+	}
+	for _, sub := range badCases {
+		if _, st, err := store.Submit(sub); st != OutcomeInvalid || err == nil {
+			t.Fatalf("expected OutcomeInvalid for synthetic submission %+v, got status=%v err=%v", sub, st, err)
+		}
+	}
+
+	// Test mode (EVR_ENV=test) allows synthetic records.
+	t.Setenv("EVR_ENV", "test")
+	if _, st, err := store.Submit(badCases[0]); st != OutcomeCreated || err != nil {
+		t.Fatalf("expected OutcomeCreated when EVR_ENV=test, got status=%v err=%v", st, err)
 	}
 }
 

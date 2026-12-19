@@ -378,8 +378,8 @@ func (b *resultBackend) GenerateWithOptions(_ context.Context, _ []Message, _ Ge
 	return ChatResult{Content: b.content, ToolCalls: json.RawMessage(b.toolCalls), Truncated: b.truncated}, nil
 }
 
-func (b *resultBackend) GenerateChat(_ context.Context, _ []Message, _ GenerateOptions, _ json.RawMessage) (ChatResult, error) {
-	return b.GenerateWithOptions(nil, nil, GenerateOptions{})
+func (b *resultBackend) GenerateChat(ctx context.Context, _ []Message, _ GenerateOptions, _ json.RawMessage) (ChatResult, error) {
+	return b.GenerateWithOptions(ctx, nil, GenerateOptions{})
 }
 
 func TestStreamingKeepsModelAndToolCalls(t *testing.T) {
