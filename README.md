@@ -179,6 +179,44 @@ curl -sS -H "Authorization: Bearer $TOK" "http://127.0.0.1:8080/v1/telemetry/out
 
 ---
 
+## Development macOS App Bundle (`EVR.app`)
+
+`evrd` can be packaged into a self-contained local development macOS `.app` bundle with **no Python runtime dependency** (native Go + CGO binary plus bundled dylibs and Metal shader resources):
+
+```zsh
+# 1. Build evrd with native .evrbin + GGUF (libllama Metal) support
+cd /Users/tk/projects/evr-universe
+CGO_ENABLED=1 go build -tags evr -o server/evrd ./server
+
+# 2. Package EVR.app (defaults to dist/EVR.app)
+./scripts/package_evr_app.sh
+```
+
+### Required Native Libraries Bundled in `Contents/Frameworks/`
+- `libevr.dylib` (from `evr/libevr.dylib`)
+- `libllama.1.dylib` (from Homebrew `llama.cpp`)
+- `libggml.1.dylib` and `libggml-base.1.dylib` (from Homebrew `ggml`)
+- `libomp.dylib` (transitive OpenMP runtime required by `libggml-base.1.dylib`)
+- `Contents/Resources/shaders.metallib` (EVR Metal shader library)
+
+The packaging script copies these libraries without modifying your Homebrew installation, rewrites install names to `@executable_path/../Frameworks/` and `@rpath`, strips `/opt/homebrew` rpaths, and fails if any `/opt/homebrew` reference remains.
+
+### Inspecting Linkage & Running the Bundle
+```zsh
+# Verify zero /opt/homebrew runtime links
+otool -L dist/EVR.app/Contents/MacOS/evrd
+otool -L dist/EVR.app/Contents/Frameworks/*.dylib
+
+# Run evrd directly from the bundle
+./dist/EVR.app/Contents/MacOS/evrd --model-root /path/to/models --native-gguf
+```
+
+### Known Signing & Notarization Work Still Required
+- `EVR.app` is currently **ad-hoc signed for local development only** — it is **not** Developer ID signed, hardened-runtime verified, or Apple-notarized, and is **not yet production-distributable** to end users.
+- Production distribution still requires signing every inner `.dylib` and outer `.app` bundle with a `Developer ID Application` certificate (`codesign --options runtime --timestamp`), submitting to `xcrun notarytool`, and stapling with `xcrun stapler`.
+
+---
+
 ## Architecture & Specifications
 
 - **[docs/UAI_SPEC.md](docs/UAI_SPEC.md)** — Canonical UAI-1 specification (soundness standard, L0–L6 layer map, four evidence contracts, `VerifiedOutcome`, and acceptance tests).

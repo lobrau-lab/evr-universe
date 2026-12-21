@@ -2,7 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -17,7 +19,15 @@ import (
 
 func main() {
 	addr := flag.String("addr", envOr("EVR_ADDR", "127.0.0.1:8080"), "loopback listen address")
+	modelRoot := flag.String("model-root", envOr("EVR_MODEL_ROOT", ""), "directory to scan for native binary models (.evrbin, and .gguf when --native-gguf is set)")
+	nativeGGUF := flag.Bool("native-gguf", os.Getenv("EVR_NATIVE_GGUF") == "1", "enable native in-process libllama GGUF model discovery and inference")
+	selfCheck := flag.Bool("self-check", false, "verify bundled ggml plugins, safe MLX runtime probe, and optional native GGUF inference then exit")
+	selfCheckInfer := flag.Bool("self-check-infer", false, "during --self-check, also run one short native GGUF prompt if a compatible GGUF model is discovered")
 	flag.Parse()
+	if *selfCheck {
+		runSelfCheck(*modelRoot, *nativeGGUF, *selfCheckInfer)
+		return
+	}
 	token, err := loadAuthToken()
 	if err != nil {
 		log.Fatal(err)
@@ -50,6 +60,30 @@ func main() {
 	if heavyMB := os.Getenv("EVR_HEAVY_MODEL_MB"); heavyMB != "" {
 		if mb, err := strconv.Atoi(heavyMB); err == nil && mb > 0 {
 			registry.SetHeavyThresholdMB(mb)
+		}
+	}
+	if strings.TrimSpace(*modelRoot) != "" {
+		registered, warnings, err := RegisterNativeEVRModels(*modelRoot, registry)
+		if err != nil {
+			log.Printf("native model scan warning (%s): %v", *modelRoot, err)
+		}
+		for _, w := range warnings {
+			log.Printf("native model scan skipped %s: %s", w.Path, w.Reason)
+		}
+		log.Printf("native model scan complete (%s): %d registered, %d skipped", *modelRoot, len(registered), len(warnings))
+		if *nativeGGUF {
+			ggmlDir, ggmlBackends := InitNativeGGMLBackend()
+			if ggmlDir != "" {
+				log.Printf("native GGUF ggml plugins loaded from %s: %v", ggmlDir, ggmlBackends)
+			}
+			ggufRegistered, ggufWarnings, ggufErr := RegisterNativeGGUFModels(*modelRoot, registry)
+			if ggufErr != nil {
+				log.Printf("native GGUF scan warning (%s): %v", *modelRoot, ggufErr)
+			}
+			for _, w := range ggufWarnings {
+				log.Printf("native GGUF scan skipped %s: %s", w.Path, w.Reason)
+			}
+			log.Printf("native GGUF scan complete (%s): %d registered, %d skipped", *modelRoot, len(ggufRegistered), len(ggufWarnings))
 		}
 	}
 	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
@@ -151,4 +185,126 @@ func envOr(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+func runSelfCheck(modelRoot string, nativeGGUF bool, runInfer bool) {
+	type selfCheckReport struct {
+		GGMLBackendDir   string         `json:"ggml_backend_dir"`
+		GGMLBackends     []string       `json:"ggml_backends"`
+		MLXProbe         MLXProbeResult `json:"mlx_probe"`
+		EVRModels        []string       `json:"evr_models,omitempty"`
+		EVRInferModel    string         `json:"evr_infer_model,omitempty"`
+		EVRInferOK       bool           `json:"evr_infer_ok"`
+		EVRInferPreview  string         `json:"evr_infer_preview,omitempty"`
+		EVRInferError    string         `json:"evr_infer_error,omitempty"`
+		GGUFModels       []string       `json:"gguf_models,omitempty"`
+		GGUFInferModel   string         `json:"gguf_infer_model,omitempty"`
+		GGUFInferOK      bool           `json:"gguf_infer_ok"`
+		GGUFInferPreview string         `json:"gguf_infer_preview,omitempty"`
+		GGUFInferError   string         `json:"gguf_infer_error,omitempty"`
+	}
+
+	ggmlDir, ggmlBackends := InitNativeGGMLBackend()
+	mlxProbe := ProbeMLXRuntime()
+
+	report := selfCheckReport{
+		GGMLBackendDir: ggmlDir,
+		GGMLBackends:   ggmlBackends,
+		MLXProbe:       mlxProbe,
+	}
+
+	registry := NewProviderRegistry("", nil)
+	if strings.TrimSpace(modelRoot) != "" {
+		evrReg, _, _ := RegisterNativeEVRModels(modelRoot, registry)
+		for _, a := range evrReg {
+			report.EVRModels = append(report.EVRModels, a.ID)
+		}
+		if len(evrReg) > 0 {
+			evrArt := evrReg[0]
+			report.EVRInferModel = evrArt.ID
+			backend, err := NewEVRBackend(evrArt.Path)
+			if err != nil {
+				report.EVRInferError = err.Error()
+			} else {
+				ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+				var content string
+				var inferErr error
+				if sb, ok := backend.(SamplingBackend); ok {
+					res, err := sb.GenerateWithOptions(ctx, []Message{
+						{Role: "user", Content: "Write a Python add function."},
+					}, GenerateOptions{MaxTokens: 8, Temperature: 0})
+					content, inferErr = res.Content, err
+				} else {
+					content, inferErr = backend.Generate(ctx, []Message{
+						{Role: "user", Content: "Write a Python add function."},
+					})
+				}
+				cancel()
+				if inferErr != nil {
+					report.EVRInferError = inferErr.Error()
+				} else {
+					report.EVRInferOK = strings.TrimSpace(content) != ""
+					report.EVRInferPreview = strings.TrimSpace(content)
+				}
+				if u, ok := backend.(interface{ Unload() error }); ok {
+					_ = u.Unload()
+				}
+			}
+		}
+		if nativeGGUF {
+			ggufReg, _, _ := RegisterNativeGGUFModels(modelRoot, registry)
+			for _, a := range ggufReg {
+				report.GGUFModels = append(report.GGUFModels, a.ID)
+			}
+			if runInfer && len(ggufReg) > 0 {
+				var chosen *GGUFArtifact
+				for i := range ggufReg {
+					if !ggufReg[i].Compatibility.Compatible {
+						continue
+					}
+					if chosen == nil || ggufReg[i].FileBytes < chosen.FileBytes {
+						chosen = &ggufReg[i]
+					}
+				}
+				if chosen != nil {
+					report.GGUFInferModel = chosen.ID
+					backend, err := NewGGUFBackend(chosen.Path, *chosen)
+					if err != nil {
+						report.GGUFInferError = err.Error()
+					} else {
+						ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+						var content string
+						var inferErr error
+						if sb, ok := backend.(SamplingBackend); ok {
+							res, err := sb.GenerateWithOptions(ctx, []Message{
+								{Role: "user", Content: "Reply with the single word OK."},
+							}, GenerateOptions{MaxTokens: 8, Temperature: 0})
+							content, inferErr = res.Content, err
+						} else {
+							content, inferErr = backend.Generate(ctx, []Message{
+								{Role: "user", Content: "Reply with the single word OK."},
+							})
+						}
+						cancel()
+						if inferErr != nil {
+							report.GGUFInferError = inferErr.Error()
+						} else {
+							report.GGUFInferOK = strings.TrimSpace(content) != ""
+							report.GGUFInferPreview = strings.TrimSpace(content)
+						}
+						if u, ok := backend.(interface{ Unload() error }); ok {
+							_ = u.Unload()
+						}
+					}
+				}
+			}
+		}
+	}
+
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	if err := enc.Encode(report); err != nil {
+		fmt.Fprintf(os.Stderr, "self-check encode error: %v\n", err)
+		os.Exit(1)
+	}
 }

@@ -554,9 +554,16 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 
 			sentRole := false
 			streamRes, streamErr := sb.GenerateChatStream(callCtx, applyInputPolicy(enriched), opts, effectiveTools, func(ch StreamChunk) error {
+				if ch.Done && ch.DeltaContent == "" && !hasToolCalls(ch.ToolCalls) {
+					return nil
+				}
 				delta := map[string]any{}
 				if !sentRole {
-					delta["role"] = "assistant"
+					role := ch.Role
+					if role == "" {
+						role = "assistant"
+					}
+					delta["role"] = role
 					sentRole = true
 				}
 				if ch.DeltaContent != "" {
@@ -615,8 +622,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	if err == nil && (result.Content != "" || len(result.ToolCalls) > 0) {
 		r.registry.RecordSuccess(modelID)
 	} else if req.Context().Err() == nil {
-		r.registry.RecordFailure(modelID)
-		if os.Getenv("EVR_AUTO_FALLBACK") != "0" {
+		if !IsNonFallbackError(err) {
+			r.registry.RecordFailure(modelID)
+		}
+		if os.Getenv("EVR_AUTO_FALLBACK") != "0" && !IsNonFallbackError(err) {
 			for _, fallbackID := range r.registry.FallbackCandidates(modelID, len(effectiveTools) > 0) {
 				fbBackend, ok := r.registry.Get(fallbackID)
 				if !ok {

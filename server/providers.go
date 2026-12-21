@@ -25,9 +25,11 @@ import (
 const maxProviderResponseBytes = 8 << 20
 
 type ModelInfo struct {
-	ID       string `json:"id"`
-	Provider string `json:"owned_by"`
-	Object   string `json:"object"`
+	ID            string               `json:"id"`
+	Provider      string               `json:"owned_by"`
+	Object        string               `json:"object"`
+	Capabilities  *BackendCapabilities `json:"capabilities,omitempty"`
+	Compatibility *ModelCompatibility  `json:"compatibility,omitempty"`
 }
 
 type ProviderSpec struct {
@@ -43,6 +45,8 @@ type ProviderSpec struct {
 	Command        string            `json:"command"`
 	Args           []string          `json:"args"`
 	TimeoutSeconds int               `json:"timeout_seconds"`
+	// ModelPath points to a local weight file for native backends (e.g. kind="gguf-native").
+	ModelPath string `json:"model_path,omitempty"`
 	// Persistent keeps one adapter worker process alive per model (model
 	// loaded once, JSON-lines protocol) instead of cold-starting per request.
 	Persistent bool `json:"persistent,omitempty"`
@@ -186,7 +190,18 @@ func (r *ProviderRegistry) Models() []ModelInfo {
 	defer r.mu.RUnlock()
 	models := make([]ModelInfo, 0, len(r.models))
 	for id, provider := range r.owners {
-		models = append(models, ModelInfo{ID: id, Provider: provider, Object: "model"})
+		info := ModelInfo{ID: id, Provider: provider, Object: "model"}
+		if b := r.models[id]; b != nil {
+			if cp, ok := b.(CapabilityProvider); ok {
+				caps := cp.Capabilities()
+				info.Capabilities = &caps
+			}
+			if cmp, ok := b.(CompatibilityProvider); ok {
+				compat := cmp.Compatibility()
+				info.Compatibility = &compat
+			}
+		}
+		models = append(models, info)
 	}
 	sort.Slice(models, func(i, j int) bool {
 		return strings.ToLower(models[i].ID) < strings.ToLower(models[j].ID)
@@ -218,6 +233,9 @@ func (r *ProviderRegistry) ModelMemoryMB(id string) int {
 	}
 	if cb, ok := backend.(*CommandBackend); ok {
 		return cb.memoryMB
+	}
+	if mb, ok := backend.(interface{ MemoryMB() int }); ok {
+		return mb.MemoryMB()
 	}
 	return 0
 }
@@ -464,6 +482,74 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 	}
 }
 
+// AdmitResident enforces strict UMA budget admission before loading a native
+// model: it checks currentUsedMB + memoryMB <= budgetMB, evicting idle LRU
+// residents first if needed, and rejects the load with a NonFallbackError when
+// the model still cannot fit within the configured residency budget.
+func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bool) error {
+	type candidate struct {
+		id       string
+		memoryMB int
+		lastUsed time.Time
+		stop     func() bool
+	}
+	r.residencyMu.Lock()
+	if r.residents == nil {
+		r.residents = make(map[string]*residentWorker)
+	}
+	if existing, ok := r.residents[id]; ok {
+		existing.lastUsed = time.Now()
+		r.residencyMu.Unlock()
+		return nil
+	}
+	budget := r.residencyBudgetMB
+	if budget > 0 && memoryMB > budget {
+		r.residencyMu.Unlock()
+		return NewNonFallbackError(fmt.Errorf("UMA admission denied for %s: estimated %d MB exceeds residency budget %d MB", id, memoryMB, budget))
+	}
+	used := 0
+	var candidates []candidate
+	for residentID, w := range r.residents {
+		used += w.memoryMB
+		if residentID != id {
+			candidates = append(candidates, candidate{residentID, w.memoryMB, w.lastUsed, w.stop})
+		}
+	}
+	r.residencyMu.Unlock()
+
+	if budget > 0 && used+memoryMB > budget {
+		sort.Slice(candidates, func(i, j int) bool { return candidates[i].lastUsed.Before(candidates[j].lastUsed) })
+		for _, c := range candidates {
+			if used+memoryMB <= budget {
+				break
+			}
+			if c.stop != nil && c.stop() {
+				used -= c.memoryMB
+				r.residencyMu.Lock()
+				r.evictions++
+				delete(r.residents, c.id)
+				r.residencyMu.Unlock()
+			}
+		}
+	}
+
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	if existing, ok := r.residents[id]; ok {
+		existing.lastUsed = time.Now()
+		return nil
+	}
+	currentUsed := 0
+	for _, w := range r.residents {
+		currentUsed += w.memoryMB
+	}
+	if budget > 0 && currentUsed+memoryMB > budget {
+		return NewNonFallbackError(fmt.Errorf("UMA admission denied for %s: current %d MB + requested %d MB exceeds residency budget %d MB", id, currentUsed, memoryMB, budget))
+	}
+	r.residents[id] = &residentWorker{memoryMB: memoryMB, lastUsed: time.Now(), stop: stop}
+	return nil
+}
+
 func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 	if path == "" {
 		return nil
@@ -477,6 +563,9 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 		return fmt.Errorf("parse provider config: %w", err)
 	}
 	for _, spec := range config.Providers {
+		if _, exists := registry.Get(spec.ID); exists {
+			continue
+		}
 		backend, err := NewProviderBackend(spec)
 		if err != nil {
 			return fmt.Errorf("provider %q: %w", spec.ID, err)
@@ -484,7 +573,16 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 		if cb, ok := backend.(*CommandBackend); ok {
 			cb.registry = registry
 		}
-		if err := registry.Register(spec.ID, spec.ID, backend); err != nil {
+		if binder, ok := backend.(interface {
+			BindRegistry(r *ProviderRegistry, id string, memoryMB int)
+		}); ok {
+			binder.BindRegistry(registry, spec.ID, spec.MemoryMB)
+		}
+		owner := spec.ID
+		if strings.EqualFold(strings.TrimSpace(spec.Kind), "gguf-native") {
+			owner = "gguf-native"
+		}
+		if err := registry.Register(spec.ID, owner, backend); err != nil {
 			return err
 		}
 	}
@@ -501,6 +599,16 @@ func NewProviderBackend(spec ProviderSpec) (BackendEngine, error) {
 		return NewOpenAIHTTPBackend(spec)
 	case "command", "process":
 		return NewCommandBackend(spec)
+	case "gguf-native":
+		modelPath := strings.TrimSpace(spec.ModelPath)
+		if modelPath == "" {
+			return nil, errors.New("gguf-native provider requires model_path")
+		}
+		art, err := ValidateGGUF(modelPath)
+		if err != nil {
+			return nil, fmt.Errorf("validate gguf-native %s: %w", modelPath, err)
+		}
+		return NewGGUFBackend(modelPath, art)
 	default:
 		return nil, fmt.Errorf("unsupported provider kind %q", spec.Kind)
 	}

@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unsafe"
 )
 
@@ -38,6 +39,61 @@ type EVRBackend struct {
 	handle    *C.EVRHandle
 	tokenizer *EVRTokenizer
 	mu        sync.Mutex
+
+	registry *ProviderRegistry
+	specID   string
+	memoryMB int
+}
+
+// BindRegistry connects this native backend to the residency manager so it
+// participates in UMA budget accounting and idle LRU eviction.
+func (b *EVRBackend) BindRegistry(r *ProviderRegistry, id string, memoryMB int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.registry = r
+	b.specID = id
+	b.memoryMB = memoryMB
+}
+
+// MemoryMB reports the estimated UMA footprint for this native backend.
+func (b *EVRBackend) MemoryMB() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.memoryMB
+}
+
+// IsLoaded reports whether the native C/Metal handle is currently resident.
+func (b *EVRBackend) IsLoaded() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.handle != nil
+}
+
+// Unload frees the native C/Metal handle and releases its residency slot.
+// The next inference call will transparently reload the model from disk.
+func (b *EVRBackend) Unload() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.handle != nil {
+		C.evr_free(b.handle)
+		b.handle = nil
+	}
+	if b.registry != nil && b.specID != "" {
+		b.registry.releaseResident(b.specID)
+	}
+	return nil
+}
+
+func (b *EVRBackend) stopIfIdle() bool {
+	if !b.mu.TryLock() {
+		return false
+	}
+	defer b.mu.Unlock()
+	if b.handle != nil {
+		C.evr_free(b.handle)
+		b.handle = nil
+	}
+	return true
 }
 
 func defaultMaxOutputTokens() int {
@@ -75,13 +131,22 @@ func NewEVRBackend(modelPath string) (BackendEngine, error) {
 
 func (b *EVRBackend) ensureLoadedLocked() error {
 	if b.handle != nil {
+		if b.registry != nil && b.specID != "" {
+			b.registry.touchResident(b.specID)
+		}
 		return nil
+	}
+	if b.registry != nil && b.specID != "" {
+		b.registry.reserveResident(b.specID, b.memoryMB, b.stopIfIdle)
 	}
 	path := C.CString(b.modelPath)
 	defer C.free(unsafe.Pointer(path))
 	errorBuffer := make([]byte, 512)
 	handle := C.evr_init(path, (*C.char)(unsafe.Pointer(&errorBuffer[0])), C.size_t(len(errorBuffer)))
 	if handle == nil {
+		if b.registry != nil && b.specID != "" {
+			b.registry.releaseResident(b.specID)
+		}
 		message := strings.TrimRight(string(errorBuffer), "\x00")
 		if message == "" {
 			message = "native model initialization failed"
@@ -90,6 +155,9 @@ func (b *EVRBackend) ensureLoadedLocked() error {
 	}
 	if int(C.evr_vocab_size(handle)) != len(b.tokenizer.tokens) {
 		C.evr_free(handle)
+		if b.registry != nil && b.specID != "" {
+			b.registry.releaseResident(b.specID)
+		}
 		return errors.New("native model and tokenizer vocabulary sizes differ")
 	}
 	b.handle = handle
@@ -224,9 +292,39 @@ func extractNativeToolCalls(text string) json.RawMessage {
 	return raw
 }
 
-func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (result ChatResult, err error) {
+func (b *EVRBackend) GenerateChatStream(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage, onChunk func(StreamChunk) error) (ChatResult, error) {
+	result, err := b.generateStreamLocked(ctx, messages, opts, len(tools) == 0, onChunk)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	if len(tools) > 0 && result.Content != "" {
+		if tc := extractNativeToolCalls(result.Content); len(tc) > 0 {
+			result.ToolCalls = tc
+			result.Content = ""
+			if onChunk != nil {
+				if err := onChunk(StreamChunk{ToolCalls: indexToolCallsForStream(tc)}); err != nil {
+					return result, err
+				}
+			}
+			return result, nil
+		}
+		if onChunk != nil {
+			if err := onChunk(StreamChunk{DeltaContent: result.Content}); err != nil {
+				return result, err
+			}
+		}
+	}
+	return result, nil
+}
+
+func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message, opts GenerateOptions) (ChatResult, error) {
+	return b.generateStreamLocked(ctx, messages, opts, false, nil)
+}
+
+func (b *EVRBackend) generateStreamLocked(ctx context.Context, messages []Message, opts GenerateOptions, streamTokens bool, onChunk func(StreamChunk) error) (result ChatResult, err error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	startedAt := time.Now()
 	if err := b.ensureLoadedLocked(); err != nil {
 		return ChatResult{}, err
 	}
@@ -280,6 +378,12 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 	stops := b.stopTokens()
 	output := make([]uint32, 0, maxTokens)
 	completed := false
+	var (
+		ttftMS     float64
+		firstAt    time.Time
+		lastAt     time.Time
+		emittedLen int
+	)
 	for range maxTokens {
 		if err := ctx.Err(); err != nil {
 			return ChatResult{}, err
@@ -294,8 +398,23 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 			completed = true
 			break
 		}
+		now := time.Now()
+		if firstAt.IsZero() {
+			firstAt = now
+			ttftMS = float64(now.Sub(startedAt).Microseconds()) / 1000.0
+		}
+		lastAt = now
 		seen[next] = true
 		output = append(output, next)
+		if streamTokens && onChunk != nil {
+			if decodedSoFar, decErr := b.tokenizer.Decode(output); decErr == nil && len(decodedSoFar) > emittedLen {
+				delta := decodedSoFar[emittedLen:]
+				emittedLen = len(decodedSoFar)
+				if err := onChunk(StreamChunk{DeltaContent: delta}); err != nil {
+					return ChatResult{}, err
+				}
+			}
+		}
 		logits, err = b.step(next)
 		if err != nil {
 			return ChatResult{}, err
@@ -306,10 +425,16 @@ func (b *EVRBackend) GenerateWithOptions(ctx context.Context, messages []Message
 	if err != nil {
 		return ChatResult{}, err
 	}
+	var itlMS float64
+	if len(output) > 1 && !firstAt.IsZero() && lastAt.After(firstAt) {
+		itlMS = float64(lastAt.Sub(firstAt).Microseconds()) / 1000.0 / float64(len(output)-1)
+	}
 	return ChatResult{
 		Content:          decoded,
 		PromptTokens:     len(tokens),
 		CompletionTokens: len(output),
+		TTFTMS:           ttftMS,
+		ITLMS:            itlMS,
 		Truncated:        !completed,
 		PromptClipped:    promptClipped,
 	}, nil
