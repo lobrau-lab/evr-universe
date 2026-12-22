@@ -376,7 +376,12 @@ static evr_q2_model * evr_q2_model_load(
 
 	mlx_map_string_to_array weights = api->map_arr_new();
 	mlx_map_string_to_string meta = api->map_str_new();
-	if (api->load_safetensors(&weights, &meta, weights_path, m->stream) != 0 || err_ctx.has_error) {
+	// MLX file Load ops only execute on the CPU stream (zero-copy into Apple Silicon UMA),
+	// while all transformer forward ops execute on m->stream (Metal GPU when available).
+	mlx_stream load_stream = api->default_cpu_stream_new();
+	int load_rc = api->load_safetensors(&weights, &meta, weights_path, load_stream);
+	api->stream_free(load_stream);
+	if (load_rc != 0 || err_ctx.has_error) {
 		snprintf(err_buf, err_len, "mlx_load_safetensors failed: %s", err_ctx.msg);
 		api->map_arr_free(weights);
 		api->map_str_free(meta);
@@ -777,6 +782,25 @@ static int evr_q2_run_embedding(
 	return 0;
 }
 
+static void evr_q2_ensure_thread_stream(evr_q2_model * m) {
+	evr_q2_api * api = &m->api;
+	if (m->stream.ctx) {
+		api->stream_free(m->stream);
+		m->stream.ctx = NULL;
+	}
+	if (m->using_gpu) {
+		mlx_device gpu_dev = api->device_new_type(MLX_GPU, 0);
+		api->set_default_device(gpu_dev);
+		api->device_free(gpu_dev);
+		m->stream = api->default_gpu_stream_new();
+	} else {
+		mlx_device cpu_dev = api->device_new_type(MLX_CPU, 0);
+		api->set_default_device(cpu_dev);
+		api->device_free(cpu_dev);
+		m->stream = api->default_cpu_stream_new();
+	}
+}
+
 static int evr_q2_run_one_layer(
 	evr_q2_model * m,
 	const int32_t * token_ids,
@@ -794,6 +818,7 @@ static int evr_q2_run_one_layer(
 	evr_q2_err_ctx * prev_tls = g_evr_q2_tls_err;
 	g_evr_q2_tls_err = &err_ctx;
 	api->set_error_handler(evr_q2_error_callback, &err_ctx, NULL);
+	evr_q2_ensure_thread_stream(m);
 
 	mlx_array emb = api->array_new();
 	mlx_array h1 = api->array_new();
@@ -835,6 +860,7 @@ static int evr_q2_run_full(
 	evr_q2_err_ctx * prev_tls = g_evr_q2_tls_err;
 	g_evr_q2_tls_err = &err_ctx;
 	api->set_error_handler(evr_q2_error_callback, &err_ctx, NULL);
+	evr_q2_ensure_thread_stream(m);
 
 	mlx_array h = api->array_new();
 	int rc = evr_q2_embed(m, token_ids, seq_len, &h);
