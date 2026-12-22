@@ -19,8 +19,9 @@ import (
 
 func main() {
 	addr := flag.String("addr", envOr("EVR_ADDR", "127.0.0.1:8080"), "loopback listen address")
-	modelRoot := flag.String("model-root", envOr("EVR_MODEL_ROOT", ""), "directory to scan for native binary models (.evrbin, and .gguf when --native-gguf is set)")
+	modelRoot := flag.String("model-root", envOr("EVR_MODEL_ROOT", ""), "directory to scan for native binary models (.evrbin, .gguf with --native-gguf, verified Qwen2 MLX with --native-mlx)")
 	nativeGGUF := flag.Bool("native-gguf", os.Getenv("EVR_NATIVE_GGUF") == "1", "enable native in-process libllama GGUF model discovery and inference")
+	nativeMLX := flag.Bool("native-mlx", os.Getenv("EVR_NATIVE_MLX") == "1", "enable opt-in native mlx-c inference for verified Qwen2ForCausalLM models")
 	selfCheck := flag.Bool("self-check", false, "verify bundled ggml plugins, safe MLX runtime probe, and optional native GGUF inference then exit")
 	selfCheckInfer := flag.Bool("self-check-infer", false, "during --self-check, also run one short native GGUF prompt if a compatible GGUF model is discovered")
 	flag.Parse()
@@ -84,6 +85,16 @@ func main() {
 				log.Printf("native GGUF scan skipped %s: %s", w.Path, w.Reason)
 			}
 			log.Printf("native GGUF scan complete (%s): %d registered, %d skipped", *modelRoot, len(ggufRegistered), len(ggufWarnings))
+		}
+		if *nativeMLX {
+			mlxRegistered, mlxWarnings, mlxErr := RegisterNativeMLXModels(*modelRoot, "", registry)
+			if mlxErr != nil {
+				log.Printf("native MLX scan warning (%s): %v", *modelRoot, mlxErr)
+			}
+			for _, w := range mlxWarnings {
+				log.Printf("native MLX scan skipped %s: %s", w.Path, w.Reason)
+			}
+			log.Printf("native MLX scan complete (%s): %d registered, %d skipped", *modelRoot, len(mlxRegistered), len(mlxWarnings))
 		}
 	}
 	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
