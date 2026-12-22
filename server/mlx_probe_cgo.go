@@ -259,6 +259,7 @@ import "C"
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"unsafe"
@@ -268,16 +269,29 @@ const defaultMLXCPath = "/opt/homebrew/lib/libmlxc.dylib"
 
 var mlxProbeMu sync.Mutex
 
+// resolveMLXCPath resolves libmlxc.dylib in strict order:
+//  1. Explicit EVR_MLXC_LIB_PATH override
+//  2. Bundled EVR.app/Contents/Frameworks/libmlxc.dylib relative to os.Executable()
+//  3. Development fallback /opt/homebrew/lib/libmlxc.dylib
+func resolveMLXCPath() string {
+	if explicit := strings.TrimSpace(os.Getenv("EVR_MLXC_LIB_PATH")); explicit != "" {
+		return explicit
+	}
+	if exe, err := os.Executable(); err == nil {
+		bundled := filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "Frameworks", "libmlxc.dylib"))
+		if st, stErr := os.Stat(bundled); stErr == nil && !st.IsDir() {
+			return bundled
+		}
+	}
+	return defaultMLXCPath
+}
+
 // ProbeMLXRuntime probes libmlxc.dylib via dlopen/dlsym for library presence,
 // symbol availability, version, Metal readiness, and a minimal mlx_add op.
 // It installs a custom MLX error handler before any Metal-dependent call so
 // unavailable Metal or MLX runtime errors never abort evrd.
 func ProbeMLXRuntime() MLXProbeResult {
-	libPath := strings.TrimSpace(os.Getenv("EVR_MLXC_LIB_PATH"))
-	if libPath == "" {
-		libPath = defaultMLXCPath
-	}
-	return probeMLXRuntimeWithOptions(libPath, "", false)
+	return probeMLXRuntimeWithOptions(resolveMLXCPath(), "", false)
 }
 
 func probeMLXRuntimeWithOptions(libPath string, injectError string, forceNoMetal bool) MLXProbeResult {

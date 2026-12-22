@@ -352,11 +352,16 @@ func RegisterNativeMLXModels(root string, vectorsPath string, registry *Provider
 		return nil, warnings, err
 	}
 	if vectorsPath == "" {
-		// Default golden vectors location relative to server/ or repo root.
-		for _, p := range []string{
+		// Check bundled EVR.app/Contents/Resources/ first, then repo-relative paths.
+		var searchPaths []string
+		if exe, exeErr := os.Executable(); exeErr == nil {
+			searchPaths = append(searchPaths, filepath.Clean(filepath.Join(filepath.Dir(exe), "..", "Resources", "qwen2_tokenizer_golden_v1.json")))
+		}
+		searchPaths = append(searchPaths,
 			filepath.Join("testdata", "qwen2_tokenizer_golden_v1.json"),
 			filepath.Join("server", "testdata", "qwen2_tokenizer_golden_v1.json"),
-		} {
+		)
+		for _, p := range searchPaths {
 			if _, stErr := os.Stat(p); stErr == nil {
 				vectorsPath = p
 				break

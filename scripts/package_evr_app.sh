@@ -68,6 +68,10 @@ fi
 if [[ -f "${PROVIDERS_EXAMPLE}" ]]; then
   cp -f "${PROVIDERS_EXAMPLE}" "${RES_DIR}/providers.example.json"
 fi
+QWEN2_GOLDEN="${REPO_ROOT}/server/testdata/qwen2_tokenizer_golden_v1.json"
+if [[ -f "${QWEN2_GOLDEN}" ]]; then
+  cp -f "${QWEN2_GOLDEN}" "${RES_DIR}/qwen2_tokenizer_golden_v1.json"
+fi
 
 # Recursively collect all non-system dylib and plugin dependencies (without modifying Homebrew).
 declare -a QUEUE=()
@@ -91,8 +95,14 @@ copy_framework_artifact() {
   fi
 }
 
-# Seed with libevr.dylib and all required dynamically loaded ggml backend plugins.
+# Seed with libevr.dylib, libmlxc.dylib (+ mlx.metallib), and all required dynamically loaded ggml backend plugins.
 copy_framework_artifact "${LIBEVR_SRC}" "libevr.dylib"
+if [[ -f "/opt/homebrew/lib/libmlxc.dylib" ]]; then
+  copy_framework_artifact "/opt/homebrew/lib/libmlxc.dylib" "libmlxc.dylib"
+fi
+if [[ -f "/opt/homebrew/opt/mlx/lib/mlx.metallib" ]]; then
+  cp -L -f "/opt/homebrew/opt/mlx/lib/mlx.metallib" "${FW_DIR}/mlx.metallib"
+fi
 for plugin in "${REQUIRED_GGML_PLUGINS[@]}"; do
   copy_framework_artifact "${GGML_PLUGIN_SRC_DIR}/${plugin}" "${plugin}"
 done
@@ -139,7 +149,7 @@ while (( idx < ${#QUEUE[@]} )); do
 done
 
 # Verify required core libraries and ggml backend plugins are present in Contents/Frameworks/.
-for req in libevr.dylib libllama.1.dylib libggml.1.dylib libggml-base.1.dylib "${REQUIRED_GGML_PLUGINS[@]}"; do
+for req in libevr.dylib libllama.1.dylib libggml.1.dylib libggml-base.1.dylib libmlxc.dylib libmlx.dylib "${REQUIRED_GGML_PLUGINS[@]}"; do
   if [[ ! -f "${FW_DIR}/${req}" ]]; then
     echo "ERROR: expected bundled artifact ${req} missing from ${FW_DIR}" >&2
     exit 1

@@ -26,7 +26,7 @@ func main() {
 	selfCheckInfer := flag.Bool("self-check-infer", false, "during --self-check, also run one short native GGUF prompt if a compatible GGUF model is discovered")
 	flag.Parse()
 	if *selfCheck {
-		runSelfCheck(*modelRoot, *nativeGGUF, *selfCheckInfer)
+		runSelfCheck(*modelRoot, *nativeGGUF, *nativeMLX, *selfCheckInfer)
 		return
 	}
 	token, err := loadAuthToken()
@@ -198,7 +198,7 @@ func envOr(key, fallback string) string {
 	return fallback
 }
 
-func runSelfCheck(modelRoot string, nativeGGUF bool, runInfer bool) {
+func runSelfCheck(modelRoot string, nativeGGUF bool, nativeMLX bool, runInfer bool) {
 	type selfCheckReport struct {
 		GGMLBackendDir   string         `json:"ggml_backend_dir"`
 		GGMLBackends     []string       `json:"ggml_backends"`
@@ -213,6 +213,11 @@ func runSelfCheck(modelRoot string, nativeGGUF bool, runInfer bool) {
 		GGUFInferOK      bool           `json:"gguf_infer_ok"`
 		GGUFInferPreview string         `json:"gguf_infer_preview,omitempty"`
 		GGUFInferError   string         `json:"gguf_infer_error,omitempty"`
+		MLXModels        []string       `json:"mlx_models,omitempty"`
+		MLXInferModel    string         `json:"mlx_infer_model,omitempty"`
+		MLXInferOK       bool           `json:"mlx_infer_ok"`
+		MLXInferPreview  string         `json:"mlx_infer_preview,omitempty"`
+		MLXInferError    string         `json:"mlx_infer_error,omitempty"`
 	}
 
 	ggmlDir, ggmlBackends := InitNativeGGMLBackend()
@@ -308,6 +313,43 @@ func runSelfCheck(modelRoot string, nativeGGUF bool, runInfer bool) {
 						}
 					}
 				}
+			}
+		}
+		if nativeMLX {
+			mlxReg, mlxWarns, _ := RegisterNativeMLXModels(modelRoot, "", registry)
+			for _, a := range mlxReg {
+				report.MLXModels = append(report.MLXModels, a.ID)
+			}
+			if runInfer && len(mlxReg) > 0 {
+				chosen := mlxReg[0]
+				report.MLXInferModel = chosen.ID
+				if backend, ok := registry.Get(chosen.ID); ok {
+					ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+					var content string
+					var inferErr error
+					if sb, ok := backend.(SamplingBackend); ok {
+						res, err := sb.GenerateWithOptions(ctx, []Message{
+							{Role: "user", Content: "Reply with one word: hello"},
+						}, GenerateOptions{MaxTokens: 8, Temperature: 0})
+						content, inferErr = res.Content, err
+					} else {
+						content, inferErr = backend.Generate(ctx, []Message{
+							{Role: "user", Content: "Reply with one word: hello"},
+						})
+					}
+					cancel()
+					if inferErr != nil {
+						report.MLXInferError = inferErr.Error()
+					} else {
+						report.MLXInferOK = strings.TrimSpace(content) != ""
+						report.MLXInferPreview = strings.TrimSpace(content)
+					}
+					if u, ok := backend.(interface{ Unload() error }); ok {
+						_ = u.Unload()
+					}
+				}
+			} else if runInfer && len(mlxReg) == 0 && len(mlxWarns) > 0 {
+				report.MLXInferError = mlxWarns[0].Reason
 			}
 		}
 	}

@@ -926,9 +926,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
-	"os"
 	"sort"
-	"strings"
 	"sync"
 	"unsafe"
 )
@@ -956,10 +954,7 @@ func LoadQwen2MLXModel(modelDir string, expectedTokenizerHash string, deviceMode
 		return nil, fmt.Errorf("validate Qwen2 safetensors: %w", err)
 	}
 
-	libPath := strings.TrimSpace(os.Getenv("EVR_MLXC_LIB_PATH"))
-	if libPath == "" {
-		libPath = defaultMLXCPath
-	}
+	libPath := resolveMLXCPath()
 
 	cLib := C.CString(libPath)
 	defer C.free(unsafe.Pointer(cLib))
