@@ -21,9 +21,9 @@ typedef int        (*q2_metal_is_available)(bool*);
 typedef mlx_device (*q2_device_new_type)(mlx_device_type, int);
 typedef int        (*q2_device_free)(mlx_device);
 typedef int        (*q2_set_default_device)(mlx_device);
-typedef mlx_stream (*q2_default_gpu_stream_new)(void);
-typedef mlx_stream (*q2_default_cpu_stream_new)(void);
+typedef mlx_stream (*q2_stream_new_thread_unsafe)(mlx_device);
 typedef int        (*q2_stream_free)(mlx_stream);
+typedef int        (*q2_synchronize)(mlx_stream);
 typedef mlx_array  (*q2_array_new)(void);
 typedef mlx_array  (*q2_array_new_data)(const void*, const int*, int, mlx_dtype);
 typedef int        (*q2_array_eval)(mlx_array);
@@ -76,10 +76,10 @@ typedef struct {
 	q2_metal_is_available     metal_is_available;
 	q2_device_new_type        device_new_type;
 	q2_device_free            device_free;
-	q2_set_default_device     set_default_device;
-	q2_default_gpu_stream_new default_gpu_stream_new;
-	q2_default_cpu_stream_new default_cpu_stream_new;
-	q2_stream_free            stream_free;
+	q2_set_default_device       set_default_device;
+	q2_stream_new_thread_unsafe stream_new_thread_unsafe;
+	q2_stream_free              stream_free;
+	q2_synchronize              synchronize;
 	q2_array_new              array_new;
 	q2_array_new_data         array_new_data;
 	q2_array_eval             array_eval;
@@ -177,9 +177,9 @@ static int evr_q2_load_api(const char * lib_path, evr_q2_api * api, char * err_b
 	LOAD_SYM(api, device_new_type, "mlx_device_new_type");
 	LOAD_SYM(api, device_free, "mlx_device_free");
 	LOAD_SYM(api, set_default_device, "mlx_set_default_device");
-	LOAD_SYM(api, default_gpu_stream_new, "mlx_default_gpu_stream_new");
-	LOAD_SYM(api, default_cpu_stream_new, "mlx_default_cpu_stream_new");
+	LOAD_SYM(api, stream_new_thread_unsafe, "mlx_stream_new_thread_unsafe");
 	LOAD_SYM(api, stream_free, "mlx_stream_free");
+	LOAD_SYM(api, synchronize, "mlx_synchronize");
 	LOAD_SYM(api, array_new, "mlx_array_new");
 	LOAD_SYM(api, array_new_data, "mlx_array_new_data");
 	LOAD_SYM(api, array_eval, "mlx_array_eval");
@@ -276,7 +276,10 @@ static void evr_q2_model_free(evr_q2_model * m) {
 			evr_q2_free_qlinear(api, &m->layers[i].up_proj);
 			evr_q2_free_qlinear(api, &m->layers[i].down_proj);
 		}
-		if (m->stream.ctx) api->stream_free(m->stream);
+		if (m->stream.ctx) {
+			if (api->synchronize) api->synchronize(m->stream);
+			api->stream_free(m->stream);
+		}
 		if (m->using_gpu && api->clear_cache) api->clear_cache();
 		dlclose(api->handle);
 		api->handle = NULL;
@@ -324,7 +327,10 @@ static evr_q2_model * evr_q2_model_load(
 	} else {
 		bool metal_ok = false;
 		if (api->metal_is_available(&metal_ok) == 0 && !err_ctx.has_error && metal_ok) {
-			mlx_stream test_s = api->default_gpu_stream_new();
+			// Globally registered stream usable across Go OS threads (synchronized by Qwen2MLXModel.mu).
+			mlx_device gpu_dev = api->device_new_type(MLX_GPU, 0);
+			mlx_stream test_s = api->stream_new_thread_unsafe(gpu_dev);
+			api->device_free(gpu_dev);
 			if (!err_ctx.has_error && test_s.ctx) {
 				m->stream = test_s;
 				use_gpu = true;
@@ -348,8 +354,8 @@ static evr_q2_model * evr_q2_model_load(
 	if (!use_gpu) {
 		mlx_device cpu_dev = api->device_new_type(MLX_CPU, 0);
 		api->set_default_device(cpu_dev);
+		m->stream = api->stream_new_thread_unsafe(cpu_dev);
 		api->device_free(cpu_dev);
-		m->stream = api->default_cpu_stream_new();
 		if (err_ctx.has_error || !m->stream.ctx) {
 			snprintf(err_buf, err_len, "failed to create CPU stream: %s", err_ctx.msg);
 			api->set_error_handler(NULL, NULL, NULL);
@@ -378,7 +384,9 @@ static evr_q2_model * evr_q2_model_load(
 	mlx_map_string_to_string meta = api->map_str_new();
 	// MLX file Load ops only execute on the CPU stream (zero-copy into Apple Silicon UMA),
 	// while all transformer forward ops execute on m->stream (Metal GPU when available).
-	mlx_stream load_stream = api->default_cpu_stream_new();
+	mlx_device load_cpu_dev = api->device_new_type(MLX_CPU, 0);
+	mlx_stream load_stream = api->stream_new_thread_unsafe(load_cpu_dev);
+	api->device_free(load_cpu_dev);
 	int load_rc = api->load_safetensors(&weights, &meta, weights_path, load_stream);
 	api->stream_free(load_stream);
 	if (load_rc != 0 || err_ctx.has_error) {
@@ -782,25 +790,6 @@ static int evr_q2_run_embedding(
 	return 0;
 }
 
-static void evr_q2_ensure_thread_stream(evr_q2_model * m) {
-	evr_q2_api * api = &m->api;
-	if (m->stream.ctx) {
-		api->stream_free(m->stream);
-		m->stream.ctx = NULL;
-	}
-	if (m->using_gpu) {
-		mlx_device gpu_dev = api->device_new_type(MLX_GPU, 0);
-		api->set_default_device(gpu_dev);
-		api->device_free(gpu_dev);
-		m->stream = api->default_gpu_stream_new();
-	} else {
-		mlx_device cpu_dev = api->device_new_type(MLX_CPU, 0);
-		api->set_default_device(cpu_dev);
-		api->device_free(cpu_dev);
-		m->stream = api->default_cpu_stream_new();
-	}
-}
-
 static int evr_q2_run_one_layer(
 	evr_q2_model * m,
 	const int32_t * token_ids,
@@ -818,7 +807,6 @@ static int evr_q2_run_one_layer(
 	evr_q2_err_ctx * prev_tls = g_evr_q2_tls_err;
 	g_evr_q2_tls_err = &err_ctx;
 	api->set_error_handler(evr_q2_error_callback, &err_ctx, NULL);
-	evr_q2_ensure_thread_stream(m);
 
 	mlx_array emb = api->array_new();
 	mlx_array h1 = api->array_new();
@@ -860,7 +848,6 @@ static int evr_q2_run_full(
 	evr_q2_err_ctx * prev_tls = g_evr_q2_tls_err;
 	g_evr_q2_tls_err = &err_ctx;
 	api->set_error_handler(evr_q2_error_callback, &err_ctx, NULL);
-	evr_q2_ensure_thread_stream(m);
 
 	mlx_array h = api->array_new();
 	int rc = evr_q2_embed(m, token_ids, seq_len, &h);
