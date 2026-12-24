@@ -80,7 +80,19 @@ def _clean_output(raw_output: str) -> str:
         flags=re.DOTALL,
     )
     cleaned = re.sub(r"\s*\[end of text\]\s*$", "", cleaned)
-    return cleaned.strip()
+    cleaned = re.sub(r"<\|[^>]+\|>", "", cleaned).strip()
+    # GPT-OSS/Harmony may emit a correct Spark decision after a short
+    # explanatory preamble. Extract the first complete decision object so the
+    # agent's closed-schema guard sees the protocol object, not the preamble.
+    marker = cleaned.find('{"action"')
+    if marker >= 0:
+        try:
+            parsed, end = json.JSONDecoder().raw_decode(cleaned[marker:])
+            if isinstance(parsed, dict) and parsed.get("action") in {"call_tool", "ask_user", "final_answer"}:
+                return cleaned[marker:marker + end]
+        except json.JSONDecodeError:
+            pass
+    return cleaned
 
 
 def _llama_bin() -> str:

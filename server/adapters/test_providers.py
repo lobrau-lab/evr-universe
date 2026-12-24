@@ -106,6 +106,21 @@ class GGUFProviderTests(unittest.TestCase):
         self.assertEqual(gguf_provider._clean_output("OK. [end of text]"), "OK.")
         self.assertEqual(gguf_provider._clean_output("<think>hmm</think>Answer<end_of_turn>extra"), "Answer")
 
+    def test_gpt_oss_harmony_preamble_is_reduced_to_spark_decision(self) -> None:
+        raw = (
+            'We need to output JSON. '
+            '{"action":"call_tool","payload":{"name":"write_file",'
+            '"arguments":{"path":"approval_positive.txt",'
+            '"content":"APPROVAL_POSITIVE_TEST"}}}'
+            '<|end|><|start|>assistant<|channel|>final_answer '
+            '<|constrain|>json\n'
+            '{"action":"call_tool","payload":{"name":"write_file",'
+            '"arguments":{"path":"approval_positive.txt",'
+            '"content":"APPROVAL_POSITIVE_TEST"}}}'
+        )
+        cleaned = gguf_provider._clean_output(raw)
+        self.assertEqual(cleaned, '{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"approval_positive.txt","content":"APPROVAL_POSITIVE_TEST"}}}')
+
 
 if __name__ == "__main__":
     unittest.main()
