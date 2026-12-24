@@ -81,17 +81,31 @@ def _clean_output(raw_output: str) -> str:
     )
     cleaned = re.sub(r"\s*\[end of text\]\s*$", "", cleaned)
     cleaned = re.sub(r"<\|[^>]+\|>", "", cleaned).strip()
-    # GPT-OSS/Harmony may emit a correct Spark decision after a short
-    # explanatory preamble. Extract the first complete decision object so the
-    # agent's closed-schema guard sees the protocol object, not the preamble.
-    marker = cleaned.find('{"action"')
-    if marker >= 0:
+    # GPT-OSS/Harmony may emit a draft JSON object inside reasoning/preamble
+    # before outputting the final Spark decision. Scan all `{"action"` markers
+    # and keep the last valid closed-schema decision object.
+    last_valid: Optional[str] = None
+    search_from = 0
+    decoder = json.JSONDecoder()
+    while True:
+        marker = cleaned.find('{"action"', search_from)
+        if marker < 0:
+            break
         try:
-            parsed, end = json.JSONDecoder().raw_decode(cleaned[marker:])
-            if isinstance(parsed, dict) and parsed.get("action") in {"call_tool", "ask_user", "final_answer"}:
-                return cleaned[marker:marker + end]
+            parsed, end = decoder.raw_decode(cleaned[marker:])
+            if isinstance(parsed, dict) and parsed.get("action") in {
+                "call_tool",
+                "ask_user",
+                "final_answer",
+            }:
+                last_valid = cleaned[marker:marker + end]
+                search_from = marker + end
+                continue
         except json.JSONDecodeError:
             pass
+        search_from = marker + len('{"action"')
+    if last_valid is not None:
+        return last_valid
     return cleaned
 
 

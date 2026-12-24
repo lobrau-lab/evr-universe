@@ -121,6 +121,27 @@ class GGUFProviderTests(unittest.TestCase):
         cleaned = gguf_provider._clean_output(raw)
         self.assertEqual(cleaned, '{"action":"call_tool","payload":{"name":"write_file","arguments":{"path":"approval_positive.txt","content":"APPROVAL_POSITIVE_TEST"}}}')
 
+    def test_clean_output_selects_last_valid_decision_after_draft(self) -> None:
+        raw = (
+            'draft {"action":"final_answer","payload":"stale"} '
+            'revision {"action":"call_tool","payload":{"name":"read_file",'
+            '"arguments":{"path":"README.md"}}}'
+        )
+        self.assertEqual(
+            gguf_provider._clean_output(raw),
+            '{"action":"call_tool","payload":{"name":"read_file","arguments":{"path":"README.md"}}}',
+        )
+
+    def test_clean_output_ignores_invalid_last_candidate(self) -> None:
+        raw = (
+            'draft {"action":"ask_user","payload":"keep this"} '
+            'broken {"action":"final_answer","payload":'
+        )
+        self.assertEqual(
+            gguf_provider._clean_output(raw),
+            '{"action":"ask_user","payload":"keep this"}',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
