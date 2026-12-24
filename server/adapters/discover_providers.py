@@ -203,10 +203,14 @@ def collect_ollama_models(models_dir: Path, mode: str) -> List[Dict[str, Any]]:
         rel = manifest_file.relative_to(manifests_dir)
         parts = list(rel.parts)
         name = f"{parts[-2]}-{parts[-1]}" if len(parts) >= 2 else manifest_file.name
+        # Preserve Ollama's canonical model tag (for example gpt-oss:20b) in
+        # the EVR model ID. The on-disk wrapper remains colon-free because it
+        # must be a portable directory name.
+        model_tag = f"{parts[-2]}:{parts[-1]}" if len(parts) >= 2 else manifest_file.name
         dest_dir = models_dir / f"ollama--{name}"
         dest_file = dest_dir / "model.gguf"
         _place_file(blob_path, dest_file, mode)
-        found.append({"id": f"ollama/{name}", "path": dest_file, "format": "gguf"})
+        found.append({"id": f"ollama/{model_tag}", "path": dest_file, "format": "gguf"})
     return found
 
 

@@ -15,6 +15,25 @@ import gguf_provider  # noqa: E402
 
 
 class DiscoverProvidersTests(unittest.TestCase):
+    def test_collect_ollama_preserves_canonical_model_tag(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            manifests = root / ".ollama" / "models" / "manifests" / "registry.ollama.ai" / "library" / "gpt-oss"
+            blobs = root / ".ollama" / "models" / "blobs"
+            manifests.mkdir(parents=True)
+            blobs.mkdir(parents=True)
+            digest = "sha256:" + "a" * 64
+            (blobs / digest.replace(":", "-")).write_bytes(b"GGUF")
+            (manifests / "20b").write_text(
+                '{"layers":[{"mediaType":"application/vnd.ollama.image.model","digest":"%s"}]}' % digest,
+                encoding="utf-8",
+            )
+            models_dir = root / "models"
+            with mock.patch.object(Path, "home", return_value=root):
+                found = discover_providers.collect_ollama_models(models_dir, mode="symlink")
+            self.assertEqual([item["id"] for item in found], ["ollama/gpt-oss:20b"])
+            self.assertTrue((models_dir / "ollama--gpt-oss-20b" / "model.gguf").exists())
+
     def test_prune_broken_links_removes_dangling_and_empty_wrappers(self) -> None:
         with tempfile.TemporaryDirectory() as td:
             models_dir = Path(td)
