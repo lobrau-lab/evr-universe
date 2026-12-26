@@ -103,6 +103,8 @@ type ProviderRegistry struct {
 
 	healthMu sync.Mutex
 	health   map[string]*providerHealth
+
+	leaseConfig MetalLeaseConfig
 }
 
 func NewProviderRegistry(defaultID string, defaultBackend BackendEngine) *ProviderRegistry {
@@ -115,6 +117,7 @@ func NewProviderRegistry(defaultID string, defaultBackend BackendEngine) *Provid
 		heavySlot:         make(chan struct{}, 1),
 		residents:         make(map[string]*residentWorker),
 		health:            make(map[string]*providerHealth),
+		leaseConfig:       DefaultMetalLeaseConfigFromEnv(),
 	}
 	if defaultBackend != nil {
 		r.Register(defaultID, "builtin", defaultBackend)
@@ -240,12 +243,22 @@ func (r *ProviderRegistry) ModelMemoryMB(id string) int {
 	return 0
 }
 
-// AcquireMemoryGuard enforces the 32 GB Unified Memory guardrail: any model at
-// or above heavyThresholdMB acquires the single heavy-execution slot so two
-// heavy models never load or generate concurrently.
+// SetMetalLeaseConfig overrides the cross-process Metal lease configuration.
+func (r *ProviderRegistry) SetMetalLeaseConfig(cfg MetalLeaseConfig) {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	r.leaseConfig = cfg
+}
+
+// AcquireMemoryGuard enforces the 32 GB Unified Memory guardrail:
+//  1. Local heavy-execution slot (prevents two heavy models loading concurrently inside evrd).
+//  2. Cross-process Metal lease (supervisor UDS if present, then metal_compute.lock flock).
+//
+// Releases strictly in reverse order on success, error, panic, or cancellation.
 func (r *ProviderRegistry) AcquireMemoryGuard(ctx context.Context, id string) (func(), error) {
 	r.residencyMu.Lock()
 	threshold := r.heavyThresholdMB
+	leaseCfg := r.leaseConfig
 	if r.heavySlot == nil {
 		r.heavySlot = make(chan struct{}, 1)
 	}
@@ -257,10 +270,21 @@ func (r *ProviderRegistry) AcquireMemoryGuard(ctx context.Context, id string) (f
 	}
 	select {
 	case slot <- struct{}{}:
-		return func() { <-slot }, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+	lease, err := AcquireMetalLease(ctx, leaseCfg, "evrd", id)
+	if err != nil {
+		<-slot
+		return nil, err
+	}
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			lease.Release()
+			<-slot
+		})
+	}, nil
 }
 
 func (r *ProviderRegistry) RecordSuccess(id string) {

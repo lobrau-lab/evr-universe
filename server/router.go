@@ -45,9 +45,11 @@ type Router struct {
 	umecp        *UMECPControlPlane
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
+	inflight     *InflightTracker
 }
 
 type chatRequest struct {
+	RequestID         string          `json:"request_id,omitempty"`
 	Model             string          `json:"model"`
 	Messages          []Message       `json:"messages"`
 	Tools             json.RawMessage `json:"tools,omitempty"`
@@ -94,6 +96,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		umecp:      NewUMECPControlPlaneFromEnv(registry),
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
+		inflight:   NewInflightTracker(),
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -127,6 +130,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("POST /v1/umecp/reconcile", r.authenticate(http.HandlerFunc(r.umecpReconcile)))
 	mux.Handle("POST /v1/umecp/schedule", r.authenticate(http.HandlerFunc(r.umecpSchedule)))
 	mux.Handle("POST /v1/chat/completions", r.authenticate(http.HandlerFunc(r.chatCompletions)))
+	mux.Handle("POST /v1/cancel/{request_id}", r.authenticate(http.HandlerFunc(r.cancelRequest)))
 	mux.Handle("POST /v1/embeddings", r.authenticate(http.HandlerFunc(r.embeddings)))
 	mux.Handle("POST /v1/state/snapshot", r.authenticate(http.HandlerFunc(r.snapshot)))
 	mux.Handle("POST /v1/state/rollback", r.authenticate(http.HandlerFunc(r.rollback)))
@@ -503,7 +507,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	logActivity("[LLM] -> model=%s scope=%s messages=%d tools=%v stream=%v user=%q", modelID, agentScope, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
-	callCtx := withSessionID(req.Context(), agentScope)
+	callCtx, cancelCall := context.WithCancel(withSessionID(req.Context(), agentScope))
+	defer cancelCall()
+	cleanupInflight := r.inflight.Register(cancelCall, input.RequestID, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	defer cleanupInflight()
 
 	// True incremental SSE streaming when client requests stream=true and backend supports StreamingBackend.
 	if input.Stream {
@@ -1155,4 +1162,14 @@ func previewText(s string, maxLen int) string {
 		return s
 	}
 	return s[:maxLen] + "..."
+}
+
+func (r *Router) cancelRequest(w http.ResponseWriter, req *http.Request) {
+	id := strings.TrimSpace(req.PathValue("request_id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "missing request_id", "invalid_request_error")
+		return
+	}
+	cancelled := r.inflight.Cancel(id)
+	writeJSON(w, http.StatusOK, map[string]any{"cancelled": cancelled, "request_id": id})
 }
