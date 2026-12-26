@@ -563,6 +563,9 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 		return fmt.Errorf("parse provider config: %w", err)
 	}
 	for _, spec := range config.Providers {
+		if spec.MemoryMB < 0 {
+			return fmt.Errorf("provider %q: memory_mb must be non-negative (got %d)", spec.ID, spec.MemoryMB)
+		}
 		if _, exists := registry.Get(spec.ID); exists {
 			continue
 		}
@@ -1229,7 +1232,9 @@ func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
 		return err
 	}
 	if b.registry != nil {
-		b.registry.reserveResident(b.specID, b.memoryMB, b.stopWorkerIfIdle)
+		if err := b.registry.AdmitResident(b.specID, b.memoryMB, b.stopWorkerIfIdle); err != nil {
+			return err
+		}
 	}
 	cmd := exec.Command(b.command, b.args...)
 	stdin, err := cmd.StdinPipe()

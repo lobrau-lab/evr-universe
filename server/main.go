@@ -17,6 +17,8 @@ import (
 	"time"
 )
 
+var buildGitSHA = "unknown"
+
 func main() {
 	addr := flag.String("addr", envOr("EVR_ADDR", "127.0.0.1:8080"), "loopback listen address")
 	modelRoot := flag.String("model-root", envOr("EVR_MODEL_ROOT", ""), "directory to scan for native binary models (.evrbin, .gguf with --native-gguf, verified Qwen2 MLX with --native-mlx)")
@@ -54,9 +56,11 @@ func main() {
 		registry = NewProviderRegistry("", nil)
 	}
 	if budgetMB := os.Getenv("EVR_RESIDENCY_BUDGET_MB"); budgetMB != "" {
-		if mb, err := strconv.Atoi(budgetMB); err == nil && mb > 0 {
-			registry.SetResidencyBudgetMB(mb)
+		mb, err := strconv.Atoi(strings.TrimSpace(budgetMB))
+		if err != nil || mb <= 0 {
+			log.Fatalf("invalid EVR_RESIDENCY_BUDGET_MB %q: must be a positive integer", budgetMB)
 		}
+		registry.SetResidencyBudgetMB(mb)
 	}
 	if heavyMB := os.Getenv("EVR_HEAVY_MODEL_MB"); heavyMB != "" {
 		if mb, err := strconv.Atoi(heavyMB); err == nil && mb > 0 {

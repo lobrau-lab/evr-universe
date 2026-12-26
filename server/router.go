@@ -102,7 +102,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "evrd"})
+		writeJSON(w, http.StatusOK, map[string]any{"status": "ok", "service": "evrd", "git_sha": buildGitSHA})
 	})
 	mux.Handle("GET /v1/models", r.authenticateOllama(http.HandlerFunc(r.models)))
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))

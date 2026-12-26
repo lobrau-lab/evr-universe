@@ -166,3 +166,42 @@ func TestResidencyEvictsIdleWorker(t *testing.T) {
 	}
 	_ = b
 }
+
+func TestLoadProviderConfigRejectsNegativeMemory(t *testing.T) {
+	cfgPath := filepath.Join(t.TempDir(), "providers.json")
+	raw := `{"providers":[{"id":"bad","kind":"command","command":"/bin/echo","memory_mb":-10}]}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewProviderRegistry("evr-local", EchoEngine{})
+	if err := LoadProviderConfig(cfgPath, registry); err == nil {
+		t.Fatal("expected negative memory_mb to fail validation")
+	}
+}
+
+func TestCommandBackendDeniesOversizedModelAdmission(t *testing.T) {
+	python, script := writeFakeWorker(t)
+	registry := NewProviderRegistry("evr-local", EchoEngine{})
+	registry.SetResidencyBudgetMB(100)
+	oversized, err := NewCommandBackend(ProviderSpec{
+		ID: "too-big", Kind: "command", Command: python,
+		Args: []string{script}, Persistent: true, MemoryMB: 200,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	oversized.registry = registry
+	if err := registry.Register("too-big", "test", oversized); err != nil {
+		t.Fatal(err)
+	}
+	_, err = oversized.Generate(context.Background(), []Message{{Role: "user", Content: "hi"}})
+	if err == nil {
+		t.Fatal("expected oversized model admission to be denied")
+	}
+	if !IsNonFallbackError(err) {
+		t.Fatalf("expected NonFallbackError for budget denial, got %v", err)
+	}
+	if snap := registry.ResidencyStats(); snap.UsedMB != 0 || len(snap.ActiveWorkers) != 0 {
+		t.Fatalf("expected zero resident workers after denied admission, got %+v", snap)
+	}
+}

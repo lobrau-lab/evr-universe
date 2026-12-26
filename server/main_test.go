@@ -47,3 +47,51 @@ func TestCORSOriginMatchingUsesCanonicalExactHost(t *testing.T) {
 		t.Fatalf("status = %d, want %d", rec.Code, http.StatusForbidden)
 	}
 }
+
+func TestHealthIncludesGitSHAAndAuthFailsClosed(t *testing.T) {
+	prev := buildGitSHA
+	buildGitSHA = "23c207c-test"
+	defer func() { buildGitSHA = prev }()
+
+	handler := NewRouter(&EchoEngine{}, "test-secret-token-value-1234567890", nil)
+
+	// /health exposes build provenance without leaking auth secrets.
+	healthReq := httptest.NewRequest(http.MethodGet, "/health", nil)
+	healthRec := httptest.NewRecorder()
+	handler.ServeHTTP(healthRec, healthReq)
+	if healthRec.Code != http.StatusOK {
+		t.Fatalf("health status = %d, want 200", healthRec.Code)
+	}
+	if body := healthRec.Body.String(); !containsAll(body, `"status":"ok"`, `"service":"evrd"`, `"git_sha":"23c207c-test"`) {
+		t.Fatalf("unexpected /health payload: %s", body)
+	}
+
+	// Missing or invalid Bearer token is rejected with 401.
+	for _, hdr := range []string{"", "Bearer wrong-token"} {
+		req := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+		if hdr != "" {
+			req.Header.Set("Authorization", hdr)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("Authorization=%q status=%d, want 401", hdr, rec.Code)
+		}
+	}
+}
+
+func containsAll(s string, subs ...string) bool {
+	for _, sub := range subs {
+		found := false
+		for i := 0; i+len(sub) <= len(s); i++ {
+			if s[i:i+len(sub)] == sub {
+				found = true
+				break
+			}
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
