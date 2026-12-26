@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -77,14 +78,65 @@ type providerHealth struct {
 	degradedUntil time.Time
 }
 
+// UMAPressureError signals that UMA active+cache memory could not be reclaimed
+// within the configured residency budget and must return HTTP 503 without fallback.
+type UMAPressureError struct {
+	Message string
+}
+
+func (e *UMAPressureError) Error() string {
+	if e == nil {
+		return "UMA memory budget exceeded"
+	}
+	return e.Message
+}
+
+func IsUMAPressureError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var target *UMAPressureError
+	if errors.As(err, &target) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "uma admission denied") || strings.Contains(low, "uma_memory_pressure") || strings.Contains(low, "uma memory budget exceeded")
+}
+
+func parseIOGPUWiredLimitMB(raw string) (*int, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	val, err := strconv.Atoi(s)
+	if err != nil {
+		return nil, false
+	}
+	return &val, val > 0
+}
+
+// ReadIOGPUWiredLimitMB reads iogpu.wired_limit_mb via sysctl.
+// Returns (nil, false) when unavailable; returns (&0, false) when reset to 0 across reboots.
+func ReadIOGPUWiredLimitMB() (*int, bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 1*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "sysctl", "-n", "iogpu.wired_limit_mb").Output()
+	if err != nil {
+		return nil, false
+	}
+	return parseIOGPUWiredLimitMB(string(out))
+}
+
 type ResidencySnapshot struct {
-	BudgetMB         int      `json:"budget_mb"`
-	UsedMB           int      `json:"used_mb"`
-	HeavyThresholdMB int      `json:"heavy_threshold_mb"`
-	ActiveWorkers    []string `json:"active_workers"`
-	Evictions        int64    `json:"evictions"`
-	Fallbacks        int64    `json:"fallbacks"`
-	DegradedModels   []string `json:"degraded_models,omitempty"`
+	BudgetMB                int      `json:"budget_mb"`
+	UsedMB                  int      `json:"used_mb"`
+	HeavyThresholdMB        int      `json:"heavy_threshold_mb"`
+	ActiveWorkers           []string `json:"active_workers"`
+	Evictions               int64    `json:"evictions"`
+	Fallbacks               int64    `json:"fallbacks"`
+	DegradedModels          []string `json:"degraded_models,omitempty"`
+	IOGPUWiredLimitMB       *int     `json:"iogpu_wired_limit_mb"`
+	IOGPUWiredLimitReliable bool     `json:"iogpu_wired_limit_reliable"`
 }
 
 type ProviderRegistry struct {
@@ -440,6 +492,7 @@ func (r *ProviderRegistry) ResidencyStats() ResidencySnapshot {
 	}
 	r.healthMu.Unlock()
 	sort.Strings(snap.DegradedModels)
+	snap.IOGPUWiredLimitMB, snap.IOGPUWiredLimitReliable = ReadIOGPUWiredLimitMB()
 	return snap
 }
 
@@ -529,7 +582,7 @@ func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bo
 	budget := r.residencyBudgetMB
 	if budget > 0 && memoryMB > budget {
 		r.residencyMu.Unlock()
-		return NewNonFallbackError(fmt.Errorf("UMA admission denied for %s: estimated %d MB exceeds residency budget %d MB", id, memoryMB, budget))
+		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for %s: estimated %d MB exceeds residency budget %d MB", id, memoryMB, budget)})
 	}
 	used := 0
 	var candidates []candidate
@@ -568,7 +621,7 @@ func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bo
 		currentUsed += w.memoryMB
 	}
 	if budget > 0 && currentUsed+memoryMB > budget {
-		return NewNonFallbackError(fmt.Errorf("UMA admission denied for %s: current %d MB + requested %d MB exceeds residency budget %d MB", id, currentUsed, memoryMB, budget))
+		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for %s: current %d MB + requested %d MB exceeds residency budget %d MB", id, currentUsed, memoryMB, budget)})
 	}
 	r.residents[id] = &residentWorker{memoryMB: memoryMB, lastUsed: time.Now(), stop: stop}
 	return nil
@@ -1138,6 +1191,8 @@ type commandResponse struct {
 	Embedding        []float32       `json:"embedding,omitempty"`
 	Data             [][]float32     `json:"data,omitempty"`
 	Error            string          `json:"error,omitempty"`
+	Code             string          `json:"code,omitempty"`
+	HTTPStatus       int             `json:"http_status,omitempty"`
 }
 
 func (b *CommandBackend) killWorkerLocked() {
@@ -1286,6 +1341,14 @@ func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
 	}
 	if !strings.Contains(line, `"ready"`) {
 		b.killWorkerLocked()
+		var greetErr commandResponse
+		if json.Unmarshal([]byte(line), &greetErr) == nil && (greetErr.Code == "uma_memory_pressure" || greetErr.HTTPStatus == http.StatusServiceUnavailable) {
+			msg := greetErr.Error
+			if msg == "" {
+				msg = "UMA memory budget exceeded during worker startup"
+			}
+			return NewNonFallbackError(&UMAPressureError{Message: msg})
+		}
 		return fmt.Errorf("persistent worker startup: unexpected greeting %q", line)
 	}
 	return nil
@@ -1333,6 +1396,9 @@ func (b *CommandBackend) callPersistent(ctx context.Context, request commandRequ
 			return commandResponse{}, fmt.Errorf("decode provider worker response: %w", err)
 		}
 		if response.Error != "" {
+			if response.Code == "uma_memory_pressure" || response.HTTPStatus == http.StatusServiceUnavailable {
+				return commandResponse{}, NewNonFallbackError(&UMAPressureError{Message: response.Error})
+			}
 			return commandResponse{}, fmt.Errorf("provider worker: %s", response.Error)
 		}
 		if b.registry != nil {
@@ -1514,6 +1580,9 @@ func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Mess
 				return ChatResult{}, fmt.Errorf("decode provider worker response: %w", err)
 			}
 			if response.Error != "" {
+				if response.Code == "uma_memory_pressure" || response.HTTPStatus == http.StatusServiceUnavailable {
+					return ChatResult{}, NewNonFallbackError(&UMAPressureError{Message: response.Error})
+				}
 				return ChatResult{}, fmt.Errorf("provider worker: %s", response.Error)
 			}
 			if response.Delta != "" && !response.Done {

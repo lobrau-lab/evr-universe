@@ -593,7 +593,11 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 					"error":   streamErr.Error(),
 				})
 				if !headersSent {
-					writeError(w, http.StatusInternalServerError, streamErr.Error(), "server_error")
+					if IsUMAPressureError(streamErr) {
+						writeError(w, http.StatusServiceUnavailable, streamErr.Error(), "uma_memory_pressure")
+					} else {
+						writeError(w, http.StatusInternalServerError, streamErr.Error(), "server_error")
+					}
 				}
 				return
 			}
@@ -668,7 +672,11 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		r.recordInferenceEvent(req, modelID, result, elapsed, status, map[string]any{
 			"error": err.Error(),
 		})
-		writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
+		if IsUMAPressureError(err) {
+			writeError(w, http.StatusServiceUnavailable, err.Error(), "uma_memory_pressure")
+		} else {
+			writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
+		}
 		return
 	}
 	if result.Content == "" && len(result.ToolCalls) == 0 {

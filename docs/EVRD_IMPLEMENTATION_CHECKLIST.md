@@ -86,11 +86,12 @@ Baseline audited at `main` / `origin/main` commit `23c207c` (`docs(evr): add SPA
 - **Acceptance criteria:** Cancelling an in-flight generation stops the backend worker, releases slot/lease, and allows subsequent requests to succeed.
 
 ### EVR-P0-6 · UMA active + cache memory guard
-- **Status:** Pending (Gate: `G3`)
-- **Affected files:** `server/adapters/mlx_provider.py`, `server/providers.go`
-- **Requirements:** Gate residency with `mx.get_active_memory() + mx.get_cache_memory()` against budget; evict idle slot or return `503` cleanly. Record `iogpu.wired_limit_mb` in telemetry.
-- **Dependencies / Blockers:** `EVR-P0-3`.
-- **Acceptance criteria:** Simulated overrun evicts or returns `503` without OOM.
+- **Status:** Implemented (unit tests & `-race` passed; live M5 Metal hardware validation blocked in headless sandbox — pending unrestricted Terminal run before P1)
+- **Affected files:** `server/adapters/mlx_provider.py`, `server/adapters/test_uma_guard.py`, `server/adapters/test_mlx_provider.py`, `server/providers.go`, `server/router.go`, `server/uma_guard_test.go`
+- **Requirements:** Gate residency strictly with `mx.get_active_memory() + mx.get_cache_memory()` (never `mx.get_peak_memory()`) against configured budget (default `24,576 MB`); check before/after model load and generation; evict idle LRU KV slots before rejecting; never evict active generation slots; return explicit HTTP `503` (`code: "uma_memory_pressure"`, `NonFallbackError`) when memory cannot be reclaimed; capture `iogpu.wired_limit_mb` (`null` when unavailable, `0` flagged `iogpu_wired_limit_reliable: false`).
+- **Dependencies / Blockers:** `EVR-P0-3`. Live M5 Metal check blocked in sandbox: `/opt/homebrew/bin/python3` has `mlx` installed but raises `ImportError: [metal::load_device] No Metal device available.` On this M5 Mac, `sysctl -n iogpu.wired_limit_mb` currently reads `0`.
+- **Regression tests:** `test_uma_guard.py` (6/6 PASS), `test_mlx_provider.py` (6/6 PASS), `TestParseIOGPUWiredLimitMB` / `TestResidencySnapshotIncludesWiredLimitField` / `TestRouterReturns503OnUMAPressure` / `TestUMAGuardActiveSlotProtectionAndEvictionCycles` (4/4 PASS with `-race` in `1.304s`). Full `go test ./...` and `go test -race ./...`: zero races/regressions; only the 2 preserved sandbox-blocked loopback listener failures (`TestOSCMessageIsSentOnlyToConfiguredLoopback`, `TestOpenAIHTTPBackendNormalizesChatAndEmbeddings`) plus `TestMetalLeaseSupervisorAndFlockOrder` skip (`bind: operation not permitted`).
+- **Acceptance criteria:** Simulated overrun evicts idle LRU slots or returns explicit `503` without fallback; active slots protected; `iogpu_wired_limit_mb` preserves `null` and treats `0` as unreliable. Do not proceed to `P1` until unrestricted M5 hardware validation passes.
 
 ## P1 — Inference Reliability
 

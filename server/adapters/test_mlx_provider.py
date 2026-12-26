@@ -331,7 +331,9 @@ class MLXProviderPromptCacheTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         lines = [json.loads(ln) for ln in fake_stdout.getvalue().splitlines() if ln.strip()]
-        self.assertEqual(lines[0], {"ready": True})
+        self.assertTrue(lines[0].get("ready"))
+        self.assertIn("memory", lines[0])
+        self.assertEqual(lines[0]["memory"]["accounting"], "active_plus_cache")
         delta_frames = lines[1:-1]
         self.assertGreaterEqual(len(delta_frames), 2)
         for frame in delta_frames:

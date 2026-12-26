@@ -33,6 +33,7 @@ class _LoadedModel:
     vlm_cache_state: Any = None
     lm_slots: "OrderedDict[str, _KVSlot]" = field(default_factory=OrderedDict)
     vlm_slots: "OrderedDict[str, Any]" = field(default_factory=OrderedDict)
+    active_slot_key: Optional[str] = None
 
 
 @dataclass
@@ -41,6 +42,179 @@ class _GenOutput:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+
+
+DEFAULT_RESIDENCY_BUDGET_MB = 24576
+
+
+class _MemoryPressureError(RuntimeError):
+    """Raised when active + cache UMA memory cannot be reclaimed within budget."""
+
+    def __init__(self, message: str, telemetry: Optional[Dict[str, Any]] = None) -> None:
+        super().__init__(message)
+        self.telemetry = telemetry or {}
+        self.code = "uma_memory_pressure"
+        self.http_status = 503
+
+
+def _residency_budget_mb() -> int:
+    raw = os.environ.get("EVR_RESIDENCY_BUDGET_MB", "").strip()
+    if not raw:
+        return DEFAULT_RESIDENCY_BUDGET_MB
+    try:
+        val = int(raw)
+        return val if val > 0 else DEFAULT_RESIDENCY_BUDGET_MB
+    except ValueError:
+        return DEFAULT_RESIDENCY_BUDGET_MB
+
+
+def _parse_wired_limit_mb(raw: Optional[str]) -> Tuple[Optional[int], bool]:
+    """Parse iogpu.wired_limit_mb. Preserves None if unavailable; 0 is unreliable."""
+    if raw is None:
+        return None, False
+    s = str(raw).strip()
+    if not s:
+        return None, False
+    try:
+        val = int(s)
+    except ValueError:
+        return None, False
+    if val <= 0:
+        return val, False
+    return val, True
+
+
+def _read_iogpu_wired_limit_mb(
+    sysctl_fn: Optional[Callable[[], Optional[str]]] = None,
+) -> Tuple[Optional[int], bool]:
+    if sysctl_fn is not None:
+        return _parse_wired_limit_mb(sysctl_fn())
+    try:
+        import subprocess
+
+        proc = subprocess.run(
+            ["sysctl", "-n", "iogpu.wired_limit_mb"],
+            capture_output=True,
+            text=True,
+            timeout=1.0,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return None, False
+        return _parse_wired_limit_mb(proc.stdout)
+    except Exception:
+        return None, False
+
+
+def _sample_mlx_memory_bytes(
+    mx_module: Any = None,
+) -> Tuple[Optional[int], Optional[int], Optional[int]]:
+    """Sample UMA memory strictly as active + cache (never peak memory)."""
+    mx = mx_module
+    if mx is None:
+        try:
+            import mlx.core as mx  # type: ignore[no-redef]
+        except Exception:
+            return None, None, None
+    try:
+        active = int(mx.get_active_memory())
+        cache = int(mx.get_cache_memory())
+        return active, cache, active + cache
+    except Exception:
+        return None, None, None
+
+
+def _clear_mlx_cache(mx_module: Any = None) -> None:
+    mx = mx_module
+    if mx is None:
+        try:
+            import mlx.core as mx  # type: ignore[no-redef]
+        except Exception:
+            return
+    fn = getattr(mx, "clear_cache", None)
+    if callable(fn):
+        try:
+            fn()
+        except Exception:
+            pass
+
+
+def _memory_telemetry(
+    active_bytes: Optional[int],
+    cache_bytes: Optional[int],
+    budget_mb: int,
+    wired_limit_mb: Optional[int],
+    wired_limit_reliable: bool,
+    evicted_slots: int = 0,
+) -> Dict[str, Any]:
+    total_bytes = (
+        active_bytes + cache_bytes
+        if active_bytes is not None and cache_bytes is not None
+        else None
+    )
+    return {
+        "active_mb": round(active_bytes / (1024 * 1024), 2) if active_bytes is not None else None,
+        "cache_mb": round(cache_bytes / (1024 * 1024), 2) if cache_bytes is not None else None,
+        "total_mb": round(total_bytes / (1024 * 1024), 2) if total_bytes is not None else None,
+        "budget_mb": budget_mb,
+        "iogpu_wired_limit_mb": wired_limit_mb,
+        "iogpu_wired_limit_reliable": wired_limit_reliable,
+        "evicted_slots": evicted_slots,
+        "accounting": "active_plus_cache",
+    }
+
+
+def _evict_idle_kv_slots(loaded: Optional[_LoadedModel], protected_key: Optional[str]) -> int:
+    """Evict the oldest idle KV slot across lm_slots/vlm_slots, never touching protected_key."""
+    if loaded is None:
+        return 0
+    for mapping in (loaded.lm_slots, loaded.vlm_slots):
+        for key in list(mapping.keys()):
+            if key == protected_key or key == loaded.active_slot_key:
+                continue
+            mapping.pop(key, None)
+            return 1
+    return 0
+
+
+def _enforce_memory_budget(
+    stage: str,
+    loaded: Optional[_LoadedModel] = None,
+    protected_key: Optional[str] = None,
+    budget_mb: Optional[int] = None,
+    mx_module: Any = None,
+    sysctl_fn: Optional[Callable[[], Optional[str]]] = None,
+    cancelled: Optional[Callable[[], bool]] = None,
+) -> Dict[str, Any]:
+    """Check active + cache memory against budget, evicting idle LRU slots before rejecting."""
+    effective_budget_mb = _residency_budget_mb() if budget_mb is None else budget_mb
+    budget_bytes = effective_budget_mb * 1024 * 1024
+    wired_mb, wired_reliable = _read_iogpu_wired_limit_mb(sysctl_fn=sysctl_fn)
+    evicted = 0
+
+    active_b, cache_b, total_b = _sample_mlx_memory_bytes(mx_module=mx_module)
+    if total_b is not None and total_b > budget_bytes:
+        while total_b is not None and total_b > budget_bytes:
+            if cancelled is not None and cancelled():
+                tel = _memory_telemetry(active_b, cache_b, effective_budget_mb, wired_mb, wired_reliable, evicted)
+                raise _MemoryPressureError(
+                    f"UMA memory guard cancelled during {stage} at {tel['total_mb']} MB / {effective_budget_mb} MB",
+                    telemetry=tel,
+                )
+            removed = _evict_idle_kv_slots(loaded, protected_key)
+            _clear_mlx_cache(mx_module=mx_module)
+            evicted += removed
+            active_b, cache_b, total_b = _sample_mlx_memory_bytes(mx_module=mx_module)
+            if removed == 0:
+                break
+
+    tel = _memory_telemetry(active_b, cache_b, effective_budget_mb, wired_mb, wired_reliable, evicted)
+    if total_b is not None and total_b > budget_bytes:
+        raise _MemoryPressureError(
+            f"UMA memory budget exceeded during {stage}: active+cache {tel['total_mb']} MB > budget {effective_budget_mb} MB",
+            telemetry=tel,
+        )
+    return tel
 
 
 def _prompt_cache_enabled() -> bool:
@@ -685,15 +859,36 @@ def _respond(
     raw_messages = _normalize_messages(req.get("messages") or [])
     tools = req.get("tools")
     slot_key = _slot_key(req.get("session_id"), raw_messages)
-    gen = _generate_loaded_detail(
-        loaded,
-        raw_messages,
-        max_tokens,
-        temp,
-        tools=tools,
-        slot_key=slot_key,
-        stream_cb=stream_cb,
-    )
+    holder = _as_loaded(loaded)
+    pre_mem: Optional[Dict[str, Any]] = None
+    post_mem: Optional[Dict[str, Any]] = None
+    try:
+        pre_mem = _enforce_memory_budget("pre_generation", loaded=holder, protected_key=slot_key)
+    except _MemoryPressureError as exc:
+        return {
+            "error": str(exc),
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "memory": exc.telemetry,
+        }
+    prev_active = holder.active_slot_key
+    holder.active_slot_key = slot_key
+    try:
+        gen = _generate_loaded_detail(
+            holder,
+            raw_messages,
+            max_tokens,
+            temp,
+            tools=tools,
+            slot_key=slot_key,
+            stream_cb=stream_cb,
+        )
+    finally:
+        holder.active_slot_key = prev_active
+        try:
+            post_mem = _enforce_memory_budget("post_generation", loaded=holder, protected_key=None)
+        except _MemoryPressureError as exc:
+            post_mem = exc.telemetry
     messages = raw_messages
     raw_output = gen.text
     cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
@@ -715,6 +910,10 @@ def _respond(
         resp["cached_tokens"] = gen.cached_tokens
     if tool_calls:
         resp["tool_calls"] = tool_calls
+    if post_mem is not None:
+        resp["memory"] = post_mem
+    elif pre_mem is not None:
+        resp["memory"] = pre_mem
     return resp
 
 
@@ -730,12 +929,24 @@ def main() -> int:
         import contextlib
 
         try:
+            _enforce_memory_budget("pre_load")
             with contextlib.redirect_stdout(sys.stderr):
                 loaded = _load_model(args.model)
+            load_mem = _enforce_memory_budget("post_load", loaded=_as_loaded(loaded))
+        except _MemoryPressureError as exc:
+            sys.stdout.write(json.dumps({
+                "error": str(exc),
+                "code": exc.code,
+                "http_status": exc.http_status,
+                "memory": exc.telemetry,
+            }) + "\n")
+            sys.stdout.flush()
+            print(f"mlx load refused for {args.model}: {exc}", file=sys.stderr)
+            return 1
         except Exception as exc:
             print(f"mlx load failed for {args.model}: {exc}", file=sys.stderr)
             return 1
-        sys.stdout.write(json.dumps({"ready": True}) + "\n")
+        sys.stdout.write(json.dumps({"ready": True, "memory": load_mem}) + "\n")
         sys.stdout.flush()
         for line in sys.stdin:
             line = line.strip()
@@ -771,8 +982,19 @@ def main() -> int:
         return 1
 
     try:
+        _enforce_memory_budget("pre_load")
         loaded = _load_model(args.model)
+        _enforce_memory_budget("post_load", loaded=_as_loaded(loaded))
         resp = _respond(loaded, req, args.max_tokens)
+    except _MemoryPressureError as exc:
+        print(json.dumps({
+            "error": str(exc),
+            "code": exc.code,
+            "http_status": exc.http_status,
+            "memory": exc.telemetry,
+        }))
+        print(f"mlx memory guard refused {args.model}: {exc}", file=sys.stderr)
+        return 1
     except Exception as exc:
         print(f"mlx generation failed for {args.model}: {exc}", file=sys.stderr)
         return 1
