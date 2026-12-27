@@ -2,6 +2,7 @@
 """Unit tests for KV prompt-cache reuse and prefix stability in mlx_provider.py."""
 from __future__ import annotations
 
+import json
 import os
 import sys
 import types
@@ -343,6 +344,25 @@ class MLXProviderPromptCacheTests(unittest.TestCase):
         final_frame = lines[-1]
         self.assertIs(final_frame.get("done"), True)
         self.assertEqual(final_frame.get("content"), "Hi there")
+
+    def test_harmony_channel_stripping_and_tool_call_extraction(self):
+        raw = "<|channel|>analysis<|message|>thinking...<|end|><|start|>assistant<|channel|>final<|message|>Hello cleanly!<|return|>"
+        self.assertEqual(mlx_provider._strip_reasoning_and_harmony(raw), "Hello cleanly!")
+
+        tool_raw = (
+            '<|channel|>analysis<|message|>Let us list.<|end|>'
+            '<|start|>assistant<|channel|>commentary to=functions.run_terminal_command '
+            '<|constrain|>json<|message|>{"command":"ls -la"}'
+        )
+        calls = mlx_provider._extract_tool_calls(tool_raw)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["function"]["name"], "run_terminal_command")
+        self.assertEqual(json.loads(calls[0]["function"]["arguments"]), {"command": "ls -la"})
+
+    def test_degenerate_repetition_guard(self):
+        self.assertTrue(mlx_provider._has_degenerate_repetition("We need" + "…" * 70, []))
+        self.assertTrue(mlx_provider._has_degenerate_repetition("ok", [42] * 16))
+        self.assertFalse(mlx_provider._has_degenerate_repetition("Normal helpful answer.", [1, 2, 3, 4, 5]))
 
 
 if __name__ == "__main__":

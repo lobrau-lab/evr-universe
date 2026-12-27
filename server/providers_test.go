@@ -205,3 +205,12 @@ func TestCommandBackendDeniesOversizedModelAdmission(t *testing.T) {
 		t.Fatalf("expected zero resident workers after denied admission, got %+v", snap)
 	}
 }
+
+func TestRequestSessionScopePrefersSessionHeaderOverAgentHeader(t *testing.T) {
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	req.Header.Set("X-StarNet-Agent", "spark")
+	req.Header.Set("X-EVR-Session", "spark_sess_fresh_123")
+	if got := requestSessionScope(req); got != "spark_sess_fresh_123" {
+		t.Fatalf("requestSessionScope = %q, want spark_sess_fresh_123", got)
+	}
+}

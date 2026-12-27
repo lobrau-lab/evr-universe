@@ -434,7 +434,77 @@ def _extract_tool_calls(text: str) -> List[Dict[str, Any]]:
                 })
         except Exception:
             pass
+
+    harmony_pat = re.compile(
+        r"<\|channel\|>commentary\s+to=functions\.([A-Za-z0-9_]+)(?:[^<]*<\|constrain\|>\w+)?\s*<\|message\|>\s*(\{.*?\})(?:<\|call\|>|<\|end\|>|$)",
+        re.DOTALL,
+    )
+    for name, raw_args in harmony_pat.findall(text):
+        obj = _try_parse_relaxed_tool_obj(raw_args)
+        if obj is None:
+            try:
+                parsed = json.loads(raw_args.strip(), strict=False)
+                obj = parsed if isinstance(parsed, dict) else None
+            except Exception:
+                obj = None
+        if isinstance(obj, dict):
+            tool_calls.append({
+                "id": _new_tool_call_id(),
+                "type": "function",
+                "function": {"name": name, "arguments": json.dumps(obj, ensure_ascii=False)},
+            })
     return tool_calls
+
+
+_HARMONY_SPECIAL_RE = re.compile(
+    r"<\|(?:start|end|return|call|channel|message|constrain)\|>"
+)
+
+
+def _strip_reasoning_and_harmony(raw_output: str) -> str:
+    """Strip <think>, Gemma thought, and GPT-OSS Harmony control channels cleanly."""
+    cleaned = re.sub(
+        r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)",
+        "",
+        raw_output,
+        flags=re.DOTALL,
+    )
+    final_marker = "<|channel|>final<|message|>"
+    if final_marker in cleaned:
+        cleaned = cleaned.rsplit(final_marker, 1)[-1]
+        cleaned = re.split(r"<\|(?:return|end|start)\|>", cleaned, maxsplit=1)[0]
+    elif "<|channel|>analysis<|message|>" in cleaned:
+        cleaned = re.sub(
+            r"<\|channel\|>analysis<\|message\|>.*?(?:<\|end\|>|$)",
+            "",
+            cleaned,
+            flags=re.DOTALL,
+        )
+        cleaned = re.sub(
+            r"<\|start\|>assistant<\|channel\|>[A-Za-z0-9_]+(?:[^<]*)<\|message\|>",
+            "",
+            cleaned,
+            flags=re.DOTALL,
+        )
+    cleaned = _HARMONY_SPECIAL_RE.sub("", cleaned).strip()
+    return cleaned
+
+
+def _has_degenerate_repetition(acc: str, gen_ids: List[int]) -> bool:
+    """Detect runaway token/character repetition loops so corrupted generations abort early."""
+    if len(gen_ids) >= 16 and len(set(gen_ids[-16:])) == 1:
+        return True
+    if len(gen_ids) >= 24 and len(set(gen_ids[-24:])) <= 2:
+        return True
+    if len(acc) >= 64:
+        tail = acc[-64:]
+        if len(set(tail)) <= 3:
+            return True
+    return False
+
+
+def _trim_repetitive_tail(text: str) -> str:
+    return re.sub(r"([….!?\-_=~])\1{11,}$", "", text).rstrip()
 
 
 def _new_vlm_cache_state() -> Any:
@@ -492,14 +562,26 @@ def _common_prefix_len(a: List[int], b: List[int]) -> int:
 
 
 class _DeltaFilter:
-    """Streams plain-text deltas while suppressing <think> blocks and tool-call payloads."""
+    """Streams plain-text deltas while suppressing <think>/Harmony analysis blocks and tool-call payloads."""
 
-    _THINK_OPEN = ("<think>", "<|channel>thought")
-    _THINK_CLOSE = ("</think>", "<channel|>")
-    _TOOL_MARKERS = ("<tool_call", "<|tool_call")
+    _THINK_OPEN = (
+        "<think>",
+        "<|channel>thought",
+        "<|channel|>analysis<|message|>",
+        "<|channel|>analysis",
+    )
+    _THINK_CLOSE = (
+        "</think>",
+        "<channel|>",
+        "<|channel|>final<|message|>",
+    )
+    _TOOL_MARKERS = ("<tool_call", "<|tool_call", "<|channel|>commentary")
     _HOLD_PREFIXES = (
         "<think>",
         "<|channel>thought",
+        "<|channel|>analysis<|message|>",
+        "<|channel|>commentary",
+        "<|channel|>final<|message|>",
         "<tool_call",
         "<|tool_call",
         "\nUSER:",
@@ -526,7 +608,7 @@ class _DeltaFilter:
     def _safe_split(self, text: str) -> Tuple[str, str]:
         """Return (safe_to_emit, hold_back_tail) without splitting potential markers."""
         hold = 0
-        max_check = min(len(text), 18)
+        max_check = min(len(text), 32)
         for k in range(1, max_check + 1):
             tail = text[-k:]
             for marker in self._HOLD_PREFIXES:
@@ -619,17 +701,42 @@ def _generate_lm(
     tools: Optional[List[Dict[str, Any]]] = None,
     slot_key: str = "default",
     stream_cb: Optional[Callable[[str], None]] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+    repetition_penalty: Optional[float] = None,
 ) -> _GenOutput:
     from mlx_lm import generate
 
     prompt = _format_prompt(loaded.tok, messages, tools=tools)
     kwargs: Dict[str, Any] = {"max_tokens": max_tokens}
-    try:
-        from mlx_lm.sample_utils import make_sampler
-
-        kwargs["sampler"] = make_sampler(temp=temp)
-    except Exception:
-        pass
+    mlx_lm_mod = sys.modules.get("mlx_lm")
+    sample_utils_mod = sys.modules.get("mlx_lm.sample_utils")
+    if sample_utils_mod is None and hasattr(mlx_lm_mod, "__path__"):
+        try:
+            import mlx_lm.sample_utils as sample_utils_mod  # type: ignore[no-redef]
+        except Exception:
+            sample_utils_mod = None
+    if sample_utils_mod is not None:
+        make_sampler = getattr(sample_utils_mod, "make_sampler", None)
+        if callable(make_sampler):
+            sampler_kwargs: Dict[str, Any] = {"temp": temp}
+            if top_p is not None and 0.0 < top_p <= 1.0:
+                sampler_kwargs["top_p"] = top_p
+            if top_k is not None and top_k > 0:
+                sampler_kwargs["top_k"] = top_k
+            try:
+                kwargs["sampler"] = make_sampler(**sampler_kwargs)
+            except TypeError:
+                kwargs["sampler"] = make_sampler(temp=temp)
+        effective_rep_penalty = 1.05 if repetition_penalty is None else repetition_penalty
+        make_lp = getattr(sample_utils_mod, "make_logits_processors", None)
+        if effective_rep_penalty > 1.0 and callable(make_lp):
+            try:
+                kwargs["logits_processors"] = make_lp(
+                    repetition_penalty=effective_rep_penalty
+                )
+            except Exception:
+                pass
 
     if _prompt_cache_enabled() and hasattr(loaded.tok, "encode"):
         slot = loaded.lm_slots.get(slot_key)
@@ -647,8 +754,17 @@ def _generate_lm(
             def _cache_offset(cache: Any) -> Optional[int]:
                 if not cache:
                     return None
-                off = getattr(cache[0], "offset", None)
-                return int(off) if isinstance(off, int) else None
+                offsets = []
+                for layer in cache:
+                    off = getattr(layer, "offset", None)
+                    if isinstance(off, int):
+                        offsets.append(off)
+                if not offsets:
+                    return None
+                first = offsets[0]
+                if any(o != first for o in offsets):
+                    return -1
+                return first
 
             token_ids = list(loaded.tok.encode(prompt))
             cached_tokens = 0
@@ -657,6 +773,7 @@ def _generate_lm(
             if (
                 slot.cache is not None
                 and slot.tokens
+                and cur_offset != -1
                 and effective_offset == len(slot.tokens)
                 and len(token_ids) > 1
             ):
@@ -702,6 +819,10 @@ def _generate_lm(
                 tok_id = getattr(resp, "token", None)
                 if isinstance(tok_id, int):
                     gen_ids.append(tok_id)
+                if _has_degenerate_repetition(acc, gen_ids):
+                    acc = _trim_repetitive_tail(acc)
+                    stopped_early = True
+                    break
                 hit_pos = -1
                 for marker in stop_markers:
                     pos = acc.find(marker)
@@ -819,6 +940,9 @@ def _generate_loaded_detail(
     tools: Optional[List[Dict[str, Any]]] = None,
     slot_key: str = "default",
     stream_cb: Optional[Callable[[str], None]] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+    repetition_penalty: Optional[float] = None,
 ) -> _GenOutput:
     holder = _as_loaded(loaded)
     if holder.kind == "lm":
@@ -830,6 +954,9 @@ def _generate_loaded_detail(
             tools=tools,
             slot_key=slot_key,
             stream_cb=stream_cb,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
         )
     return _generate_vlm(holder, _inject_tools(messages, tools), max_tokens, temp, slot_key=slot_key)
 
@@ -856,6 +983,11 @@ def _respond(
         return {"error": f"unsupported operation: {req.get('operation')}"}
     max_tokens = int(req.get("max_tokens") or default_max_tokens)
     temp = float(req["temperature"]) if req.get("temperature") is not None else 0.2
+    top_p = float(req["top_p"]) if req.get("top_p") is not None else None
+    top_k = int(req["top_k"]) if req.get("top_k") is not None else None
+    repetition_penalty = (
+        float(req["repetition_penalty"]) if req.get("repetition_penalty") is not None else None
+    )
     raw_messages = _normalize_messages(req.get("messages") or [])
     tools = req.get("tools")
     slot_key = _slot_key(req.get("session_id"), raw_messages)
@@ -882,6 +1014,9 @@ def _respond(
             tools=tools,
             slot_key=slot_key,
             stream_cb=stream_cb,
+            top_p=top_p,
+            top_k=top_k,
+            repetition_penalty=repetition_penalty,
         )
     finally:
         holder.active_slot_key = prev_active
@@ -891,9 +1026,11 @@ def _respond(
             post_mem = exc.telemetry
     messages = raw_messages
     raw_output = gen.text
-    cleaned = re.sub(r"(?:<think>.*?</think>|<\|channel>thought.*?<channel\|>)", "", raw_output, flags=re.DOTALL).strip()
-    content = cleaned or raw_output.strip()
-    tool_calls = _extract_tool_calls(content)
+    tool_calls = _extract_tool_calls(raw_output)
+    cleaned = _strip_reasoning_and_harmony(raw_output)
+    content = cleaned or _HARMONY_SPECIAL_RE.sub("", raw_output).strip()
+    if not tool_calls:
+        tool_calls = _extract_tool_calls(content)
     prompt_chars = sum(len(str(m.get("content") or "")) for m in messages)
     prompt_tokens = gen.prompt_tokens if gen.prompt_tokens > 0 else max(1, (prompt_chars + 3) // 4)
     completion_tokens = (

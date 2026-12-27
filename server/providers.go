@@ -1159,7 +1159,7 @@ func sessionIDFromContext(ctx context.Context) string {
 }
 
 func requestSessionScope(req *http.Request) string {
-	for _, hdr := range []string{"X-StarNet-Agent", "X-EVR-Session"} {
+	for _, hdr := range []string{"X-EVR-Session", "X-StarNet-Agent"} {
 		if v := strings.TrimSpace(req.Header.Get(hdr)); v != "" {
 			return v
 		}
@@ -1168,15 +1168,18 @@ func requestSessionScope(req *http.Request) string {
 }
 
 type commandRequest struct {
-	Operation   string          `json:"operation"`
-	Model       string          `json:"model,omitempty"`
-	SessionID   string          `json:"session_id,omitempty"`
-	Messages    []Message       `json:"messages,omitempty"`
-	Inputs      []string        `json:"inputs,omitempty"`
-	Tools       json.RawMessage `json:"tools,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature *float64        `json:"temperature,omitempty"`
-	Stream      bool            `json:"stream,omitempty"`
+	Operation         string          `json:"operation"`
+	Model             string          `json:"model,omitempty"`
+	SessionID         string          `json:"session_id,omitempty"`
+	Messages          []Message       `json:"messages,omitempty"`
+	Inputs            []string        `json:"inputs,omitempty"`
+	Tools             json.RawMessage `json:"tools,omitempty"`
+	MaxTokens         int             `json:"max_tokens,omitempty"`
+	Temperature       *float64        `json:"temperature,omitempty"`
+	TopK              int             `json:"top_k,omitempty"`
+	TopP              *float64        `json:"top_p,omitempty"`
+	RepetitionPenalty *float64        `json:"repetition_penalty,omitempty"`
+	Stream            bool            `json:"stream,omitempty"`
 }
 
 type commandResponse struct {
@@ -1458,6 +1461,17 @@ func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, o
 		temp := opts.Temperature
 		req.Temperature = &temp
 	}
+	if opts.TopK > 0 {
+		req.TopK = opts.TopK
+	}
+	if opts.TopP > 0 {
+		topP := opts.TopP
+		req.TopP = &topP
+	}
+	if opts.RepetitionPenalty > 0 {
+		rp := opts.RepetitionPenalty
+		req.RepetitionPenalty = &rp
+	}
 	response, err := b.call(ctx, req)
 	return ChatResult{
 		Content:          response.Content,
@@ -1520,6 +1534,17 @@ func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Mess
 	if opts.Temperature >= 0 {
 		temp := opts.Temperature
 		req.Temperature = &temp
+	}
+	if opts.TopK > 0 {
+		req.TopK = opts.TopK
+	}
+	if opts.TopP > 0 {
+		topP := opts.TopP
+		req.TopP = &topP
+	}
+	if opts.RepetitionPenalty > 0 {
+		rp := opts.RepetitionPenalty
+		req.RepetitionPenalty = &rp
 	}
 	body, err := json.Marshal(req)
 	if err != nil {
