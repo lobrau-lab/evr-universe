@@ -53,3 +53,8 @@ server/evrd
 .venv-coreml/
 ane/evr-ane-embed/evr-ane-embed
 ane/evr-ane-router/evr-ane-router
+
+# SwiftPM & Ghidra local artifacts
+.build/
+*.gpr
+*.rep/
