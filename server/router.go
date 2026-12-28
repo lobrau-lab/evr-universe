@@ -232,7 +232,7 @@ func (r *Router) cors(next http.Handler) http.Handler {
 			w.Header().Add("Vary", "Origin")
 			if req.Method == http.MethodOptions {
 				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-StarNet-Agent, X-EVR-Session, X-EVR-Cache")
+				w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, X-StarNet-Agent, X-EVR-Session, X-EVR-Cache, X-EVR-Priority, X-EVR-Agent, X-EVR-Trace, X-EVR-Task")
 				w.WriteHeader(http.StatusNoContent)
 				return
 			}
@@ -507,9 +507,23 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	}
 	logActivity("[LLM] -> model=%s scope=%s messages=%d tools=%v stream=%v user=%q", modelID, agentScope, len(input.Messages), len(effectiveTools) > 0, input.Stream, previewText(lastUserContent(input.Messages), 160))
 	startedAt := time.Now()
-	callCtx, cancelCall := context.WithCancel(withSessionID(req.Context(), agentScope))
+	baseCtx := withSessionID(req.Context(), agentScope)
+	isBG := isBackgroundHTTPRequest(req)
+	if isBG {
+		baseCtx = withBackgroundPriority(baseCtx)
+	} else {
+		if preempted := r.inflight.CancelAllBackground(); preempted > 0 {
+			logActivity("[BG] preempted %d in-flight background request(s) for foreground model=%s", preempted, modelID)
+		}
+	}
+	callCtx, cancelCall := context.WithCancel(baseCtx)
 	defer cancelCall()
-	cleanupInflight := r.inflight.Register(cancelCall, input.RequestID, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	var cleanupInflight func()
+	if isBG {
+		cleanupInflight = r.inflight.RegisterBackground(cancelCall, input.RequestID, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	} else {
+		cleanupInflight = r.inflight.Register(cancelCall, input.RequestID, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	}
 	defer cleanupInflight()
 
 	// True incremental SSE streaming when client requests stream=true and backend supports StreamingBackend.

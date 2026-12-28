@@ -559,6 +559,38 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 	}
 }
 
+// AdmitResidentForContext enforces strict UMA budget admission before loading
+// a resident model. When ctx carries background priority, it never evicts an
+// existing foreground resident model and instead fails closed with 503.
+func (r *ProviderRegistry) AdmitResidentForContext(ctx context.Context, id string, memoryMB int, stop func() bool) error {
+	if isBackgroundPriority(ctx) {
+		return r.admitResidentNoEvict(id, memoryMB, stop)
+	}
+	return r.AdmitResident(id, memoryMB, stop)
+}
+
+func (r *ProviderRegistry) admitResidentNoEvict(id string, memoryMB int, stop func() bool) error {
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	if r.residents == nil {
+		r.residents = make(map[string]*residentWorker)
+	}
+	if existing, ok := r.residents[id]; ok {
+		existing.lastUsed = time.Now()
+		return nil
+	}
+	budget := r.residencyBudgetMB
+	currentUsed := 0
+	for _, w := range r.residents {
+		currentUsed += w.memoryMB
+	}
+	if budget > 0 && currentUsed+memoryMB > budget {
+		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for background worker %s: current %d MB + requested %d MB exceeds residency budget %d MB (background never evicts foreground)", id, currentUsed, memoryMB, budget)})
+	}
+	r.residents[id] = &residentWorker{memoryMB: memoryMB, lastUsed: time.Now(), stop: stop}
+	return nil
+}
+
 // AdmitResident enforces strict UMA budget admission before loading a native
 // model: it checks currentUsedMB + memoryMB <= budgetMB, evicting idle LRU
 // residents first if needed, and rejects the load with a NonFallbackError when
@@ -1140,6 +1172,29 @@ func NewCommandBackend(spec ProviderSpec) (*CommandBackend, error) {
 }
 
 type sessionCtxKey struct{}
+type bgPriorityCtxKey struct{}
+
+func withBackgroundPriority(ctx context.Context) context.Context {
+	return context.WithValue(ctx, bgPriorityCtxKey{}, true)
+}
+
+func isBackgroundPriority(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(bgPriorityCtxKey{}).(bool)
+	return v
+}
+
+func isBackgroundHTTPRequest(req *http.Request) bool {
+	if req == nil {
+		return false
+	}
+	if strings.EqualFold(strings.TrimSpace(req.Header.Get("X-EVR-Priority")), "background") {
+		return true
+	}
+	return strings.EqualFold(strings.TrimSpace(req.Header.Get("X-EVR-Agent")), "evr-bg-worker")
+}
 
 func withSessionID(ctx context.Context, sessionID string) context.Context {
 	if strings.TrimSpace(sessionID) == "" {
@@ -1314,7 +1369,7 @@ func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
 		return err
 	}
 	if b.registry != nil {
-		if err := b.registry.AdmitResident(b.specID, b.memoryMB, b.stopWorkerIfIdle); err != nil {
+		if err := b.registry.AdmitResidentForContext(ctx, b.specID, b.memoryMB, b.stopWorkerIfIdle); err != nil {
 			return err
 		}
 	}
