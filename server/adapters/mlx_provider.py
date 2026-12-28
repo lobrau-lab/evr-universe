@@ -10,6 +10,7 @@ import html
 import json
 import os
 import re
+import signal
 import sys
 from typing import Any, Callable, Dict, List, Optional, Tuple
 import uuid
@@ -45,6 +46,25 @@ class _GenOutput:
 
 
 DEFAULT_RESIDENCY_BUDGET_MB = 24576
+_CANCEL_REQUESTED = False
+
+
+def _handle_cancel_signal(_signum: int, _frame: Any) -> None:
+    global _CANCEL_REQUESTED
+    _CANCEL_REQUESTED = True
+
+
+def _is_cancelled() -> bool:
+    return _CANCEL_REQUESTED
+
+
+def _reset_cancel() -> None:
+    global _CANCEL_REQUESTED
+    _CANCEL_REQUESTED = False
+
+
+class _GenerationCancelledError(RuntimeError):
+    """Raised when an in-flight generation is cooperatively preempted via SIGUSR1."""
 
 
 class _MemoryPressureError(RuntimeError):
@@ -813,6 +833,10 @@ def _generate_lm(
                 prompt_cache=slot.cache,
                 **kwargs,
             ):
+                if _is_cancelled():
+                    slot.cache = None
+                    slot.tokens = []
+                    raise _GenerationCancelledError("generation cancelled by foreground preemption")
                 piece = getattr(resp, "text", "")
                 pieces.append(piece)
                 acc += piece
@@ -859,6 +883,10 @@ def _generate_lm(
                 completion_tokens=len(gen_ids),
                 cached_tokens=cached_tokens,
             )
+        except _GenerationCancelledError:
+            slot.cache = None
+            slot.tokens = []
+            raise
         except Exception:
             slot.cache = None
             slot.tokens = []
@@ -995,7 +1023,9 @@ def _respond(
     pre_mem: Optional[Dict[str, Any]] = None
     post_mem: Optional[Dict[str, Any]] = None
     try:
-        pre_mem = _enforce_memory_budget("pre_generation", loaded=holder, protected_key=slot_key)
+        pre_mem = _enforce_memory_budget(
+            "pre_generation", loaded=holder, protected_key=slot_key, cancelled=_is_cancelled
+        )
     except _MemoryPressureError as exc:
         return {
             "error": str(exc),
@@ -1003,6 +1033,8 @@ def _respond(
             "http_status": exc.http_status,
             "memory": exc.telemetry,
         }
+    if _is_cancelled():
+        return {"error": "generation cancelled by foreground preemption", "code": "cancelled", "http_status": 499}
     prev_active = holder.active_slot_key
     holder.active_slot_key = slot_key
     try:
@@ -1018,6 +1050,8 @@ def _respond(
             top_k=top_k,
             repetition_penalty=repetition_penalty,
         )
+    except _GenerationCancelledError as exc:
+        return {"error": str(exc), "code": "cancelled", "http_status": 499}
     finally:
         holder.active_slot_key = prev_active
         try:
@@ -1065,7 +1099,10 @@ def main() -> int:
     if args.persistent:
         import contextlib
 
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, _handle_cancel_signal)
         try:
+            _reset_cancel()
             _enforce_memory_budget("pre_load")
             with contextlib.redirect_stdout(sys.stderr):
                 loaded = _load_model(args.model)
@@ -1089,6 +1126,7 @@ def main() -> int:
             line = line.strip()
             if not line:
                 continue
+            _reset_cancel()
             streaming = False
             try:
                 req = json.loads(line)

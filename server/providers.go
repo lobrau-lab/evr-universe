@@ -20,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 )
 
@@ -1141,6 +1142,48 @@ func (w *commandWorker) readLine(ctx context.Context) (string, error) {
 	}
 }
 
+// readLineCooperative waits for one JSON line from the persistent worker. When
+// ctx is cancelled, it sends SIGUSR1 so cooperative workers (e.g., mlx_provider)
+// abort mid-token within ~1 token and emit their final JSON frame, keeping the
+// worker warm in RAM without killing/reloading multi-GB weights.
+// Returns (line, keptAlive, err).
+func (w *commandWorker) readLineCooperative(ctx context.Context, grace time.Duration) (string, bool, error) {
+	type result struct {
+		line string
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		if w.scanner.Scan() {
+			ch <- result{line: w.scanner.Text()}
+		} else {
+			ch <- result{err: io.EOF}
+		}
+	}()
+	select {
+	case r := <-ch:
+		return r.line, true, r.err
+	case <-ctx.Done():
+		if w.cmd != nil && w.cmd.Process != nil {
+			_ = w.cmd.Process.Signal(syscall.SIGUSR1)
+		}
+		if grace <= 0 {
+			grace = 350 * time.Millisecond
+		}
+		timer := time.NewTimer(grace)
+		defer timer.Stop()
+		select {
+		case r := <-ch:
+			if r.err == nil {
+				return r.line, true, ctx.Err()
+			}
+			return "", false, ctx.Err()
+		case <-timer.C:
+			return "", false, ctx.Err()
+		}
+	}
+}
+
 type CommandBackend struct {
 	command    string
 	args       []string
@@ -1435,10 +1478,12 @@ func (b *CommandBackend) callPersistent(ctx context.Context, request commandRequ
 			b.killWorkerLocked()
 			continue
 		}
-		line, err := worker.readLine(ctx)
+		line, keptAlive, err := worker.readLineCooperative(ctx, 1000*time.Millisecond)
 		if err != nil {
 			lastErr = err
-			b.killWorkerLocked()
+			if !keptAlive {
+				b.killWorkerLocked()
+			}
 			if ctx.Err() != nil {
 				return commandResponse{}, ctx.Err()
 			}

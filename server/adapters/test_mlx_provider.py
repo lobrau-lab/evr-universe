@@ -364,6 +364,48 @@ class MLXProviderPromptCacheTests(unittest.TestCase):
         self.assertTrue(mlx_provider._has_degenerate_repetition("ok", [42] * 16))
         self.assertFalse(mlx_provider._has_degenerate_repetition("Normal helpful answer.", [1, 2, 3, 4, 5]))
 
+    def test_cooperative_cancel_aborts_generation_and_clears_slot(self):
+        fake_mlx_lm = types.ModuleType("mlx_lm")
+        fake_cache_mod = types.ModuleType("mlx_lm.models.cache")
+        fake_models_mod = types.ModuleType("mlx_lm.models")
+
+        class _Tok:
+            def encode(self, s: str):
+                return [ord(c) for c in s]
+
+        def stream_generate(model, tok, prompt, prompt_cache=None, **kwargs):
+            yield types.SimpleNamespace(text="one ", token=1)
+            mlx_provider._handle_cancel_signal(0, None)
+            yield types.SimpleNamespace(text="two ", token=2)
+
+        fake_mlx_lm.generate = lambda *a, **kw: "fallback"
+        fake_mlx_lm.stream_generate = stream_generate
+        fake_cache_mod.make_prompt_cache = lambda model: ["kv"]
+        fake_cache_mod.can_trim_prompt_cache = lambda cache: True
+        fake_cache_mod.trim_prompt_cache = lambda cache, amount: None
+
+        loaded = mlx_provider._LoadedModel(kind="lm", model=object(), tok=_Tok())
+        mlx_provider._reset_cancel()
+        try:
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    "mlx_lm": fake_mlx_lm,
+                    "mlx_lm.models": fake_models_mod,
+                    "mlx_lm.models.cache": fake_cache_mod,
+                },
+            ), mock.patch.dict(os.environ, {"EVR_MLX_PROMPT_CACHE": "1"}):
+                resp = mlx_provider._respond(
+                    loaded,
+                    {"operation": "chat", "messages": [{"role": "user", "content": "hi"}]},
+                    default_max_tokens=32,
+                )
+            self.assertEqual(resp.get("code"), "cancelled")
+            self.assertEqual(resp.get("http_status"), 499)
+            self.assertIsNone(loaded.lm_slots["default"].cache)
+        finally:
+            mlx_provider._reset_cancel()
+
 
 if __name__ == "__main__":
     unittest.main()

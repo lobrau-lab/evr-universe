@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"testing"
 	"time"
 )
@@ -121,4 +122,75 @@ func TestBackgroundAdmissionNeverEvictsForegroundResident(t *testing.T) {
 		t.Fatalf("unexpected co-resident snapshot: %+v", snap)
 	}
 	_ = json.Valid(nil)
+}
+
+func TestCooperativeSIGUSR1CancelKeepsPersistentWorkerWarm(t *testing.T) {
+	python := "/usr/bin/python3"
+	scriptPath := t.TempDir() + "/coop_worker.py"
+	script := `import json, os, signal, sys, time
+cancelled = False
+def on_usr1(_s, _f):
+    global cancelled
+    cancelled = True
+signal.signal(signal.SIGUSR1, on_usr1)
+sys.stdout.write(json.dumps({"ready": True}) + "\n")
+sys.stdout.flush()
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    cancelled = False
+    req = json.loads(line)
+    msg = req["messages"][-1]["content"]
+    if msg == "slow":
+        for _ in range(200):
+            if cancelled:
+                sys.stdout.write(json.dumps({"error": "cancelled", "code": "cancelled", "http_status": 499}) + "\n")
+                sys.stdout.flush()
+                break
+            time.sleep(0.01)
+        else:
+            sys.stdout.write(json.dumps({"content": "finished"}) + "\n")
+            sys.stdout.flush()
+    else:
+        sys.stdout.write(json.dumps({"content": f"pid={os.getpid()}"}) + "\n")
+        sys.stdout.flush()
+`
+	if err := writeTestFile(scriptPath, script); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := NewCommandBackend(ProviderSpec{
+		ID: "coop-bg", Kind: "command", Command: python,
+		Args: []string{scriptPath}, Persistent: true, MemoryMB: 50,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.killWorkerLocked()
+
+	first, err := backend.Generate(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if err != nil {
+		t.Fatalf("first generate failed: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(40 * time.Millisecond)
+		cancel()
+	}()
+	_, cancelErr := backend.Generate(ctx, []Message{{Role: "user", Content: "slow"}})
+	if cancelErr == nil {
+		t.Fatal("expected slow generate to return context.Canceled")
+	}
+
+	second, err := backend.Generate(context.Background(), []Message{{Role: "user", Content: "ping"}})
+	if err != nil {
+		t.Fatalf("second generate after cooperative cancel failed: %v", err)
+	}
+	if first != second {
+		t.Fatalf("worker was killed and restarted after cooperative cancel: first=%q second=%q", first, second)
+	}
+}
+
+func writeTestFile(path, content string) error {
+	return os.WriteFile(path, []byte(content), 0o600)
 }
