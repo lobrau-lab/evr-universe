@@ -21,9 +21,7 @@ Its model-development direction prioritizes original model research and independ
 Claims of originality are subject to verifiable development history, source provenance, dependency inventories, licensing records, and artifact documentation. No claim of complete third-party independence should be interpreted as established until those records support it.
 
 ---
-license: other
-license_name: evr-attribution-commercial-1.0
-license_link: LICENSE
+license: apache-2.0
 language:
   - en
 tags:
@@ -227,8 +225,7 @@ otool -L dist/EVR.app/Contents/Frameworks/*.dylib
 
 ---
 
-## Licensing & Ownership Notice
+## License & Credits
 
-- **Gateway Source Code & Documentation (`evrd`, scripts, docs):** **Source-Available, All Rights Reserved** (`Copyright (c) 2026 lordlobrau@gmail.com`). Publicly visible on GitHub for **read-only viewing and inspection only** — no license to copy, modify, run, redistribute, or commercially use the code is granted without prior written permission from `lordlobrau@gmail.com`. See [TERMS_OF_USE.md](TERMS_OF_USE.md) and [COPYRIGHT_AND_IP.md](COPYRIGHT_AND_IP.md).
-- **Released EVR Model Artifacts:** Explicitly published EVR model weights are governed separately by [LICENSE](LICENSE) (mandatory attribution, free non-commercial use, 10% gross revenue commercial royalty via `$lobrau64`).
-- **Sovereignty & Governance:** See [SOVEREIGNTY.md](SOVEREIGNTY.md).
+- **License:** Free and open source under the **Apache License, Version 2.0** — see [LICENSE](LICENSE).
+- **Credits & Acknowledgements:** See [CREDITS.md](CREDITS.md).
