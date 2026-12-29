@@ -46,6 +46,7 @@ type Router struct {
 	fastPath     *FastPathRouter
 	toolPruner   *ToolPruner
 	inflight     *InflightTracker
+	control      *ControlPlane
 }
 
 type chatRequest struct {
@@ -97,6 +98,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
 		inflight:   NewInflightTracker(),
+		control:    NewControlPlaneFromEnv(),
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -118,6 +120,15 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 	mux.Handle("GET /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
 	mux.Handle("POST /v1/telemetry/scores", r.authenticate(http.HandlerFunc(r.telemetryScores)))
 	mux.Handle("GET /v1/telemetry/summary", r.authenticate(http.HandlerFunc(r.telemetrySummary)))
+	mux.Handle("GET /v1/telemetry/window", r.authenticate(http.HandlerFunc(r.telemetryWindow)))
+	mux.Handle("GET /v1/telemetry/window/stream", r.authenticate(http.HandlerFunc(r.telemetryWindowStream)))
+	mux.Handle("GET /v1/telemetry/usage", r.authenticate(http.HandlerFunc(r.telemetryUsageHistory)))
+	mux.Handle("GET /v1/control/config", r.authenticate(http.HandlerFunc(r.controlConfig)))
+	mux.Handle("POST /v1/control/config", r.authenticate(http.HandlerFunc(r.controlConfig)))
+	mux.Handle("GET /v1/logs", r.authenticate(http.HandlerFunc(r.serverLogs)))
+	mux.Handle("GET /v1/benchmarks/latest", r.authenticate(http.HandlerFunc(r.runBenchmarks)))
+	mux.Handle("POST /v1/benchmarks/run", r.authenticate(http.HandlerFunc(r.runBenchmarks)))
+	mux.Handle("GET /v1/about", r.authenticate(http.HandlerFunc(r.aboutServer)))
 	mux.Handle("GET /v1/telemetry/traces/{trace_id}", r.authenticate(http.HandlerFunc(r.telemetryTrace)))
 	mux.Handle("GET /v1/numops/snapshot", r.authenticate(http.HandlerFunc(r.numOpsSnapshot)))
 	mux.Handle("GET /v1/numops/stream", r.authenticate(http.HandlerFunc(r.numOpsStream)))
@@ -208,6 +219,10 @@ func (r *Router) lockModel(id string) func() {
 
 func (r *Router) authenticate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if r.control != nil && !r.control.CheckClientIP(req.RemoteAddr) {
+			writeError(w, http.StatusForbidden, "client IP not in allowed_client_ips", "ip_not_allowed")
+			return
+		}
 		const prefix = "Bearer "
 		value := req.Header.Get("Authorization")
 		if r.token == "" || !strings.HasPrefix(value, prefix) ||
@@ -631,6 +646,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				r.cache.Set(cacheKey, modelID, streamRes)
 			}
 			r.telemetry.RecordWithRequest(req, modelID, input.Messages, streamRes, finishReason, elapsed)
+			r.control.RecordUsage(req, modelID, streamRes, elapsed, "success", "", false)
 			r.recordInferenceEvent(req, modelID, streamRes, elapsed, "success", map[string]any{
 				"pathway":        "L5_neural",
 				"stream":         true,
@@ -731,6 +747,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("X-EVR-Cache", "BYPASS")
 	}
 	r.telemetry.RecordWithRequest(req, modelID, input.Messages, result, finishReason, elapsed)
+	r.control.RecordUsage(req, modelID, result, elapsed, "success", "", false)
 	r.recordInferenceEvent(req, modelID, result, elapsed, "success", map[string]any{
 		"pathway":        "L5_neural",
 		"finish_reason":  finishReason,
