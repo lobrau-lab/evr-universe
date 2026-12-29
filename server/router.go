@@ -627,6 +627,20 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 					} else {
 						writeError(w, http.StatusInternalServerError, streamErr.Error(), "server_error")
 					}
+				} else {
+					errFrame, marshalErr := json.Marshal(map[string]any{
+						"error": map[string]any{
+							"message": streamErr.Error(),
+							"type":    "server_error",
+						},
+					})
+					if marshalErr == nil {
+						_, _ = fmt.Fprintf(w, "data: %s\n\n", errFrame)
+					}
+					_, _ = io.WriteString(w, "data: [DONE]\n\n")
+					if flush != nil {
+						flush.Flush()
+					}
 				}
 				return
 			}
@@ -662,18 +676,21 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 	result, err := r.invokeBackend(callCtx, modelID, backend, enriched, opts, effectiveTools, samplingRequested(input))
 	if err == nil && (result.Content != "" || len(result.ToolCalls) > 0) {
 		r.registry.RecordSuccess(modelID)
-	} else if req.Context().Err() == nil {
+	} else if callCtx.Err() == nil {
 		if !IsNonFallbackError(err) {
 			r.registry.RecordFailure(modelID)
 		}
 		if os.Getenv("EVR_AUTO_FALLBACK") != "0" && !IsNonFallbackError(err) {
 			for _, fallbackID := range r.registry.FallbackCandidates(modelID, len(effectiveTools) > 0) {
+				if callCtx.Err() != nil {
+					break
+				}
 				fbBackend, ok := r.registry.Get(fallbackID)
 				if !ok {
 					continue
 				}
 				logActivity("[FALLBACK] %s -> %s (err=%v)", modelID, fallbackID, err)
-				fbResult, fbErr := r.invokeBackend(req.Context(), fallbackID, fbBackend, enriched, opts, effectiveTools, samplingRequested(input))
+				fbResult, fbErr := r.invokeBackend(callCtx, fallbackID, fbBackend, enriched, opts, effectiveTools, samplingRequested(input))
 				if fbErr == nil && (fbResult.Content != "" || len(fbResult.ToolCalls) > 0) {
 					r.registry.RecordSuccess(fallbackID)
 					r.registry.RecordFallback()

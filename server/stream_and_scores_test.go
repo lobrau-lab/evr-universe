@@ -785,3 +785,49 @@ func TestTelemetrySummaryHealthState(t *testing.T) {
 		t.Fatalf("expected degraded at 3/8 failures, got %q", got)
 	}
 }
+
+type cutOffStreamBackend struct{}
+
+func (cutOffStreamBackend) Generate(context.Context, []Message) (string, error) {
+	return "", errors.New("buffered generate unused")
+}
+func (cutOffStreamBackend) GenerateChatStream(_ context.Context, _ []Message, _ GenerateOptions, _ json.RawMessage, onChunk func(StreamChunk) error) (ChatResult, error) {
+	if onChunk != nil {
+		if err := onChunk(StreamChunk{Role: "assistant", DeltaContent: "partial"}); err != nil {
+			return ChatResult{}, err
+		}
+	}
+	return ChatResult{Content: "partial"}, errors.New("upstream cut")
+}
+func (cutOffStreamBackend) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+	return make([][]float32, len(inputs)), nil
+}
+func (cutOffStreamBackend) Snapshot() ([]byte, error) { return nil, errors.New("unsupported") }
+func (cutOffStreamBackend) Restore([]byte) error      { return errors.New("unsupported") }
+
+func TestStreamErrorAfterHeadersEmitsErrorAndDone(t *testing.T) {
+	reg := NewProviderRegistry("cut-stream", cutOffStreamBackend{})
+	handler := NewRouterWithRegistry(reg, "tok", nil, nil)
+	body, _ := json.Marshal(map[string]any{
+		"model":    "cut-stream",
+		"stream":   true,
+		"messages": []map[string]string{{"role": "user", "content": "hi"}},
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	raw := rec.Body.String()
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected SSE 200 after headers, got %d: %s", rec.Code, raw)
+	}
+	if !strings.Contains(raw, `"partial"`) {
+		t.Fatalf("expected partial delta before cutoff, got:\n%s", raw)
+	}
+	if !strings.Contains(raw, `"upstream cut"`) {
+		t.Fatalf("expected SSE error frame, got:\n%s", raw)
+	}
+	if !strings.HasSuffix(raw, "data: [DONE]\n\n") {
+		t.Fatalf("expected stream to end with [DONE], got:\n%s", raw)
+	}
+}

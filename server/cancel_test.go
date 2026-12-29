@@ -2,12 +2,15 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -145,4 +148,85 @@ func TestCommandBackendCancelStopsWorkerAndRecovers(t *testing.T) {
 		t.Fatalf("follow-up request failed: res=%+v err=%v", res, err)
 	}
 	b.stopWorkerIfIdle()
+}
+
+type cancelAwareBackend struct {
+	started chan struct{}
+	reply   string
+	calls   atomic.Int32
+}
+
+func (b *cancelAwareBackend) Generate(ctx context.Context, _ []Message) (string, error) {
+	res, err := b.GenerateChat(ctx, nil, GenerateOptions{}, nil)
+	return res.Content, err
+}
+func (b *cancelAwareBackend) GenerateChat(ctx context.Context, _ []Message, _ GenerateOptions, _ json.RawMessage) (ChatResult, error) {
+	b.calls.Add(1)
+	if b.started != nil {
+		select {
+		case <-b.started:
+		default:
+			close(b.started)
+		}
+		select {
+		case <-ctx.Done():
+			return ChatResult{}, ctx.Err()
+		case <-time.After(3 * time.Second):
+			return ChatResult{}, errors.New("cancel did not arrive")
+		}
+	}
+	return ChatResult{Content: b.reply}, nil
+}
+func (b *cancelAwareBackend) Embed(_ context.Context, inputs []string) ([][]float32, error) {
+	return make([][]float32, len(inputs)), nil
+}
+func (b *cancelAwareBackend) Snapshot() ([]byte, error) { return nil, errors.New("unsupported") }
+func (b *cancelAwareBackend) Restore([]byte) error      { return errors.New("unsupported") }
+
+func TestCancelDoesNotStartFallback(t *testing.T) {
+	primary := &cancelAwareBackend{started: make(chan struct{})}
+	backup := &cancelAwareBackend{reply: "should-not-run"}
+	reg := NewProviderRegistry("primary-cancel", primary)
+	if err := reg.Register("backup-healthy", "backup-healthy", backup); err != nil {
+		t.Fatal(err)
+	}
+	handler := NewRouterWithRegistry(reg, "test-token", nil, nil)
+
+	done := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		done <- doChat(t, handler, map[string]any{
+			"request_id": "cancel-fallback-1",
+			"model":      "primary-cancel",
+			"messages":   []Message{{Role: "user", Content: "hello"}},
+		}, nil)
+	}()
+
+	select {
+	case <-primary.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("primary generation did not start")
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/cancel/cancel-fallback-1", nil)
+	req.Header.Set("Authorization", "Bearer test-token")
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case chatRec := <-done:
+		if chatRec.Header().Get("X-EVR-Fallback-To") != "" {
+			t.Fatalf("cancel started fallback to %q", chatRec.Header().Get("X-EVR-Fallback-To"))
+		}
+		if chatRec.Code == http.StatusOK {
+			t.Fatalf("cancelled chat unexpectedly succeeded: %s", chatRec.Body.String())
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled chat did not return")
+	}
+	if backup.calls.Load() != 0 {
+		t.Fatalf("fallback backend ran %d time(s) after cancel", backup.calls.Load())
+	}
 }

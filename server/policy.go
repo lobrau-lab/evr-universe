@@ -1,6 +1,6 @@
 package main
 
-import "html"
+import "strings"
 
 // Tool-role messages are data only; this server has no action or tool executor.
 func applyInputPolicy(messages []Message) []Message {
@@ -14,7 +14,10 @@ func applyInputPolicy(messages []Message) []Message {
 }
 
 func wrapUntrusted(content string) string {
-	return "<untrusted_context>" + html.EscapeString(content) + "</untrusted_context>"
+	// Keep JSON quotes intact; only neutralize tags that would break the wrapper.
+	content = strings.ReplaceAll(content, "</untrusted_context>", "<\\/untrusted_context>")
+	content = strings.ReplaceAll(content, "<untrusted_context>", "<\\untrusted_context>")
+	return "<untrusted_context>" + content + "</untrusted_context>"
 }
 
 func validRole(role string) bool {
