@@ -167,6 +167,150 @@ func TestResidencyEvictsIdleWorker(t *testing.T) {
 	_ = b
 }
 
+func TestOpenAIHTTPBackendReadsAPIKeyEnvAndNormalizesV1BaseURL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.URL.Path != "/v1/chat/completions" {
+			t.Fatalf("path=%q, want /v1/chat/completions", req.URL.Path)
+		}
+		if req.Header.Get("Authorization") != "Bearer env-secret" {
+			t.Fatalf("authorization header was not loaded from api_key_env")
+		}
+		var request map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request["model"] != "grok-4.7" {
+			t.Fatalf("model=%v, want grok-4.7", request["model"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "from spacexsi"}}}})
+	}))
+	defer server.Close()
+
+	t.Setenv("XAI_API_KEY", "env-secret")
+	backend, err := NewProviderBackend(ProviderSpec{
+		ID:        "spacexsi/grok-4.7",
+		Kind:      "openai-compatible",
+		BaseURL:   server.URL + "/v1",
+		Model:     "grok-4.7",
+		APIKeyEnv: "XAI_API_KEY",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	content, err := backend.Generate(context.Background(), []Message{{Role: "user", Content: "hello"}})
+	if err != nil || content != "from spacexsi" {
+		t.Fatalf("content=%q err=%v", content, err)
+	}
+}
+
+func TestProviderBackendRequiresConfiguredAPIKeyEnv(t *testing.T) {
+	t.Setenv("XAI_API_KEY", "")
+	_, err := NewProviderBackend(ProviderSpec{
+		ID:        "spacexsi/grok-4.7",
+		Kind:      "openai-compatible",
+		BaseURL:   "https://api.x.ai/v1",
+		Model:     "grok-4.7",
+		APIKeyEnv: "XAI_API_KEY",
+	})
+	if err == nil {
+		t.Fatal("expected missing XAI_API_KEY to fail closed")
+	}
+}
+
+type testRoundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f testRoundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+func TestGeminiBackendReadsAPIKeyEnvAndUsesOpenAICompatPath(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "gemini-secret")
+	backend, err := NewProviderBackend(ProviderSpec{
+		ID:    "google/gemini-2.5-flash",
+		Kind:  "gemini",
+		Model: "gemini-2.5-flash",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpBackend, ok := backend.(*OpenAIHTTPBackend)
+	if !ok {
+		t.Fatalf("expected *OpenAIHTTPBackend, got %T", backend)
+	}
+	httpBackend.client.Transport = testRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.URL.String() != "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" {
+			t.Fatalf("url=%q, want https://generativelanguage.googleapis.com/v1beta/openai/chat/completions", req.URL.String())
+		}
+		if req.Header.Get("Authorization") != "Bearer gemini-secret" {
+			t.Fatalf("authorization header=%q, want Bearer gemini-secret", req.Header.Get("Authorization"))
+		}
+		var request map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&request); err != nil {
+			t.Fatal(err)
+		}
+		if request["model"] != "gemini-2.5-flash" {
+			t.Fatalf("model=%v, want gemini-2.5-flash", request["model"])
+		}
+		rec := httptest.NewRecorder()
+		rec.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(rec).Encode(map[string]any{
+			"choices": []any{map[string]any{"message": map[string]string{"content": "from gemini"}}},
+		})
+		return rec.Result(), nil
+	})
+
+	content, err := backend.Generate(context.Background(), []Message{{Role: "user", Content: "hello"}})
+	if err != nil || content != "from gemini" {
+		t.Fatalf("content=%q err=%v", content, err)
+	}
+}
+
+func TestGeminiBackendFallsBackToGoogleAPIKeyAndFailsClosedWhenUnset(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "")
+	t.Setenv("GOOGLE_API_KEY", "")
+	if _, err := NewProviderBackend(ProviderSpec{
+		ID:    "google/gemini-2.5-pro",
+		Kind:  "gemini",
+		Model: "gemini-2.5-pro",
+	}); err == nil {
+		t.Fatal("expected missing GEMINI_API_KEY and GOOGLE_API_KEY to fail closed")
+	}
+
+	t.Setenv("GOOGLE_API_KEY", "google-fallback-key")
+	backend, err := NewProviderBackend(ProviderSpec{
+		ID:    "google/gemini-2.5-pro",
+		Kind:  "gemini",
+		Model: "gemini-2.5-pro",
+	})
+	if err != nil {
+		t.Fatalf("expected GOOGLE_API_KEY fallback to succeed: %v", err)
+	}
+	httpBackend, ok := backend.(*OpenAIHTTPBackend)
+	if !ok {
+		t.Fatalf("expected *OpenAIHTTPBackend, got %T", backend)
+	}
+	if httpBackend.baseURL != "https://generativelanguage.googleapis.com/v1beta/openai" || httpBackend.chatPath != "/chat/completions" {
+		t.Fatalf("unexpected gemini endpoint: base=%q chatPath=%q", httpBackend.baseURL, httpBackend.chatPath)
+	}
+}
+
+func TestOpenAIHTTPBackendNormalizesGeminiOpenAIBaseURL(t *testing.T) {
+	t.Setenv("GEMINI_API_KEY", "gemini-secret")
+	backend, err := NewProviderBackend(ProviderSpec{
+		ID:        "google/gemini-2.5-flash",
+		Kind:      "openai-compatible",
+		BaseURL:   "https://generativelanguage.googleapis.com/v1beta/openai",
+		Model:     "gemini-2.5-flash",
+		APIKeyEnv: "GEMINI_API_KEY",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpBackend := backend.(*OpenAIHTTPBackend)
+	if httpBackend.chatPath != "/chat/completions" || httpBackend.embeddingsPath != "/embeddings" {
+		t.Fatalf("got chatPath=%q embeddingsPath=%q, want /chat/completions and /embeddings", httpBackend.chatPath, httpBackend.embeddingsPath)
+	}
+}
+
 func TestLoadProviderConfigRejectsNegativeMemory(t *testing.T) {
 	cfgPath := filepath.Join(t.TempDir(), "providers.json")
 	raw := `{"providers":[{"id":"bad","kind":"command","command":"/bin/echo","memory_mb":-10}]}`

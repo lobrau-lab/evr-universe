@@ -33,6 +33,30 @@
         "/absolute/path/to/evr-universe/server/adapters/engram_provider.py"
       ],
       "timeout_seconds": 300
+    },
+    {
+      "id": "spacexsi/grok-4.7",
+      "kind": "openai-compatible",
+      "base_url": "https://api.x.ai/v1",
+      "model": "grok-4.7",
+      "api_key_env": "XAI_API_KEY",
+      "timeout_seconds": 300
+    },
+    {
+      "id": "google/gemini-2.5-flash",
+      "kind": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model": "gemini-2.5-flash",
+      "api_key_env": "GEMINI_API_KEY",
+      "timeout_seconds": 300
+    },
+    {
+      "id": "google/gemini-2.5-pro",
+      "kind": "gemini",
+      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+      "model": "gemini-2.5-pro",
+      "api_key_env": "GEMINI_API_KEY",
+      "timeout_seconds": 300
     }
   ]
 }

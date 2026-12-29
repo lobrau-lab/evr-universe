@@ -703,12 +703,32 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 }
 
 func NewProviderBackend(spec ProviderSpec) (BackendEngine, error) {
-	if spec.APIKey == "" && spec.APIKeyEnv != "" {
-		spec.APIKey = os.Getenv(spec.APIKeyEnv)
-	}
 	kind := strings.ToLower(strings.TrimSpace(spec.Kind))
+	if kind == "gemini" || kind == "google-gemini" {
+		if strings.TrimSpace(spec.BaseURL) == "" {
+			spec.BaseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+		}
+		if strings.TrimSpace(spec.ChatPath) == "" {
+			spec.ChatPath = "/chat/completions"
+		}
+		if strings.TrimSpace(spec.EmbeddingsPath) == "" {
+			spec.EmbeddingsPath = "/embeddings"
+		}
+		if strings.TrimSpace(spec.APIKey) == "" && strings.TrimSpace(spec.APIKeyEnv) == "" {
+			spec.APIKeyEnv = "GEMINI_API_KEY"
+		}
+	}
+	if spec.APIKey == "" && spec.APIKeyEnv != "" {
+		spec.APIKey = strings.TrimSpace(os.Getenv(spec.APIKeyEnv))
+		if spec.APIKey == "" && spec.APIKeyEnv == "GEMINI_API_KEY" {
+			spec.APIKey = strings.TrimSpace(os.Getenv("GOOGLE_API_KEY"))
+		}
+		if spec.APIKey == "" {
+			return nil, fmt.Errorf("provider requires %s to be set", spec.APIKeyEnv)
+		}
+	}
 	switch kind {
-	case "openai", "openai-compatible", "http":
+	case "openai", "openai-compatible", "http", "gemini", "google-gemini":
 		return NewOpenAIHTTPBackend(spec)
 	case "command", "process":
 		return NewCommandBackend(spec)
@@ -745,16 +765,36 @@ func NewOpenAIHTTPBackend(spec ProviderSpec) (*OpenAIHTTPBackend, error) {
 	if spec.TimeoutSeconds > 0 {
 		timeout = time.Duration(spec.TimeoutSeconds) * time.Second
 	}
-	base := strings.TrimRight(spec.BaseURL, "/")
+	trimmedBase := strings.TrimRight(strings.TrimSpace(spec.BaseURL), "/")
 	chatPath := spec.ChatPath
 	if chatPath == "" {
-		chatPath = "/v1/chat/completions"
+		if strings.HasSuffix(trimmedBase, "/openai") {
+			chatPath = "/chat/completions"
+		} else {
+			chatPath = "/v1/chat/completions"
+		}
 	}
 	embeddingsPath := spec.EmbeddingsPath
 	if embeddingsPath == "" {
-		embeddingsPath = "/v1/embeddings"
+		if strings.HasSuffix(trimmedBase, "/openai") {
+			embeddingsPath = "/embeddings"
+		} else {
+			embeddingsPath = "/v1/embeddings"
+		}
 	}
+	base := normalizeOpenAIBaseURL(spec.BaseURL, chatPath)
 	return &OpenAIHTTPBackend{client: &http.Client{Timeout: timeout}, baseURL: base, chatPath: chatPath, embeddingsPath: embeddingsPath, model: spec.Model, apiKey: spec.APIKey, headers: spec.Headers}, nil
+}
+
+// normalizeOpenAIBaseURL accepts either a host root or a /v1-suffixed OpenAI
+// base URL. Default chat/embeddings paths already include /v1, so a trailing
+// /v1 on base_url would otherwise produce /v1/v1/....
+func normalizeOpenAIBaseURL(baseURL, chatPath string) string {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if strings.HasSuffix(base, "/v1") && strings.HasPrefix(chatPath, "/v1/") {
+		return strings.TrimSuffix(base, "/v1")
+	}
+	return base
 }
 
 func (b *OpenAIHTTPBackend) Generate(ctx context.Context, messages []Message) (string, error) {
