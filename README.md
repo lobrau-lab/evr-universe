@@ -94,7 +94,7 @@ Copy [providers.example.json](providers.example.json) to `providers.json` and po
 cp providers.example.json providers.json
 ```
 
-Optional remote SpaceXSI provider: keep the `spacexsi/grok-4.7` entry from the example, create a key at [console.x.ai](https://console.x.ai), and export it before starting `evrd`. The key stays in the server process via `api_key_env`; it is never returned by `/v1/models`.
+Optional remote SpaceXSI provider: keep the `spacexsi/grok-4.7` entry from the example, create a key at [console.x.ai](https://console.x.ai), and export it before starting `evrd`. The key stays in the server process via `api_key_env`; it is never returned by `/v1/models`. `evrd` talks to Grok through the Responses API (`/v1/responses`) with `prompt_cache_key` / `x-grok-conv-id` and `previous_response_id` session continuation. If `XAI_API_KEY` is unset, that provider is skipped at startup so local models still load.
 ```zsh
 export XAI_API_KEY="your_api_key"
 ```

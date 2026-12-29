@@ -40,7 +40,7 @@
       "base_url": "https://api.x.ai/v1",
       "model": "grok-4.7",
       "api_key_env": "XAI_API_KEY",
-      "timeout_seconds": 300
+      "timeout_seconds": 3600
     },
     {
       "id": "google/gemini-2.5-flash",

@@ -169,8 +169,8 @@ func TestResidencyEvictsIdleWorker(t *testing.T) {
 
 func TestOpenAIHTTPBackendReadsAPIKeyEnvAndNormalizesV1BaseURL(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		if req.URL.Path != "/v1/chat/completions" {
-			t.Fatalf("path=%q, want /v1/chat/completions", req.URL.Path)
+		if req.URL.Path != "/v1/responses" {
+			t.Fatalf("path=%q, want /v1/responses", req.URL.Path)
 		}
 		if req.Header.Get("Authorization") != "Bearer env-secret" {
 			t.Fatalf("authorization header was not loaded from api_key_env")
@@ -183,7 +183,11 @@ func TestOpenAIHTTPBackendReadsAPIKeyEnvAndNormalizesV1BaseURL(t *testing.T) {
 			t.Fatalf("model=%v, want grok-4.7", request["model"])
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"choices": []any{map[string]any{"message": map[string]string{"content": "from spacexsi"}}}})
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"id":     "resp_test",
+			"status": "completed",
+			"output": []any{map[string]any{"type": "message", "content": []any{map[string]any{"type": "output_text", "text": "from spacexsi"}}}},
+		})
 	}))
 	defer server.Close()
 
@@ -308,6 +312,25 @@ func TestOpenAIHTTPBackendNormalizesGeminiOpenAIBaseURL(t *testing.T) {
 	httpBackend := backend.(*OpenAIHTTPBackend)
 	if httpBackend.chatPath != "/chat/completions" || httpBackend.embeddingsPath != "/embeddings" {
 		t.Fatalf("got chatPath=%q embeddingsPath=%q, want /chat/completions and /embeddings", httpBackend.chatPath, httpBackend.embeddingsPath)
+	}
+}
+
+func TestLoadProviderConfigSkipsMissingRemoteAPIKey(t *testing.T) {
+	t.Setenv("XAI_API_KEY", "")
+	cfgPath := filepath.Join(t.TempDir(), "providers.json")
+	raw := `{"providers":[{"id":"spacexsi/grok-4.7","kind":"openai-compatible","base_url":"https://api.x.ai/v1","model":"grok-4.7","api_key_env":"XAI_API_KEY"},{"id":"local-http","kind":"openai-compatible","base_url":"http://127.0.0.1:9","model":"demo"}]}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	registry := NewProviderRegistry("evr-local", EchoEngine{})
+	if err := LoadProviderConfig(cfgPath, registry); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := registry.Get("spacexsi/grok-4.7"); ok {
+		t.Fatal("missing-key Grok provider should be skipped")
+	}
+	if _, ok := registry.Get("local-http"); !ok {
+		t.Fatal("local provider should still load when a remote key is missing")
 	}
 }
 
