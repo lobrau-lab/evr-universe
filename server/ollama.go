@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
@@ -158,12 +159,16 @@ func (r *Router) ollamaShow(w http.ResponseWriter, req *http.Request) {
 
 func (r *Router) ollamaPS(w http.ResponseWriter, _ *http.Request) {
 	snap := r.registry.ResidencyStats()
-	expires := time.Now().UTC().Add(5 * time.Minute).Format(time.RFC3339)
+	unloadOnIdle, idleTimeout, pinned := r.control.IdlePolicy()
 	models := make([]map[string]any, 0, len(snap.ActiveWorkers))
 	for _, id := range snap.ActiveWorkers {
 		sizeBytes := int64(r.registry.ModelMemoryMB(id)) * 1024 * 1024
 		sum := sha256.Sum256([]byte(id))
 		family, paramSize, quant := ollamaModelMeta(id)
+		expires := "0001-01-01T00:00:00Z"
+		if exp, ok := r.registry.ResidentExpiresAt(id, idleTimeout, unloadOnIdle, pinned); ok && !exp.IsZero() {
+			expires = exp.UTC().Format(time.RFC3339)
+		}
 		models = append(models, map[string]any{
 			"name":           id,
 			"model":          id,
@@ -206,7 +211,7 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 	messages := make([]Message, 0, len(input.Messages))
 	totalChars := 0
 	for _, m := range input.Messages {
-		if !validRole(m.Role) || len(m.Content) > maxTextBytes {
+		if !validRole(m.Role) || len(m.Content) > grokTextLimit(modelID) {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid message"})
 			return
 		}
@@ -250,8 +255,8 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 	if input.Options != nil {
 		if input.Options.NumPredict != nil && *input.Options.NumPredict > 0 {
 			n := *input.Options.NumPredict
-			if n > maxAllowedTokens {
-				n = maxAllowedTokens
+			if n > grokTokenLimit(modelID) {
+				n = grokTokenLimit(modelID)
 			}
 			opts.MaxTokens = n
 			canonicalReq.MaxTokens = &n
@@ -299,18 +304,164 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 		cacheKey = r.cache.Key(agentScope, modelID, canonicalReq)
 		if cached, ok := r.cache.Get(cacheKey); ok {
 			w.Header().Set("X-EVR-Cache", "HIT")
+			r.control.RecordUsage(req, modelID, cached, 0, "success", "", true)
 			r.writeOllamaChatResponse(w, modelID, cached, stream, 0)
 			return
 		}
 	}
 
-	callCtx := withSessionID(req.Context(), agentScope)
+	baseCtx := withSessionID(req.Context(), agentScope)
+	isBG := isBackgroundHTTPRequest(req)
+	if isBG {
+		baseCtx = withBackgroundPriority(baseCtx)
+	} else if preempted := r.inflight.CancelAllBackground(); preempted > 0 {
+		logActivity("[BG] preempted %d in-flight background request(s) for foreground ollama model=%s", preempted, modelID)
+	}
+	callCtx, cancelCall := context.WithCancel(baseCtx)
+	defer cancelCall()
+	var cleanupInflight func()
+	if isBG {
+		cleanupInflight = r.inflight.RegisterBackground(cancelCall, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	} else {
+		cleanupInflight = r.inflight.Register(cancelCall, strings.TrimSpace(req.Header.Get("X-EVR-Trace")))
+	}
+	defer cleanupInflight()
+
 	startedAt := time.Now()
+
+	// True incremental NDJSON streaming when stream=true and backend implements StreamingBackend.
+	if stream {
+		if sb, ok := backend.(StreamingBackend); ok {
+			releaseGlobal, globalErr := r.acquireGlobalSlot(callCtx)
+			if globalErr != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": globalErr.Error()})
+				return
+			}
+			defer releaseGlobal()
+			releaseGuard, guardErr := r.registry.AcquireMemoryGuard(callCtx, modelID)
+			if guardErr != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": guardErr.Error()})
+				return
+			}
+			defer releaseGuard()
+			unlockModel, slotErr := r.acquireModelSlot(callCtx, modelID)
+			if slotErr != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": slotErr.Error()})
+				return
+			}
+			defer unlockModel()
+
+			headersSent := false
+			flush, _ := w.(http.Flusher)
+			enc := json.NewEncoder(w)
+			enc.SetEscapeHTML(false)
+			ensureHeaders := func() {
+				if !headersSent {
+					w.Header().Set("Content-Type", "application/x-ndjson")
+					w.Header().Set("Cache-Control", "no-cache")
+					w.WriteHeader(http.StatusOK)
+					headersSent = true
+				}
+			}
+
+			streamRes, streamErr := sb.GenerateChatStream(callCtx, applyInputPolicy(messages), opts, effectiveTools, func(ch StreamChunk) error {
+				if ch.Done && ch.DeltaContent == "" && !hasToolCalls(ch.ToolCalls) {
+					return nil
+				}
+				ensureHeaders()
+				msg := ollamaMessage{
+					Role:    "assistant",
+					Content: ch.DeltaContent,
+				}
+				if hasToolCalls(ch.ToolCalls) {
+					msg.ToolCalls = openAIToOllamaToolCalls(ch.ToolCalls)
+				}
+				if err := enc.Encode(map[string]any{
+					"model":      modelID,
+					"created_at": time.Now().UTC().Format(time.RFC3339Nano),
+					"message":    msg,
+					"done":       false,
+				}); err != nil {
+					return err
+				}
+				if flush != nil {
+					flush.Flush()
+				}
+				return nil
+			})
+			elapsed := time.Since(startedAt)
+			if streamErr != nil {
+				r.registry.RecordFailure(modelID)
+				r.control.RecordUsage(req, modelID, streamRes, elapsed, "error", streamErr.Error(), false)
+				if !headersSent {
+					if IsUMAPressureError(streamErr) {
+						writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": streamErr.Error()})
+					} else {
+						writeJSON(w, http.StatusInternalServerError, map[string]string{"error": streamErr.Error()})
+					}
+				} else {
+					_ = enc.Encode(map[string]any{
+						"model":      modelID,
+						"created_at": time.Now().UTC().Format(time.RFC3339Nano),
+						"error":      streamErr.Error(),
+						"done":       true,
+					})
+					if flush != nil {
+						flush.Flush()
+					}
+				}
+				return
+			}
+			r.registry.RecordSuccess(modelID)
+			ensureHeaders()
+			doneReason := "stop"
+			finishReason := "stop"
+			if hasToolCalls(streamRes.ToolCalls) {
+				finishReason = "tool_calls"
+			} else if streamRes.Truncated {
+				doneReason = "length"
+				finishReason = "length"
+			}
+			promptTokens := streamRes.PromptTokens
+			if promptTokens <= 0 {
+				promptTokens = 1
+			}
+			evalTokens := streamRes.CompletionTokens
+			if evalTokens <= 0 && (len(streamRes.Content) > 0 || hasToolCalls(streamRes.ToolCalls)) {
+				evalTokens = max(1, (len(streamRes.Content)+len(streamRes.ToolCalls)+3)/4)
+			}
+			_ = enc.Encode(map[string]any{
+				"model":             modelID,
+				"created_at":        time.Now().UTC().Format(time.RFC3339Nano),
+				"message":           ollamaMessage{Role: "assistant", Content: ""},
+				"done":              true,
+				"done_reason":       doneReason,
+				"total_duration":    elapsed.Nanoseconds(),
+				"prompt_eval_count": promptTokens,
+				"eval_count":        evalTokens,
+			})
+			if flush != nil {
+				flush.Flush()
+			}
+			if cacheEligible {
+				r.cache.Set(cacheKey, modelID, streamRes)
+			}
+			r.telemetry.RecordWithRequest(req, modelID, messages, streamRes, finishReason, elapsed)
+			r.control.RecordUsage(req, modelID, streamRes, elapsed, "success", "", false)
+			return
+		}
+	}
+
 	result, err := r.invokeBackend(callCtx, modelID, backend, messages, opts, effectiveTools, samplingRequested(canonicalReq))
 	elapsed := time.Since(startedAt)
 	if err != nil {
 		r.registry.RecordFailure(modelID)
-		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		r.control.RecordUsage(req, modelID, result, elapsed, "error", err.Error(), false)
+		if IsUMAPressureError(err) {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
+		} else {
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
 		return
 	}
 	if result.Content == "" && len(result.ToolCalls) == 0 {
@@ -331,7 +482,8 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 	} else if result.Truncated {
 		finishReason = "length"
 	}
-	r.telemetry.Record(modelID, messages, result, finishReason, elapsed)
+	r.telemetry.RecordWithRequest(req, modelID, messages, result, finishReason, elapsed)
+	r.control.RecordUsage(req, modelID, result, elapsed, "success", "", false)
 	r.writeOllamaChatResponse(w, modelID, result, stream, elapsed)
 }
 

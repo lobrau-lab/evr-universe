@@ -342,6 +342,44 @@ func (cp *ControlPlane) mergeLoadedLocked(loaded ServerControlConfig) {
 	}
 }
 
+// IdlePolicy returns the live idle-unload configuration and pinned model set
+// used by the ProviderRegistry idle reaper and /api/ps expires_at reporting.
+func (cp *ControlPlane) IdlePolicy() (bool, time.Duration, map[string]bool) {
+	if cp == nil {
+		return false, 0, nil
+	}
+	cp.mu.RLock()
+	unload := cp.config.UnloadOnIdle
+	timeoutSec := cp.config.IdleTimeoutSeconds
+	pinned := make(map[string]bool, len(cp.config.PinnedModels))
+	for _, m := range cp.config.PinnedModels {
+		if m = strings.TrimSpace(m); m != "" {
+			pinned[m] = true
+		}
+	}
+	for m, ov := range cp.config.ModelOverrides {
+		if ov.KeepLoadedInRAM != nil && *ov.KeepLoadedInRAM {
+			pinned[m] = true
+		}
+	}
+	cp.mu.RUnlock()
+	if timeoutSec <= 0 {
+		return unload, 0, pinned
+	}
+	return unload, time.Duration(timeoutSec) * time.Second, pinned
+}
+
+// MaxConcurrentRequests returns the configured global concurrency limit.
+func (cp *ControlPlane) MaxConcurrentRequests() int {
+	if cp == nil {
+		return 0
+	}
+	cp.mu.RLock()
+	limit := cp.config.MaxConcurrentRequests
+	cp.mu.RUnlock()
+	return limit
+}
+
 func logSeverityRank(level string) int {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "trace":

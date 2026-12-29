@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -101,7 +102,7 @@ func main() {
 			log.Printf("native MLX scan complete (%s): %d registered, %d skipped", *modelRoot, len(mlxRegistered), len(mlxWarnings))
 		}
 	}
-	if providersPath := os.Getenv("EVR_PROVIDERS_FILE"); providersPath != "" {
+	if providersPath := discoverProvidersFile(); providersPath != "" {
 		if err := LoadProviderConfig(providersPath, registry); err != nil {
 			log.Fatal(err)
 		}
@@ -121,13 +122,21 @@ func main() {
 	if tStats := telemetry.Stats(); tStats.Enabled {
 		log.Printf("telemetry collector enabled -> %s", tStats.File)
 	}
-	handler := NewRouterWithTelemetry(registry, token, origins, executor, cache, telemetry)
+	control := NewControlPlaneFromEnv()
+	reaperCtx, cancelReaper := context.WithCancel(context.Background())
+	defer cancelReaper()
+	registry.StartIdleReaper(reaperCtx, 15*time.Second, control.IdlePolicy, func(reaped []string) {
+		msg := "idle-reaped resident worker(s): " + strings.Join(reaped, ", ")
+		log.Printf("%s", msg)
+		control.AddLog("info", "residency", msg)
+	})
+	handler := NewRouterWithControlPlane(registry, token, origins, executor, cache, telemetry, control)
 	handler = RateLimitMiddlewareForEnv(handler)
 	server := &http.Server{
 		Addr:              *addr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       15 * time.Second,
+		ReadTimeout:       60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    1 << 20,
 	}
@@ -136,14 +145,42 @@ func main() {
 	go func() {
 		sig := <-stopCh
 		log.Printf("received %s; shutting down EVR server gracefully", sig)
+		cancelReaper()
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	}()
 	log.Printf("EVR server listening on %s", *addr)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		registry.ShutdownAll()
 		log.Fatal(err)
 	}
+	if stopped := registry.ShutdownAll(); stopped > 0 {
+		log.Printf("gracefully stopped %d resident worker(s)", stopped)
+	}
+}
+
+// discoverProvidersFile returns EVR_PROVIDERS_FILE if set, or auto-discovers
+// the first existing providers.json from ~/.evr/providers.json,
+// <exeDir>/../providers.json, or ./providers.json.
+func discoverProvidersFile() string {
+	if raw, ok := os.LookupEnv("EVR_PROVIDERS_FILE"); ok {
+		return strings.TrimSpace(raw)
+	}
+	var candidates []string
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		candidates = append(candidates, filepath.Join(home, ".evr", "providers.json"))
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "..", "providers.json"))
+	}
+	candidates = append(candidates, "providers.json")
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	return ""
 }
 
 func validateListenAddr(addr string) error {

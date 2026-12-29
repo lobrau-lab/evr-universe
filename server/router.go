@@ -27,26 +27,85 @@ const maxTextBytes = 512 << 10
 const snapshotLimit = 32
 const maxAllowedTokens = 16384
 
+type concurrencyLimiter struct {
+	mu      sync.Mutex
+	active  int
+	waiters []chan struct{}
+}
+
+func (l *concurrencyLimiter) Acquire(ctx context.Context, limit int) (func(), error) {
+	if limit <= 0 {
+		return func() {}, nil
+	}
+	l.mu.Lock()
+	if l.active < limit {
+		l.active++
+		l.mu.Unlock()
+		var once sync.Once
+		return func() { once.Do(l.release) }, nil
+	}
+	ch := make(chan struct{})
+	l.waiters = append(l.waiters, ch)
+	l.mu.Unlock()
+
+	select {
+	case <-ch:
+		var once sync.Once
+		return func() { once.Do(l.release) }, nil
+	case <-ctx.Done():
+		l.mu.Lock()
+		removed := false
+		for i, w := range l.waiters {
+			if w == ch {
+				l.waiters = append(l.waiters[:i], l.waiters[i+1:]...)
+				removed = true
+				break
+			}
+		}
+		l.mu.Unlock()
+		if !removed {
+			l.release()
+		}
+		return nil, ctx.Err()
+	}
+}
+
+func (l *concurrencyLimiter) release() {
+	l.mu.Lock()
+	if len(l.waiters) > 0 {
+		next := l.waiters[0]
+		l.waiters = l.waiters[1:]
+		close(next)
+		l.mu.Unlock()
+		return
+	}
+	if l.active > 0 {
+		l.active--
+	}
+	l.mu.Unlock()
+}
+
 type Router struct {
-	registry     *ProviderRegistry
-	token        string
-	origins      map[string]bool
-	mu           sync.Mutex // guards snapshots/order only; never held during generation
-	modelLocksMu sync.Mutex
-	modelLocks   map[string]*sync.Mutex
-	snapshots    map[string][]byte
-	order        []string
-	executor     *ActionExecutor
-	cache        *ResponseCache
-	telemetry    *TelemetryCollector
-	events       *EventCollector
-	outcomes     *OutcomeStore
-	scores       *ScoreStore
-	umecp        *UMECPControlPlane
-	fastPath     *FastPathRouter
-	toolPruner   *ToolPruner
-	inflight     *InflightTracker
-	control      *ControlPlane
+	registry      *ProviderRegistry
+	token         string
+	origins       map[string]bool
+	mu            sync.Mutex // guards snapshots/order only; never held during generation
+	modelLocksMu  sync.Mutex
+	modelSlots    map[string]chan struct{}
+	globalLimiter concurrencyLimiter
+	snapshots     map[string][]byte
+	order         []string
+	executor      *ActionExecutor
+	cache         *ResponseCache
+	telemetry     *TelemetryCollector
+	events        *EventCollector
+	outcomes      *OutcomeStore
+	scores        *ScoreStore
+	umecp         *UMECPControlPlane
+	fastPath      *FastPathRouter
+	toolPruner    *ToolPruner
+	inflight      *InflightTracker
+	control       *ControlPlane
 }
 
 type chatRequest struct {
@@ -82,11 +141,18 @@ func NewRouterWithRegistry(registry *ProviderRegistry, token string, allowedOrig
 }
 
 func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor, cache *ResponseCache, telemetry *TelemetryCollector) http.Handler {
+	return NewRouterWithControlPlane(registry, token, allowedOrigins, executor, cache, telemetry, NewControlPlaneFromEnv())
+}
+
+func NewRouterWithControlPlane(registry *ProviderRegistry, token string, allowedOrigins []string, executor *ActionExecutor, cache *ResponseCache, telemetry *TelemetryCollector, control *ControlPlane) http.Handler {
+	if control == nil {
+		control = NewControlPlaneFromEnv()
+	}
 	r := &Router{
 		registry:   registry,
 		token:      token,
 		origins:    make(map[string]bool, len(allowedOrigins)),
-		modelLocks: make(map[string]*sync.Mutex),
+		modelSlots: make(map[string]chan struct{}),
 		snapshots:  make(map[string][]byte),
 		executor:   executor,
 		cache:      cache,
@@ -98,7 +164,7 @@ func NewRouterWithTelemetry(registry *ProviderRegistry, token string, allowedOri
 		fastPath:   NewFastPathRouterFromEnv(true),
 		toolPruner: NewToolPrunerFromEnv(true),
 		inflight:   NewInflightTracker(),
-		control:    NewControlPlaneFromEnv(),
+		control:    control,
 	}
 	for _, origin := range allowedOrigins {
 		if origin != "" {
@@ -195,26 +261,46 @@ func recoverPanics(next http.Handler) http.Handler {
 	})
 }
 
-// lockModel serializes requests per model ID instead of globally: unrelated
-// models (and re-entrant callbacks into a different model, e.g. Nova-Claw
-// calling back into evrd) can proceed concurrently, while a stateful native
-// backend is never driven re-entrantly for the same model.
-func (r *Router) lockModel(id string) func() {
+// acquireModelSlot serializes requests per model ID using a channel semaphore
+// so queued requests abort immediately when ctx is cancelled.
+func (r *Router) acquireModelSlot(ctx context.Context, id string) (func(), error) {
 	if id == "" {
 		id = r.registry.DefaultID()
 	}
 	r.modelLocksMu.Lock()
-	if r.modelLocks == nil {
-		r.modelLocks = make(map[string]*sync.Mutex)
+	if r.modelSlots == nil {
+		r.modelSlots = make(map[string]chan struct{})
 	}
-	lock, ok := r.modelLocks[id]
+	slot, ok := r.modelSlots[id]
 	if !ok {
-		lock = &sync.Mutex{}
-		r.modelLocks[id] = lock
+		slot = make(chan struct{}, 1)
+		r.modelSlots[id] = slot
 	}
 	r.modelLocksMu.Unlock()
-	lock.Lock()
-	return lock.Unlock
+	select {
+	case slot <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-slot }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// acquireGlobalSlot enforces control.MaxConcurrentRequests() with context
+// cancellation so queued clients never pile up unboundedly.
+func (r *Router) acquireGlobalSlot(ctx context.Context) (func(), error) {
+	limit := 0
+	if r.control != nil {
+		limit = r.control.MaxConcurrentRequests()
+	}
+	return r.globalLimiter.Acquire(ctx, limit)
+}
+
+// lockModel acquires the per-model slot without context cancellation (for
+// short non-inference operations like snapshot/rollback).
+func (r *Router) lockModel(id string) func() {
+	unlock, _ := r.acquireModelSlot(context.Background(), id)
+	return unlock
 }
 
 func (r *Router) authenticate(next http.Handler) http.Handler {
@@ -348,6 +434,12 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		writeError(w, http.StatusBadRequest, fmt.Sprintf("unsupported model %q", input.Model), "model_not_found")
 		return
 	}
+	limitModel := input.Model
+	if limitModel == "" {
+		limitModel = r.registry.DefaultID()
+	}
+	textLimit := grokTextLimit(limitModel)
+	tokenLimit := grokTokenLimit(limitModel)
 	if len(input.Messages) == 0 {
 		writeError(w, http.StatusBadRequest, "messages must be a non-empty array", "invalid_messages")
 		return
@@ -357,7 +449,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	for _, message := range input.Messages {
-		if !validRole(message.Role) || len(message.Content) > maxTextBytes {
+		if !validRole(message.Role) || len(message.Content) > textLimit {
 			writeError(w, http.StatusBadRequest, "invalid message", "invalid_request_error")
 			return
 		}
@@ -369,7 +461,7 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		RepetitionPenalty: 1.1,
 	}
 	if input.MaxTokens != nil {
-		if *input.MaxTokens <= 0 || *input.MaxTokens > maxAllowedTokens {
+		if *input.MaxTokens <= 0 || *input.MaxTokens > tokenLimit {
 			writeError(w, http.StatusBadRequest, "max_tokens out of range", "invalid_request_error")
 			return
 		}
@@ -549,13 +641,23 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
 				return
 			}
+			releaseGlobal, globalErr := r.acquireGlobalSlot(callCtx)
+			if globalErr != nil {
+				writeError(w, http.StatusServiceUnavailable, globalErr.Error(), "server_error")
+				return
+			}
+			defer releaseGlobal()
 			releaseGuard, guardErr := r.registry.AcquireMemoryGuard(callCtx, modelID)
 			if guardErr != nil {
 				writeError(w, http.StatusServiceUnavailable, guardErr.Error(), "server_error")
 				return
 			}
 			defer releaseGuard()
-			unlockModel := r.lockModel(modelID)
+			unlockModel, slotErr := r.acquireModelSlot(callCtx, modelID)
+			if slotErr != nil {
+				writeError(w, http.StatusServiceUnavailable, slotErr.Error(), "server_error")
+				return
+			}
 			defer unlockModel()
 
 			headersSent := false
@@ -792,13 +894,22 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 }
 
 func (r *Router) invokeBackend(ctx context.Context, modelID string, backend BackendEngine, enriched []Message, opts GenerateOptions, tools json.RawMessage, withSampling bool) (ChatResult, error) {
+	releaseGlobal, err := r.acquireGlobalSlot(ctx)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	defer releaseGlobal()
+
 	releaseGuard, err := r.registry.AcquireMemoryGuard(ctx, modelID)
 	if err != nil {
 		return ChatResult{}, err
 	}
 	defer releaseGuard()
 
-	unlockModel := r.lockModel(modelID)
+	unlockModel, err := r.acquireModelSlot(ctx, modelID)
+	if err != nil {
+		return ChatResult{}, err
+	}
 	defer unlockModel()
 
 	if tb, ok := backend.(ToolBackend); ok {
@@ -971,7 +1082,11 @@ func (r *Router) embeddings(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 	}
-	unlockModel := r.lockModel(input.Model)
+	unlockModel, slotErr := r.acquireModelSlot(req.Context(), input.Model)
+	if slotErr != nil {
+		writeError(w, http.StatusServiceUnavailable, slotErr.Error(), "server_error")
+		return
+	}
 	vectors, err := backend.Embed(req.Context(), texts)
 	unlockModel()
 	if err != nil {

@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -511,6 +512,140 @@ func (r *ProviderRegistry) releaseResident(id string) {
 	delete(r.residents, id)
 }
 
+// ReapIdleResidents evicts resident workers that have been idle for at least
+// idleTimeout and are not in the pinned set. Busy workers (whose stop hook
+// returns false) are skipped and left resident.
+func (r *ProviderRegistry) ReapIdleResidents(idleTimeout time.Duration, pinned map[string]bool) []string {
+	if r == nil || idleTimeout <= 0 {
+		return nil
+	}
+	type candidate struct {
+		id   string
+		stop func() bool
+	}
+	now := time.Now()
+	r.residencyMu.Lock()
+	var candidates []candidate
+	for id, w := range r.residents {
+		if pinned[id] {
+			continue
+		}
+		if now.Sub(w.lastUsed) >= idleTimeout {
+			candidates = append(candidates, candidate{id: id, stop: w.stop})
+		}
+	}
+	r.residencyMu.Unlock()
+
+	var reaped []string
+	for _, c := range candidates {
+		if c.stop != nil && c.stop() {
+			r.residencyMu.Lock()
+			if _, stillPresent := r.residents[c.id]; stillPresent {
+				delete(r.residents, c.id)
+				r.evictions++
+			}
+			r.residencyMu.Unlock()
+			reaped = append(reaped, c.id)
+		}
+	}
+	sort.Strings(reaped)
+	return reaped
+}
+
+// ResidentExpiresAt returns the projected idle-unload timestamp for a resident
+// model. Returns (zero, true) if resident and pinned/non-expiring, or (zero, false)
+// if not currently resident.
+func (r *ProviderRegistry) ResidentExpiresAt(id string, idleTimeout time.Duration, unloadOnIdle bool, pinned map[string]bool) (time.Time, bool) {
+	if r == nil {
+		return time.Time{}, false
+	}
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	w, ok := r.residents[id]
+	if !ok {
+		return time.Time{}, false
+	}
+	if !unloadOnIdle || idleTimeout <= 0 || pinned[id] {
+		return time.Time{}, true
+	}
+	return w.lastUsed.Add(idleTimeout), true
+}
+
+// StartIdleReaper launches a background goroutine that periodically checks
+// resident workers against the live idle policy and unloads expired ones.
+func (r *ProviderRegistry) StartIdleReaper(ctx context.Context, interval time.Duration, policyFn func() (bool, time.Duration, map[string]bool), onReap func([]string)) {
+	if r == nil || policyFn == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = 15 * time.Second
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				unload, timeout, pinned := policyFn()
+				if !unload || timeout <= 0 {
+					continue
+				}
+				if reaped := r.ReapIdleResidents(timeout, pinned); len(reaped) > 0 && onReap != nil {
+					onReap(reaped)
+				}
+			}
+		}
+	}()
+}
+
+// ShutdownAll cleanly stops all persistent worker processes and unloads native
+// backends so evrd exits with zero orphan child processes.
+func (r *ProviderRegistry) ShutdownAll() int {
+	if r == nil {
+		return 0
+	}
+	r.mu.RLock()
+	backends := make(map[string]BackendEngine, len(r.models))
+	for id, b := range r.models {
+		backends[id] = b
+	}
+	r.mu.RUnlock()
+
+	stopped := 0
+	handled := make(map[string]bool)
+	for id, b := range backends {
+		if cb, ok := b.(*CommandBackend); ok {
+			if cb.Shutdown() {
+				stopped++
+			}
+			handled[id] = true
+		} else if u, ok := b.(interface{ Unload() error }); ok {
+			_ = u.Unload()
+			handled[id] = true
+		}
+	}
+
+	r.residencyMu.Lock()
+	remaining := make(map[string]*residentWorker, len(r.residents))
+	for id, w := range r.residents {
+		remaining[id] = w
+		delete(r.residents, id)
+	}
+	r.residencyMu.Unlock()
+
+	for id, w := range remaining {
+		if handled[id] {
+			continue
+		}
+		if w != nil && w.stop != nil && w.stop() {
+			stopped++
+		}
+	}
+	return stopped
+}
+
 // reserveResident registers a worker about to start, evicting
 // least-recently-used idle workers until the new worker fits the budget
 // (when possible). Busy workers (stop reports false) are left resident.
@@ -679,8 +814,23 @@ func LoadProviderConfig(path string, registry *ProviderRegistry) error {
 		if _, exists := registry.Get(spec.ID); exists {
 			continue
 		}
+		kind := strings.ToLower(strings.TrimSpace(spec.Kind))
+		if (kind == "command" || kind == "process") && strings.TrimSpace(spec.Command) != "" {
+			if _, lookErr := exec.LookPath(strings.TrimSpace(spec.Command)); lookErr != nil {
+				log.Printf("skipping provider %q: command %q not found: %v", spec.ID, spec.Command, lookErr)
+				continue
+			}
+		}
 		backend, err := NewProviderBackend(spec)
 		if err != nil {
+			if spec.APIKeyEnv != "" && strings.Contains(err.Error(), "to be set") {
+				log.Printf("skipping provider %q: %v", spec.ID, err)
+				continue
+			}
+			if kind == "gguf-native" && errors.Is(err, os.ErrNotExist) {
+				log.Printf("skipping provider %q: model_path missing: %v", spec.ID, err)
+				continue
+			}
 			return fmt.Errorf("provider %q: %w", spec.ID, err)
 		}
 		if cb, ok := backend.(*CommandBackend); ok {
@@ -728,7 +878,12 @@ func NewProviderBackend(spec ProviderSpec) (BackendEngine, error) {
 		}
 	}
 	switch kind {
-	case "openai", "openai-compatible", "http", "gemini", "google-gemini":
+	case "openai", "openai-compatible", "http":
+		if isGrokProvider(spec) {
+			return NewGrokResponsesBackend(spec)
+		}
+		return NewOpenAIHTTPBackend(spec)
+	case "gemini", "google-gemini":
 		return NewOpenAIHTTPBackend(spec)
 	case "command", "process":
 		return NewCommandBackend(spec)
@@ -1364,6 +1519,49 @@ func (b *CommandBackend) stopWorkerIfIdle() bool {
 	return true
 }
 
+// Shutdown cleanly stops the persistent worker process (if running) during
+// graceful server shutdown.
+func (b *CommandBackend) Shutdown() bool {
+	b.workerMu.Lock()
+	defer b.workerMu.Unlock()
+	if b.worker == nil {
+		return false
+	}
+	b.killWorkerLocked()
+	return true
+}
+
+// drainStreamToFinalFrame reads any remaining buffered delta lines after a
+// SIGUSR1 cooperative cancel until the worker emits its terminal frame
+// (done=true, error, or non-delta line). Returns true if the stream resynced
+// cleanly before the grace deadline so the warm worker can be reused.
+func drainStreamToFinalFrame(worker *commandWorker, firstLine string, grace time.Duration) bool {
+	isTerminal := func(line string) bool {
+		var resp commandResponse
+		if err := json.Unmarshal([]byte(line), &resp); err != nil {
+			return false
+		}
+		return resp.Done || resp.Error != "" || resp.Delta == ""
+	}
+	if firstLine != "" && isTerminal(firstLine) {
+		return true
+	}
+	if grace <= 0 {
+		grace = 1000 * time.Millisecond
+	}
+	drainCtx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+	for {
+		line, err := worker.readLine(drainCtx)
+		if err != nil {
+			return false
+		}
+		if isTerminal(line) {
+			return true
+		}
+	}
+}
+
 const defaultModelGateScript = "/Users/tk/projects/umep/storage/model_gate.py"
 
 func (b *CommandBackend) modelDirForGate() string {
@@ -1722,13 +1920,18 @@ func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Mess
 			retryAttempt   bool
 		)
 		for {
-			line, err := worker.readLine(ctx)
+			line, keptAlive, err := worker.readLineCooperative(ctx, 1000*time.Millisecond)
 			if err != nil {
 				lastErr = err
-				b.killWorkerLocked()
 				if ctx.Err() != nil {
+					if !keptAlive || !drainStreamToFinalFrame(worker, line, 1000*time.Millisecond) {
+						b.killWorkerLocked()
+					} else if b.registry != nil {
+						b.registry.touchResident(b.specID)
+					}
 					return ChatResult{}, ctx.Err()
 				}
+				b.killWorkerLocked()
 				if !emittedContent && attempt == 0 {
 					retryAttempt = true
 					break
@@ -1761,7 +1964,12 @@ func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Mess
 				emittedContent = true
 				if onChunk != nil {
 					if err := onChunk(StreamChunk{DeltaContent: response.Delta}); err != nil {
-						b.killWorkerLocked()
+						if worker.cmd != nil && worker.cmd.Process != nil {
+							_ = worker.cmd.Process.Signal(syscall.SIGUSR1)
+						}
+						if !drainStreamToFinalFrame(worker, "", 1000*time.Millisecond) {
+							b.killWorkerLocked()
+						}
 						return ChatResult{}, err
 					}
 				}
