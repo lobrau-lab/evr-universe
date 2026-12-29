@@ -179,6 +179,9 @@ func NewRouterWithControlPlane(registry *ProviderRegistry, token string, allowed
 	mux.Handle("GET /v1/stats", r.authenticate(http.HandlerFunc(r.stats)))
 	mux.Handle("GET /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
 	mux.Handle("POST /v1/settings", r.authenticate(http.HandlerFunc(r.settings)))
+	mux.Handle("GET /v1/fastpath/proposals", r.authenticate(http.HandlerFunc(r.fastPathProposals)))
+	mux.Handle("POST /v1/fastpath/proposals/approve", r.authenticate(http.HandlerFunc(r.fastPathApproveProposal)))
+	mux.Handle("POST /v1/fastpath/proposals/reject", r.authenticate(http.HandlerFunc(r.fastPathRejectProposal)))
 	mux.Handle("GET /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("POST /v1/telemetry/events", r.authenticate(http.HandlerFunc(r.telemetryEvents)))
 	mux.Handle("GET /v1/telemetry/outcomes", r.authenticate(http.HandlerFunc(r.telemetryOutcomes)))
@@ -370,11 +373,12 @@ func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
 }
 
 type settingsPatch struct {
-	CacheEnabled      *bool `json:"cache_enabled,omitempty"`
-	CacheTTLSeconds   *int  `json:"cache_ttl_seconds,omitempty"`
-	CachePromoteHits  *int  `json:"cache_promote_hits,omitempty"`
-	FastPathEnabled   *bool `json:"fastpath_enabled,omitempty"`
-	ResidencyBudgetMB *int  `json:"residency_budget_mb,omitempty"`
+	CacheEnabled        *bool `json:"cache_enabled,omitempty"`
+	CacheTTLSeconds     *int  `json:"cache_ttl_seconds,omitempty"`
+	CachePromoteHits    *int  `json:"cache_promote_hits,omitempty"`
+	FastPathEnabled     *bool `json:"fastpath_enabled,omitempty"`
+	FastPathAutoPromote *bool `json:"fastpath_auto_promote,omitempty"`
+	ResidencyBudgetMB   *int  `json:"residency_budget_mb,omitempty"`
 }
 
 func (r *Router) settings(w http.ResponseWriter, req *http.Request) {
@@ -404,6 +408,9 @@ func (r *Router) settings(w http.ResponseWriter, req *http.Request) {
 		if patch.FastPathEnabled != nil && r.fastPath != nil {
 			r.fastPath.SetEnabled(*patch.FastPathEnabled)
 		}
+		if patch.FastPathAutoPromote != nil && r.fastPath != nil {
+			r.fastPath.SetAutoPromote(*patch.FastPathAutoPromote)
+		}
 		if patch.ResidencyBudgetMB != nil && r.registry != nil {
 			if *patch.ResidencyBudgetMB < 4096 || *patch.ResidencyBudgetMB > 28672 {
 				writeError(w, http.StatusBadRequest, "residency_budget_mb must be between 4096 and 28672", "invalid_request_error")
@@ -414,13 +421,75 @@ func (r *Router) settings(w http.ResponseWriter, req *http.Request) {
 	}
 	fpStats := r.fastPath.Stats()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"cache_enabled":       r.cache.Enabled(),
-		"cache_ttl_seconds":   r.cache.TTLSeconds(),
-		"cache_promote_hits":  r.cache.PromoteHits(),
-		"fastpath_enabled":    fpStats.Enabled,
-		"promoted_rules":      fpStats.PromotedRules,
-		"residency_budget_mb": r.registry.ResidencyBudgetMB(),
+		"cache_enabled":         r.cache.Enabled(),
+		"cache_ttl_seconds":     r.cache.TTLSeconds(),
+		"cache_promote_hits":    r.cache.PromoteHits(),
+		"fastpath_enabled":      fpStats.Enabled,
+		"fastpath_auto_promote": fpStats.AutoPromote,
+		"promoted_rules":        fpStats.PromotedRules,
+		"pending_proposals":     fpStats.PendingProposals,
+		"residency_budget_mb":   r.registry.ResidencyBudgetMB(),
 	})
+}
+
+func (r *Router) fastPathProposals(w http.ResponseWriter, _ *http.Request) {
+	proposals := r.fastPath.ListProposals()
+	if proposals == nil {
+		proposals = []FastPathProposal{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"auto_promote": r.fastPath.AutoPromote(),
+		"count":        len(proposals),
+		"proposals":    proposals,
+	})
+}
+
+func (r *Router) fastPathApproveProposal(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Key    string `json:"key"`
+		Prompt string `json:"prompt"`
+	}
+	if err := decodeBody(w, req, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid proposal approval JSON", "invalid_request_error")
+		return
+	}
+	target := strings.TrimSpace(body.Key)
+	if target == "" {
+		target = strings.TrimSpace(body.Prompt)
+	}
+	if target == "" {
+		writeError(w, http.StatusBadRequest, "key or prompt is required", "invalid_request_error")
+		return
+	}
+	if !r.fastPath.ApproveProposal(target) {
+		writeError(w, http.StatusNotFound, "proposal not found", "not_found_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"approved": true, "target": target})
+}
+
+func (r *Router) fastPathRejectProposal(w http.ResponseWriter, req *http.Request) {
+	var body struct {
+		Key    string `json:"key"`
+		Prompt string `json:"prompt"`
+	}
+	if err := decodeBody(w, req, &body); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid proposal rejection JSON", "invalid_request_error")
+		return
+	}
+	target := strings.TrimSpace(body.Key)
+	if target == "" {
+		target = strings.TrimSpace(body.Prompt)
+	}
+	if target == "" {
+		writeError(w, http.StatusBadRequest, "key or prompt is required", "invalid_request_error")
+		return
+	}
+	if !r.fastPath.RejectProposal(target) {
+		writeError(w, http.StatusNotFound, "proposal not found", "not_found_error")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"rejected": true, "target": target})
 }
 
 func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
@@ -571,10 +640,18 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				!hasToolCalls(cached.ToolCalls) &&
 				!cached.Truncated &&
 				len(input.Messages) <= 2 {
-				if prompt := lastUserContent(input.Messages); prompt != "" && r.fastPath.PromoteRule(prompt, cached.Content) {
-					r.cache.MarkPromoted(cacheKey)
-					w.Header().Set("X-EVR-Promoted-Rule", "1")
-					logActivity("[FASTPATH] promoted cache hit -> 0-token rule (%d hits): %q", hitCount, previewText(prompt, 120))
+				if prompt := lastUserContent(input.Messages); prompt != "" {
+					if r.fastPath.AutoPromote() {
+						if r.fastPath.PromoteRule(prompt, cached.Content) {
+							r.cache.MarkPromoted(cacheKey)
+							w.Header().Set("X-EVR-Promoted-Rule", "1")
+							logActivity("[FASTPATH] promoted cache hit -> 0-token rule (%d hits): %q", hitCount, previewText(prompt, 120))
+						}
+					} else if r.fastPath.ProposeRule(prompt, cached.Content, hitCount) {
+						r.cache.MarkPromoted(cacheKey)
+						w.Header().Set("X-EVR-Proposed-Rule", "1")
+						logActivity("[FASTPATH] queued cache hit -> rule proposal (%d hits, awaiting approval): %q", hitCount, previewText(prompt, 120))
+					}
 				}
 			}
 			finishReason := "stop"

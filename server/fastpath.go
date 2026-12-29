@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,20 +23,32 @@ type FastPathResult struct {
 	Content string
 }
 
+type FastPathProposal struct {
+	Key        string `json:"key"`
+	Prompt     string `json:"prompt"`
+	Reply      string `json:"reply"`
+	Hits       int    `json:"hits"`
+	ProposedAt string `json:"proposed_at"`
+}
+
 type FastPathStats struct {
-	Enabled       bool             `json:"enabled"`
-	Hits          int64            `json:"hits"`
-	PromotedRules int              `json:"promoted_rules"`
-	ByRule        map[string]int64 `json:"by_rule,omitempty"`
-	ByPathway     map[string]int64 `json:"by_pathway,omitempty"`
+	Enabled          bool             `json:"enabled"`
+	AutoPromote      bool             `json:"auto_promote"`
+	Hits             int64            `json:"hits"`
+	PromotedRules    int              `json:"promoted_rules"`
+	PendingProposals int              `json:"pending_proposals"`
+	ByRule           map[string]int64 `json:"by_rule,omitempty"`
+	ByPathway        map[string]int64 `json:"by_pathway,omitempty"`
 }
 
 // FastPathRouter evaluates a flat, ordered set of deterministic zero-compute
 // short-circuits before waking any model worker.
 type FastPathRouter struct {
 	enabled       bool
+	autoPromote   bool
 	lockedFacts   map[string]string
 	promotedFacts map[string]string
+	proposals     map[string]FastPathProposal
 	promotedPath  string
 
 	mu        sync.Mutex
@@ -92,14 +105,38 @@ func NewFastPathRouterFromEnv(defaultEnabled bool) *FastPathRouter {
 			}
 		}
 	}
+	autoPromote := false
+	if v := strings.TrimSpace(os.Getenv("EVR_FASTPATH_AUTO_PROMOTE")); v != "" {
+		autoPromote = v == "1" || strings.EqualFold(v, "true")
+	}
 	return &FastPathRouter{
 		enabled:       enabled,
+		autoPromote:   autoPromote,
 		lockedFacts:   facts,
 		promotedFacts: promoted,
+		proposals:     make(map[string]FastPathProposal),
 		promotedPath:  promotedPath,
 		byRule:        make(map[string]int64),
 		byPathway:     make(map[string]int64),
 	}
+}
+
+func (f *FastPathRouter) AutoPromote() bool {
+	if f == nil {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.autoPromote
+}
+
+func (f *FastPathRouter) SetAutoPromote(enabled bool) {
+	if f == nil {
+		return
+	}
+	f.mu.Lock()
+	f.autoPromote = enabled
+	f.mu.Unlock()
 }
 
 func (f *FastPathRouter) Enabled() bool {
@@ -169,6 +206,90 @@ func (f *FastPathRouter) PromoteRule(prompt, reply string) bool {
 	return true
 }
 
+// ProposeRule records a candidate 0-token rule in the approval queue without
+// mutating active FastPath rules (Law 1 Anti-Self-Modification Corollary).
+func (f *FastPathRouter) ProposeRule(prompt, reply string, hits int) bool {
+	if f == nil {
+		return false
+	}
+	raw := strings.TrimSpace(prompt)
+	ans := strings.TrimSpace(reply)
+	if raw == "" || ans == "" || len(raw) > 160 || len(ans) > 2048 || strings.Contains(raw, "\n") || strings.Contains(raw, "```") {
+		return false
+	}
+	norm := normalizeFastPathKey(raw)
+	if len(norm) < 4 {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if existing, ok := f.lockedFacts[norm]; ok && existing == ans {
+		return false
+	}
+	if f.proposals == nil {
+		f.proposals = make(map[string]FastPathProposal)
+	}
+	f.proposals[norm] = FastPathProposal{
+		Key:        norm,
+		Prompt:     raw,
+		Reply:      ans,
+		Hits:       hits,
+		ProposedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	return true
+}
+
+func (f *FastPathRouter) ListProposals() []FastPathProposal {
+	if f == nil {
+		return nil
+	}
+	f.mu.Lock()
+	out := make([]FastPathProposal, 0, len(f.proposals))
+	for _, p := range f.proposals {
+		out = append(out, p)
+	}
+	f.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool { return out[i].Key < out[j].Key })
+	return out
+}
+
+func (f *FastPathRouter) ApproveProposal(keyOrPrompt string) bool {
+	if f == nil {
+		return false
+	}
+	norm := normalizeFastPathKey(strings.TrimSpace(keyOrPrompt))
+	if norm == "" {
+		return false
+	}
+	f.mu.Lock()
+	prop, ok := f.proposals[norm]
+	if ok {
+		delete(f.proposals, norm)
+	}
+	f.mu.Unlock()
+	if !ok {
+		return false
+	}
+	return f.PromoteRule(prop.Prompt, prop.Reply)
+}
+
+func (f *FastPathRouter) RejectProposal(keyOrPrompt string) bool {
+	if f == nil {
+		return false
+	}
+	norm := normalizeFastPathKey(strings.TrimSpace(keyOrPrompt))
+	if norm == "" {
+		return false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if _, ok := f.proposals[norm]; !ok {
+		return false
+	}
+	delete(f.proposals, norm)
+	return true
+}
+
 func (f *FastPathRouter) Stats() FastPathStats {
 	if f == nil {
 		return FastPathStats{}
@@ -184,11 +305,13 @@ func (f *FastPathRouter) Stats() FastPathStats {
 		byPathway[k] = v
 	}
 	return FastPathStats{
-		Enabled:       f.enabled,
-		Hits:          f.hits,
-		PromotedRules: len(f.promotedFacts),
-		ByRule:        byRule,
-		ByPathway:     byPathway,
+		Enabled:          f.enabled,
+		AutoPromote:      f.autoPromote,
+		Hits:             f.hits,
+		PromotedRules:    len(f.promotedFacts),
+		PendingProposals: len(f.proposals),
+		ByRule:           byRule,
+		ByPathway:        byPathway,
 	}
 }
 

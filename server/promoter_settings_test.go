@@ -77,27 +77,70 @@ func TestCacheToRulePromoterAndSettingsEndpoint(t *testing.T) {
 		t.Fatalf("expected 400 on out-of-bounds budget, got %d", badRec.Code)
 	}
 
-	// 3. Cache-to-Rule promotion: 1st call misses -> caches; 2nd hits (count=1); 3rd hits (count=2 -> promotes!); 4th hits FastPath!
+	// 3. Law 1 Anti-Self-Modification Corollary: by default, fastpath_auto_promote is false,
+	// so repeated cache hits enqueue a proposal (X-EVR-Proposed-Rule=1) without silently mutating FastPath!
 	chatPayload := `{"model":"stub","temperature":0,"messages":[{"role":"user","content":"what are my locked studio audio specs"}]}`
 	for i := 1; i <= 4; i++ {
 		w := authed(http.MethodPost, "/v1/chat/completions", chatPayload)
 		if w.Code != http.StatusOK {
 			t.Fatalf("turn %d expected 200, got %d: %s", i, w.Code, w.Body.String())
 		}
-		if i == 3 && w.Header().Get("X-EVR-Promoted-Rule") != "1" {
-			t.Fatalf("turn 3 expected X-EVR-Promoted-Rule=1, got %q", w.Header().Get("X-EVR-Promoted-Rule"))
+		if i == 3 {
+			if w.Header().Get("X-EVR-Proposed-Rule") != "1" {
+				t.Fatalf("turn 3 expected X-EVR-Proposed-Rule=1, got %q", w.Header().Get("X-EVR-Proposed-Rule"))
+			}
+			if w.Header().Get("X-EVR-Promoted-Rule") != "" {
+				t.Fatalf("turn 3 must not auto-promote without approval")
+			}
 		}
-		if i == 4 && w.Header().Get("X-EVR-FastPath") != "promoted_rule" {
-			t.Fatalf("turn 4 expected X-EVR-FastPath=promoted_rule, got %q", w.Header().Get("X-EVR-FastPath"))
+		if i == 4 && w.Header().Get("X-EVR-FastPath") == "promoted_rule" {
+			t.Fatalf("turn 4 must remain on L0_cache before operator approval")
 		}
 	}
+	if _, err := os.Stat(promotedPath); !os.IsNotExist(err) {
+		t.Fatalf("expected no promoted_rules.json written before operator approval")
+	}
 
-	// 4. Verify promoted rule persisted atomically to disk
+	// 4. Verify proposal appears in GET /v1/fastpath/proposals and only promotes after explicit approval
+	propRec := authed(http.MethodGet, "/v1/fastpath/proposals", "")
+	if propRec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/fastpath/proposals expected 200, got %d", propRec.Code)
+	}
+	var propList struct {
+		Count int `json:"count"`
+	}
+	if err := json.Unmarshal(propRec.Body.Bytes(), &propList); err != nil || propList.Count != 1 {
+		t.Fatalf("expected 1 pending proposal, got %+v (err=%v)", propList, err)
+	}
+
+	appRec := authed(http.MethodPost, "/v1/fastpath/proposals/approve", `{"prompt":"what are my locked studio audio specs"}`)
+	if appRec.Code != http.StatusOK {
+		t.Fatalf("approve proposal expected 200, got %d: %s", appRec.Code, appRec.Body.String())
+	}
+
+	// Next turn now hits 0-token FastPath promoted_rule and persists to disk!
+	afterApprove := authed(http.MethodPost, "/v1/chat/completions", chatPayload)
+	if afterApprove.Header().Get("X-EVR-FastPath") != "promoted_rule" {
+		t.Fatalf("expected X-EVR-FastPath=promoted_rule after explicit approval, got %q", afterApprove.Header().Get("X-EVR-FastPath"))
+	}
 	data, err := os.ReadFile(promotedPath)
 	if err != nil {
-		t.Fatalf("expected promoted rules persisted at %s: %v", promotedPath, err)
+		t.Fatalf("expected promoted rules persisted at %s after approval: %v", promotedPath, err)
 	}
 	if !bytes.Contains(data, []byte("what are my locked studio audio specs")) {
 		t.Fatalf("promoted rule missing from %s: %s", promotedPath, string(data))
+	}
+
+	// 5. Verify reject endpoint + opt-in fastpath_auto_promote=true toggle
+	_ = authed(http.MethodPost, "/v1/settings", `{"fastpath_auto_promote":true}`)
+	autoPayload := `{"model":"stub","temperature":0,"messages":[{"role":"user","content":"what is my video framerate spec"}]}`
+	for i := 1; i <= 4; i++ {
+		w := authed(http.MethodPost, "/v1/chat/completions", autoPayload)
+		if i == 3 && w.Header().Get("X-EVR-Promoted-Rule") != "1" {
+			t.Fatalf("opt-in auto-promote turn 3 expected X-EVR-Promoted-Rule=1, got %q", w.Header().Get("X-EVR-Promoted-Rule"))
+		}
+		if i == 4 && w.Header().Get("X-EVR-FastPath") != "promoted_rule" {
+			t.Fatalf("opt-in auto-promote turn 4 expected X-EVR-FastPath=promoted_rule, got %q", w.Header().Get("X-EVR-FastPath"))
+		}
 	}
 }
