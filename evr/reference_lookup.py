@@ -547,7 +547,9 @@ def main() -> int:
     parser.add_argument("--dict", dest="dict_name", default=None, help="Filter to a specific macOS dictionary name")
     parser.add_argument("--limit", type=int, default=7)
     parser.add_argument("--json", action="store_true", dest="as_json")
-    args = parser.parse_args()
+    args, extra = parser.parse_known_args()
+    # Queries that start with "-" (e.g. "-foo") are treated as part of the query, not CLI flags.
+    args.query = list(args.query) + [t for t in extra if t != "--"]
 
     if args.cmd == "install-webster":
         count, dest = install_webster_1913()
