@@ -20,8 +20,16 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from evr.agent_computer import detect_runtimes, init_agent_computer
 from evr.emergency_library import EmergencyLibrary
+from evr.nova_arsenal import file_forensics, host_posture, inventory as arsenal_inventory
 from evr.pyro_bridge import BayesianAbstentionGate, EvidenceSignals, simulate_step_failure
+from evr.web_safety_tools import (
+    check_wheregoes,
+    cyber_helpline_breach_report,
+    emoji_decode,
+    emoji_encode,
+)
 
 TOOLS = [
     {
@@ -76,6 +84,75 @@ TOOLS = [
             "required": ["step_probs", "failed_step_idx"],
         },
     },
+    {
+        "name": "wheregoes_check",
+        "description": "Trace a URL redirect chain via WhereGoes API (wheregoes.com) or safe local HEAD fallback to protect the model from malicious/shortened links.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {"type": "string"},
+                "max_hops": {"type": "integer"},
+                "offline_static_only": {"type": "boolean"},
+            },
+            "required": ["url"],
+        },
+    },
+    {
+        "name": "emoji_encode",
+        "description": "Encode a silly covert UTF-8 message inside an emoji using Unicode Variation Selectors (emoji.paulbutler.org compatible).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string"},
+                "carrier": {"type": "string"},
+            },
+            "required": ["message"],
+        },
+    },
+    {
+        "name": "emoji_decode",
+        "description": "Decode hidden Unicode Variation Selector payloads from an emoji/string (also detects invisible prompt smuggling).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {"type": "string"},
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "cyber_helpline_report",
+        "description": "Generate a secret-safe breach triage checklist, incident report, and official The Cyber Helpline (thecyberhelpline.com) intake/guide links.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "incident_type": {"type": "string"},
+                "summary": {"type": "string"},
+                "affected_systems": {"type": "array", "items": {"type": "string"}},
+                "suspected_compromise_time": {"type": "string"},
+                "fetch_guide": {"type": "boolean"},
+            },
+        },
+    },
+    {
+        "name": "arsenal_inventory",
+        "description": "List installed and optional Kali-style defensive security & diagnostic tools on this host.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+    {
+        "name": "arsenal_file_forensics",
+        "description": "Compute SHA-256/512, Shannon entropy, magic file type, and Unicode smuggling scan on a local file.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"path": {"type": "string"}},
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "agent_computer_status",
+        "description": "Inspect available VM/container runtimes (podman/docker/lima/tart) for NOVA's isolated Agent Computer.",
+        "inputSchema": {"type": "object", "properties": {}},
+    },
 ]
 
 
@@ -125,6 +202,33 @@ def handle_request(req: dict[str, Any], lib: EmergencyLibrary, gate: BayesianAbs
                         fallback_recovery_prob=float(args.get("fallback_recovery_prob", 0.0)),
                     )
                 )
+            elif name == "wheregoes_check":
+                out = check_wheregoes(
+                    str(args["url"]),
+                    max_hops=int(args.get("max_hops", 12)),
+                    offline_static_only=bool(args.get("offline_static_only", False)),
+                )
+            elif name == "emoji_encode":
+                out = emoji_encode(
+                    str(args["message"]),
+                    carrier=str(args.get("carrier", "😊")),
+                )
+            elif name == "emoji_decode":
+                out = emoji_decode(str(args["text"]))
+            elif name == "cyber_helpline_report":
+                out = cyber_helpline_breach_report(
+                    incident_type=str(args.get("incident_type", "general")),
+                    summary=str(args.get("summary", "")),
+                    affected_systems=[str(x) for x in (args.get("affected_systems") or [])],
+                    suspected_compromise_time=args.get("suspected_compromise_time"),
+                    fetch_guide=bool(args.get("fetch_guide", False)),
+                )
+            elif name == "arsenal_inventory":
+                out = arsenal_inventory()
+            elif name == "arsenal_file_forensics":
+                out = file_forensics(str(args["path"]))
+            elif name == "agent_computer_status":
+                out = detect_runtimes()
             else:
                 return {"jsonrpc": "2.0", "id": req_id, "error": {"code": -32601, "message": f"unknown tool: {name}"}}
             return {

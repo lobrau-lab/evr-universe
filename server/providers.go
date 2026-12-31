@@ -133,6 +133,7 @@ type ResidencySnapshot struct {
 	BudgetMB                int      `json:"budget_mb"`
 	UsedMB                  int      `json:"used_mb"`
 	HeavyThresholdMB        int      `json:"heavy_threshold_mb"`
+	MaxLoadedModels         int      `json:"max_loaded_models"`
 	ActiveWorkers           []string `json:"active_workers"`
 	Evictions               int64    `json:"evictions"`
 	Fallbacks               int64    `json:"fallbacks"`
@@ -150,6 +151,7 @@ type ProviderRegistry struct {
 	residencyMu       sync.Mutex
 	residencyBudgetMB int
 	heavyThresholdMB  int
+	maxLoadedModels   int
 	heavySlot         chan struct{}
 	residents         map[string]*residentWorker
 	evictions         int64
@@ -280,6 +282,26 @@ func (r *ProviderRegistry) SetHeavyThresholdMB(mb int) {
 	r.residencyMu.Lock()
 	defer r.residencyMu.Unlock()
 	r.heavyThresholdMB = mb
+}
+
+// SetMaxLoadedModels caps the number of simultaneously resident models (0 = unlimited).
+func (r *ProviderRegistry) SetMaxLoadedModels(n int) {
+	if n < 0 {
+		n = 0
+	}
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	r.maxLoadedModels = n
+}
+
+// MaxLoadedModels returns the configured resident model cap (0 = unlimited).
+func (r *ProviderRegistry) MaxLoadedModels() int {
+	if r == nil {
+		return 0
+	}
+	r.residencyMu.Lock()
+	defer r.residencyMu.Unlock()
+	return r.maxLoadedModels
 }
 
 // ModelMemoryMB returns the configured resident memory estimate for a model.
@@ -474,6 +496,7 @@ func (r *ProviderRegistry) ResidencyStats() ResidencySnapshot {
 	snap := ResidencySnapshot{
 		BudgetMB:         r.residencyBudgetMB,
 		HeavyThresholdMB: r.heavyThresholdMB,
+		MaxLoadedModels:  r.maxLoadedModels,
 		ActiveWorkers:    make([]string, 0, len(r.residents)),
 		Evictions:        r.evictions,
 		Fallbacks:        r.fallbacks,
@@ -516,7 +539,7 @@ func (r *ProviderRegistry) releaseResident(id string) {
 // idleTimeout and are not in the pinned set. Busy workers (whose stop hook
 // returns false) are skipped and left resident.
 func (r *ProviderRegistry) ReapIdleResidents(idleTimeout time.Duration, pinned map[string]bool) []string {
-	if r == nil || idleTimeout <= 0 {
+	if r == nil || idleTimeout < 0 {
 		return nil
 	}
 	type candidate struct {
@@ -530,7 +553,7 @@ func (r *ProviderRegistry) ReapIdleResidents(idleTimeout time.Duration, pinned m
 		if pinned[id] {
 			continue
 		}
-		if now.Sub(w.lastUsed) >= idleTimeout {
+		if idleTimeout == 0 || now.Sub(w.lastUsed) >= idleTimeout {
 			candidates = append(candidates, candidate{id: id, stop: w.stop})
 		}
 	}
@@ -565,7 +588,7 @@ func (r *ProviderRegistry) ResidentExpiresAt(id string, idleTimeout time.Duratio
 	if !ok {
 		return time.Time{}, false
 	}
-	if !unloadOnIdle || idleTimeout <= 0 || pinned[id] {
+	if !unloadOnIdle || idleTimeout < 0 || pinned[id] {
 		return time.Time{}, true
 	}
 	return w.lastUsed.Add(idleTimeout), true
@@ -589,7 +612,7 @@ func (r *ProviderRegistry) StartIdleReaper(ctx context.Context, interval time.Du
 				return
 			case <-ticker.C:
 				unload, timeout, pinned := policyFn()
-				if !unload || timeout <= 0 {
+				if !unload || timeout < 0 {
 					continue
 				}
 				if reaped := r.ReapIdleResidents(timeout, pinned); len(reaped) > 0 && onReap != nil {
@@ -667,6 +690,7 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 	}
 	r.residents[id] = &residentWorker{memoryMB: memoryMB, lastUsed: time.Now(), stop: stop}
 	total := 0
+	count := len(r.residents)
 	var candidates []candidate
 	for residentID, w := range r.residents {
 		total += w.memoryMB
@@ -675,18 +699,22 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 		}
 	}
 	budget := r.residencyBudgetMB
+	maxModels := r.maxLoadedModels
 	r.residencyMu.Unlock()
 
-	if budget <= 0 || total <= budget {
+	needBudgetEvict := budget > 0 && total > budget
+	needCountEvict := maxModels > 0 && count > maxModels
+	if !needBudgetEvict && !needCountEvict {
 		return
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].lastUsed.Before(candidates[j].lastUsed) })
 	for _, c := range candidates {
-		if total <= budget {
+		if (budget <= 0 || total <= budget) && (maxModels <= 0 || count <= maxModels) {
 			break
 		}
 		if c.stop != nil && c.stop() {
 			total -= c.memoryMB
+			count--
 			r.residencyMu.Lock()
 			r.evictions++
 			delete(r.residents, c.id)
@@ -695,9 +723,10 @@ func (r *ProviderRegistry) reserveResident(id string, memoryMB int, stop func() 
 	}
 }
 
-// AdmitResidentForContext enforces strict UMA budget admission before loading
-// a resident model. When ctx carries background priority, it never evicts an
-// existing foreground resident model and instead fails closed with 503.
+// AdmitResidentForContext enforces strict UMA budget and max-loaded-models
+// admission before loading a resident model. When ctx carries background
+// priority, it never evicts an existing foreground resident model and instead
+// fails closed with 503.
 func (r *ProviderRegistry) AdmitResidentForContext(ctx context.Context, id string, memoryMB int, stop func() bool) error {
 	if isBackgroundPriority(ctx) {
 		return r.admitResidentNoEvict(id, memoryMB, stop)
@@ -716,6 +745,10 @@ func (r *ProviderRegistry) admitResidentNoEvict(id string, memoryMB int, stop fu
 		return nil
 	}
 	budget := r.residencyBudgetMB
+	maxModels := r.maxLoadedModels
+	if maxModels > 0 && len(r.residents) >= maxModels {
+		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for background worker %s: %d resident models already at EVR_MAX_LOADED_MODELS limit %d (background never evicts foreground)", id, len(r.residents), maxModels)})
+	}
 	currentUsed := 0
 	for _, w := range r.residents {
 		currentUsed += w.memoryMB
@@ -727,10 +760,11 @@ func (r *ProviderRegistry) admitResidentNoEvict(id string, memoryMB int, stop fu
 	return nil
 }
 
-// AdmitResident enforces strict UMA budget admission before loading a native
-// model: it checks currentUsedMB + memoryMB <= budgetMB, evicting idle LRU
-// residents first if needed, and rejects the load with a NonFallbackError when
-// the model still cannot fit within the configured residency budget.
+// AdmitResident enforces strict UMA budget and max-loaded-models admission
+// before loading a model: it checks currentUsedMB + memoryMB <= budgetMB and
+// len(residents) < maxLoadedModels, evicting idle LRU residents first if
+// needed, and rejects the load with a NonFallbackError when the model still
+// cannot fit.
 func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bool) error {
 	type candidate struct {
 		id       string
@@ -748,11 +782,13 @@ func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bo
 		return nil
 	}
 	budget := r.residencyBudgetMB
+	maxModels := r.maxLoadedModels
 	if budget > 0 && memoryMB > budget {
 		r.residencyMu.Unlock()
 		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for %s: estimated %d MB exceeds residency budget %d MB", id, memoryMB, budget)})
 	}
 	used := 0
+	count := len(r.residents)
 	var candidates []candidate
 	for residentID, w := range r.residents {
 		used += w.memoryMB
@@ -762,14 +798,15 @@ func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bo
 	}
 	r.residencyMu.Unlock()
 
-	if budget > 0 && used+memoryMB > budget {
+	if (budget > 0 && used+memoryMB > budget) || (maxModels > 0 && count >= maxModels) {
 		sort.Slice(candidates, func(i, j int) bool { return candidates[i].lastUsed.Before(candidates[j].lastUsed) })
 		for _, c := range candidates {
-			if used+memoryMB <= budget {
+			if (budget <= 0 || used+memoryMB <= budget) && (maxModels <= 0 || count < maxModels) {
 				break
 			}
 			if c.stop != nil && c.stop() {
 				used -= c.memoryMB
+				count--
 				r.residencyMu.Lock()
 				r.evictions++
 				delete(r.residents, c.id)
@@ -783,6 +820,9 @@ func (r *ProviderRegistry) AdmitResident(id string, memoryMB int, stop func() bo
 	if existing, ok := r.residents[id]; ok {
 		existing.lastUsed = time.Now()
 		return nil
+	}
+	if maxModels > 0 && len(r.residents) >= maxModels {
+		return NewNonFallbackError(&UMAPressureError{Message: fmt.Sprintf("UMA admission denied for %s: %d active resident model(s) at EVR_MAX_LOADED_MODELS limit %d", id, len(r.residents), maxModels)})
 	}
 	currentUsed := 0
 	for _, w := range r.residents {
@@ -1468,6 +1508,7 @@ type commandRequest struct {
 	Inputs            []string        `json:"inputs,omitempty"`
 	Tools             json.RawMessage `json:"tools,omitempty"`
 	MaxTokens         int             `json:"max_tokens,omitempty"`
+	ContextLength     int             `json:"context_length,omitempty"`
 	Temperature       *float64        `json:"temperature,omitempty"`
 	TopK              int             `json:"top_k,omitempty"`
 	TopP              *float64        `json:"top_p,omitempty"`
@@ -1657,10 +1698,17 @@ func (b *CommandBackend) startWorkerLocked(ctx context.Context) error {
 	cmd := exec.Command(b.command, b.args...)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
+		if b.registry != nil {
+			b.registry.releaseResident(b.specID)
+		}
 		return err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		_ = stdin.Close()
+		if b.registry != nil {
+			b.registry.releaseResident(b.specID)
+		}
 		return err
 	}
 	cmd.Stderr = os.Stderr
@@ -1789,11 +1837,12 @@ func (b *CommandBackend) Generate(ctx context.Context, messages []Message) (stri
 
 func (b *CommandBackend) GenerateChat(ctx context.Context, messages []Message, opts GenerateOptions, tools json.RawMessage) (ChatResult, error) {
 	req := commandRequest{
-		Operation: "chat",
-		SessionID: sessionIDFromContext(ctx),
-		Messages:  messages,
-		Tools:     tools,
-		MaxTokens: opts.MaxTokens,
+		Operation:     "chat",
+		SessionID:     sessionIDFromContext(ctx),
+		Messages:      messages,
+		Tools:         tools,
+		MaxTokens:     opts.MaxTokens,
+		ContextLength: opts.ContextLength,
 	}
 	if opts.Temperature >= 0 {
 		temp := opts.Temperature
@@ -1862,12 +1911,13 @@ func (b *CommandBackend) GenerateChatStream(ctx context.Context, messages []Mess
 	}
 
 	req := commandRequest{
-		Operation: "chat",
-		SessionID: sessionIDFromContext(ctx),
-		Messages:  messages,
-		Tools:     tools,
-		MaxTokens: opts.MaxTokens,
-		Stream:    true,
+		Operation:     "chat",
+		SessionID:     sessionIDFromContext(ctx),
+		Messages:      messages,
+		Tools:         tools,
+		MaxTokens:     opts.MaxTokens,
+		ContextLength: opts.ContextLength,
+		Stream:        true,
 	}
 	if opts.Temperature >= 0 {
 		temp := opts.Temperature

@@ -21,7 +21,8 @@ import (
 var buildGitSHA = "unknown"
 
 func main() {
-	addr := flag.String("addr", envOr("EVR_ADDR", "127.0.0.1:8080"), "loopback listen address")
+	defaultAddr, _ := resolveListenAddrFromEnv()
+	addr := flag.String("addr", defaultAddr, "loopback listen address (overrides EVR_HOST / EVR_ADDR)")
 	modelRoot := flag.String("model-root", envOr("EVR_MODEL_ROOT", ""), "directory to scan for native binary models (.evrbin, .gguf with --native-gguf, verified Qwen2 MLX with --native-mlx)")
 	nativeGGUF := flag.Bool("native-gguf", os.Getenv("EVR_NATIVE_GGUF") == "1", "enable native in-process libllama GGUF model discovery and inference")
 	nativeMLX := flag.Bool("native-mlx", os.Getenv("EVR_NATIVE_MLX") == "1", "enable opt-in native mlx-c inference for verified Qwen2ForCausalLM models")
@@ -32,11 +33,15 @@ func main() {
 		runSelfCheck(*modelRoot, *nativeGGUF, *nativeMLX, *selfCheckInfer)
 		return
 	}
+	if err := validateRuntimeEnvVars(); err != nil {
+		log.Fatal(err)
+	}
+	listenAddr := normalizeListenAddr(*addr)
 	token, err := loadAuthToken()
 	if err != nil {
 		log.Fatal(err)
 	}
-	if err := validateListenAddr(*addr); err != nil {
+	if err := validateListenAddr(listenAddr); err != nil {
 		log.Fatal(err)
 	}
 	origins, err := parseOrigins(os.Getenv("EVR_CORS_ORIGINS"))
@@ -123,6 +128,8 @@ func main() {
 		log.Printf("telemetry collector enabled -> %s", tStats.File)
 	}
 	control := NewControlPlaneFromEnv()
+	control.SetListenAddr(listenAddr)
+	registry.SetMaxLoadedModels(control.MaxLoadedModels())
 	reaperCtx, cancelReaper := context.WithCancel(context.Background())
 	defer cancelReaper()
 	registry.StartIdleReaper(reaperCtx, 15*time.Second, control.IdlePolicy, func(reaped []string) {
@@ -133,7 +140,7 @@ func main() {
 	handler := NewRouterWithControlPlane(registry, token, origins, executor, cache, telemetry, control)
 	handler = RateLimitMiddlewareForEnv(handler)
 	server := &http.Server{
-		Addr:              *addr,
+		Addr:              listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       60 * time.Second,
@@ -150,7 +157,16 @@ func main() {
 		defer cancel()
 		_ = server.Shutdown(ctx)
 	}()
-	log.Printf("EVR server listening on %s", *addr)
+	log.Printf("EVR server listening on %s (debug=%v ctx=%d keep_alive=%s max_loaded=%d max_streams=%d max_queue=%d max_conc=%d)",
+		listenAddr,
+		control.DebugMode(),
+		control.DefaultContextWindow(),
+		control.KeepAliveString(),
+		registry.MaxLoadedModels(),
+		control.MaxTransferStreams(),
+		control.MaxQueue(),
+		control.MaxConcurrentRequests(),
+	)
 	if err := server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 		registry.ShutdownAll()
 		log.Fatal(err)

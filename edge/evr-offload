@@ -1,0 +1,232 @@
+#!/usr/bin/env python3
+"""
+evr-offload: Portable CLI /tool wrapper for GENESIS EVR-EDGE local compute offloading.
+
+Connects to the local EVR-EDGE gateway (default: http://127.0.0.1:8080) using a
+Bearer token from EVR_AUTH_TOKEN or ~/.evr/auth_token. Fails closed with structured
+JSON when the gateway is unreachable or rejects a request. Never fabricates
+unmeasured telemetry (reports null when unmeasured).
+"""
+
+import argparse
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+EXCELLENT_OPS = {
+    "prompt_classification",
+    "json_generation",
+    "structured_extraction",
+    "summarization",
+    "embeddings",
+    "data_transformation",
+}
+GOOD_OPS = {"code_review", "code_generation", "agent_planning"}
+CONDITIONAL_OPS = {"large_context_reasoning"}
+CLOUD_ONLY_OPS = {"frontier_reasoning"}
+
+
+def load_token() -> str:
+    env_tok = os.environ.get("EVR_AUTH_TOKEN", "").strip()
+    if env_tok:
+        return env_tok
+    tok_path = Path.home() / ".evr" / "auth_token"
+    if tok_path.is_file():
+        return tok_path.read_text(encoding="utf-8").strip()
+    return ""
+
+
+def gateway_url() -> str:
+    return os.environ.get("EVR_URL", "http://127.0.0.1:8080").rstrip("/")
+
+
+def http_json(method: str, path: str, payload: dict | None = None, timeout: float = 35.0) -> tuple[int, dict]:
+    token = load_token()
+    if not token:
+        return 401, {
+            "status": "rejected",
+            "placement": "CLOUD",
+            "error": "missing Bearer token (set EVR_AUTH_TOKEN or ~/.evr/auth_token)",
+            "telemetry": {
+                "input_tokens": None,
+                "output_tokens": None,
+                "latency_ms": None,
+                "peak_memory_mb": None,
+                "estimated_avoided_usd": None,
+                "measurement_source": "unmeasured_auth_missing",
+            },
+        }
+
+    url = f"{gateway_url()}{path}"
+    body = json.dumps(payload).encode("utf-8") if payload is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/json",
+    }
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+
+    req = urllib.request.Request(url, data=body, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8")
+            return resp.status, json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = {"error": raw or str(exc)}
+        return exc.code, parsed
+    except Exception as exc:
+        return 503, {
+            "status": "unreachable",
+            "placement": "CLOUD",
+            "error": f"EVR-EDGE gateway unreachable at {url}: {exc}",
+            "telemetry": {
+                "input_tokens": None,
+                "output_tokens": None,
+                "latency_ms": None,
+                "peak_memory_mb": None,
+                "estimated_avoided_usd": None,
+                "measurement_source": "unmeasured_gateway_unreachable",
+            },
+        }
+
+
+def classify_local(op: str, est_tokens: int, latency_budget_ms: int, privacy_sensitive: bool) -> dict:
+    if op in CLOUD_ONLY_OPS:
+        return {
+            "target": "CLOUD",
+            "suitability": "cloud_only",
+            "reason_code": "frontier_reasoning_cloud_only",
+            "reason": "frontier reasoning always escalates to cloud",
+        }
+    if op in EXCELLENT_OPS:
+        suit = "excellent"
+    elif op in GOOD_OPS:
+        suit = "good"
+    elif op in CONDITIONAL_OPS:
+        suit = "conditional"
+        if est_tokens > 32768:
+            return {
+                "target": "CLOUD",
+                "suitability": suit,
+                "reason_code": "context_exceeds_local_ceiling",
+                "reason": "large_context_reasoning exceeds 32k local token ceiling",
+            }
+        if 0 < latency_budget_ms < 4000 and not privacy_sensitive:
+            return {
+                "target": "CLOUD",
+                "suitability": suit,
+                "reason_code": "latency_budget_too_tight",
+                "reason": "latency budget favors cloud over local large-context execution",
+            }
+    else:
+        return {
+            "target": "CLOUD",
+            "suitability": "forbidden",
+            "reason_code": "operation_not_allowed",
+            "reason": f"operation '{op}' is not an allowed EVR-EDGE operation",
+        }
+
+    if suit == "good" and 0 < latency_budget_ms < 1500 and not privacy_sensitive:
+        return {
+            "target": "CLOUD",
+            "suitability": suit,
+            "reason_code": "latency_budget_too_tight",
+            "reason": "latency budget favors cloud execution",
+        }
+
+    return {
+        "target": "LOCAL",
+        "suitability": suit,
+        "reason_code": "local_offload_approved",
+        "reason": (
+            "privacy-sensitive workload prioritized for local EVR-EDGE execution"
+            if privacy_sensitive
+            else "workload is well-suited for local EVR-EDGE offload"
+        ),
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="evr-offload", description="EVR-EDGE local compute offload CLI /tool")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+
+    p_cls = sub.add_parser("classify", help="Deterministically classify LOCAL vs CLOUD placement")
+    p_cls.add_argument("--op", required=True, help="EVR-EDGE operation type")
+    p_cls.add_argument("--input-tokens", type=int, default=0, help="Estimated input tokens")
+    p_cls.add_argument("--latency-budget-ms", type=int, default=0, help="Latency budget in ms")
+    p_cls.add_argument("--private", action="store_true", help="Mark workload as privacy-sensitive")
+
+    sub.add_parser("capabilities", help="Query local EVR-EDGE worker capabilities")
+    sub.add_parser("accounting", help="Query provider-scoped usage audit records")
+
+    p_run = sub.add_parser("run", help="Submit a bounded compute task to local EVR-EDGE gateway")
+    p_run.add_argument("--op", required=True, help="EVR-EDGE operation type")
+    p_run.add_argument("--input", required=True, help="Input text or @/path/to/file")
+    p_run.add_argument("--model", default="", help="Optional pre-installed local model name")
+    p_run.add_argument("--max-tokens", type=int, default=512, help="Explicit output token cap")
+    p_run.add_argument("--timeout-ms", type=int, default=15000, help="Explicit timeout cap in ms")
+    p_run.add_argument("--schema", default="", help="Optional JSON schema string for output verification")
+    p_run.add_argument("--private", action="store_true", help="Mark workload as privacy-sensitive")
+    p_run.add_argument("--cloud-in-usd", type=float, default=None, help="Cloud USD per 1k input tokens")
+    p_run.add_argument("--cloud-out-usd", type=float, default=None, help="Cloud USD per 1k output tokens")
+
+    p_can = sub.add_parser("cancel", help="Immediately cancel an active task")
+    p_can.add_argument("task_id", help="Task ID to cancel")
+
+    args = parser.parse_args()
+
+    if args.cmd == "classify":
+        print(json.dumps(classify_local(args.op, args.input_tokens, args.latency_budget_ms, args.private), indent=2))
+        return 0
+
+    if args.cmd == "capabilities":
+        code, data = http_json("GET", "/v1/compute/capabilities")
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "accounting":
+        code, data = http_json("GET", "/v1/compute/accounting")
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "cancel":
+        code, data = http_json("POST", f"/v1/compute/tasks/{args.task_id}/cancel")
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+
+    if args.cmd == "run":
+        raw_input = args.input
+        if raw_input.startswith("@"):
+            raw_input = Path(raw_input[1:]).read_text(encoding="utf-8")
+        payload: dict = {
+            "operation": args.op,
+            "input": raw_input,
+            "max_tokens": args.max_tokens,
+            "timeout_ms": args.timeout_ms,
+            "privacy_sensitive": args.private,
+        }
+        if args.model:
+            payload["model"] = args.model
+        if args.schema:
+            payload["output_schema"] = json.loads(args.schema)
+        if args.cloud_in_usd is not None:
+            payload["cloud_cost_per_1k_in_usd"] = args.cloud_in_usd
+        if args.cloud_out_usd is not None:
+            payload["cloud_cost_per_1k_out_usd"] = args.cloud_out_usd
+
+        code, data = http_json("POST", "/v1/compute/tasks", payload=payload, timeout=(args.timeout_ms / 1000.0) + 5.0)
+        print(json.dumps(data, indent=2))
+        return 0 if code == 200 else 1
+
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -50,6 +50,7 @@ type Message struct {
 
 type GenerateOptions struct {
 	MaxTokens         int
+	ContextLength     int
 	Temperature       float64
 	TopK              int
 	TopP              float64

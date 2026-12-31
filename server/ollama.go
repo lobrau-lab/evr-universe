@@ -131,7 +131,7 @@ func (r *Router) ollamaShow(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 	family, paramSize, quant := ollamaModelMeta(modelID)
-	ctxLen := ollamaContextLength(modelID)
+	ctxLen := r.effectiveOllamaContextLength(modelID)
 	caps := []string{"completion"}
 	if _, supportsTools := backend.(ToolBackend); supportsTools {
 		caps = append(caps, "tools")
@@ -174,7 +174,7 @@ func (r *Router) ollamaPS(w http.ResponseWriter, _ *http.Request) {
 			"model":          id,
 			"size":           sizeBytes,
 			"size_vram":      sizeBytes,
-			"context_length": ollamaContextLength(id),
+			"context_length": r.effectiveOllamaContextLength(id),
 			"digest":         hex.EncodeToString(sum[:]),
 			"expires_at":     expires,
 			"details": map[string]any{
@@ -224,7 +224,7 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 		messages = append(messages, msg)
 	}
 
-	ctxLimit := ollamaContextLength(modelID)
+	ctxLimit := r.effectiveOllamaContextLength(modelID)
 	if input.Options != nil && input.Options.NumCtx != nil && *input.Options.NumCtx > 0 && *input.Options.NumCtx < ctxLimit {
 		ctxLimit = *input.Options.NumCtx
 	}
@@ -241,6 +241,7 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 		stream = *input.Stream
 	}
 	opts := GenerateOptions{
+		ContextLength:     ctxLimit,
 		Temperature:       -1,
 		TopK:              40,
 		TopP:              0.95,
@@ -332,9 +333,25 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 	// True incremental NDJSON streaming when stream=true and backend implements StreamingBackend.
 	if stream {
 		if sb, ok := backend.(StreamingBackend); ok {
+			releaseStream, streamLimitErr := r.acquireStreamSlot(callCtx)
+			if streamLimitErr != nil {
+				if streamLimitErr == ErrQueueFull {
+					w.Header().Set("Retry-After", "1")
+					writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": streamLimitErr.Error()})
+				} else {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": streamLimitErr.Error()})
+				}
+				return
+			}
+			defer releaseStream()
 			releaseGlobal, globalErr := r.acquireGlobalSlot(callCtx)
 			if globalErr != nil {
-				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": globalErr.Error()})
+				if globalErr == ErrQueueFull {
+					w.Header().Set("Retry-After", "1")
+					writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": globalErr.Error()})
+				} else {
+					writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": globalErr.Error()})
+				}
 				return
 			}
 			defer releaseGlobal()
@@ -457,7 +474,10 @@ func (r *Router) ollamaChat(w http.ResponseWriter, req *http.Request) {
 	if err != nil {
 		r.registry.RecordFailure(modelID)
 		r.control.RecordUsage(req, modelID, result, elapsed, "error", err.Error(), false)
-		if IsUMAPressureError(err) {
+		if err == ErrQueueFull {
+			w.Header().Set("Retry-After", "1")
+			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": err.Error()})
+		} else if IsUMAPressureError(err) {
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": err.Error()})
 		} else {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -637,6 +657,21 @@ func ollamaModelMeta(modelID string) (family, paramSize, quant string) {
 		quant = "Q4_0"
 	}
 	return family, paramSize, quant
+}
+
+func (r *Router) effectiveOllamaContextLength(modelID string) int {
+	if envCtx, set, err := parseContextLengthEnv(); set && err == nil && envCtx > 0 {
+		return envCtx
+	}
+	if r != nil && r.control != nil {
+		r.control.mu.RLock()
+		ov, hasOv := r.control.config.ModelOverrides[modelID]
+		r.control.mu.RUnlock()
+		if hasOv && ov.ContextWindow != nil && *ov.ContextWindow > 0 {
+			return *ov.ContextWindow
+		}
+	}
+	return ollamaContextLength(modelID)
 }
 
 func ollamaContextLength(modelID string) int {

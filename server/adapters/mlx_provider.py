@@ -43,6 +43,7 @@ class _GenOutput:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cached_tokens: int = 0
+    truncated: bool = False
 
 
 DEFAULT_RESIDENCY_BUDGET_MB = 24576
@@ -518,7 +519,12 @@ def _has_degenerate_repetition(acc: str, gen_ids: List[int]) -> bool:
         return True
     if len(acc) >= 64:
         tail = acc[-64:]
-        if len(set(tail)) <= 3:
+        unique_chars = set(tail)
+        # Avoid false-positive aborts on Markdown table separators or code comment banners.
+        formatting_chars = set("|-=_~#*: \t\n")
+        if len(unique_chars) <= 3 and not unique_chars.issubset(formatting_chars):
+            return True
+        if len(acc) >= 160 and len(set(acc[-160:])) <= 3:
             return True
     return False
 
@@ -826,12 +832,28 @@ def _generate_lm(
             tool_end_markers = ("</tool_call>", "<tool_call|>", "<|tool_call|>")
             stopped_early = False
             delta_filter = _DeltaFilter(stream_cb, tools_enabled=bool(tools)) if stream_cb is not None else None
+            stream_kwargs = dict(kwargs)
+            try:
+                import inspect
+                sg_params = inspect.signature(stream_generate).parameters
+                raw_prefill = os.environ.get("EVR_MLX_PREFILL_STEP_SIZE", "2048").strip()
+                if "prefill_step_size" in sg_params and raw_prefill:
+                    val = int(raw_prefill)
+                    if val > 0:
+                        stream_kwargs["prefill_step_size"] = val
+                raw_kv = os.environ.get("EVR_MLX_KV_BITS", "").strip()
+                if "kv_bits" in sg_params and raw_kv:
+                    kv_val = int(raw_kv)
+                    if kv_val in (4, 8):
+                        stream_kwargs["kv_bits"] = kv_val
+            except Exception:
+                pass
             for resp in stream_generate(
                 loaded.model,
                 loaded.tok,
                 prompt=suffix_ids,
                 prompt_cache=slot.cache,
-                **kwargs,
+                **stream_kwargs,
             ):
                 if _is_cancelled():
                     slot.cache = None
@@ -866,7 +888,7 @@ def _generate_lm(
 
             new_offset = _cache_offset(slot.cache)
             full_seq = token_ids + gen_ids
-            if not stopped_early and full_seq:
+            if full_seq:
                 if new_offset is None:
                     slot.tokens = full_seq
                 elif 0 < new_offset <= len(full_seq):
@@ -882,6 +904,7 @@ def _generate_lm(
                 prompt_tokens=len(token_ids),
                 completion_tokens=len(gen_ids),
                 cached_tokens=cached_tokens,
+                truncated=(not stopped_early and max_tokens > 0 and len(gen_ids) >= max_tokens),
             )
         except _GenerationCancelledError:
             slot.cache = None
@@ -952,11 +975,13 @@ def _generate_vlm(
         out = generate(loaded.model, loaded.tok, prompt, **gen_kwargs)
 
     text = str(getattr(out, "text", out)).strip()
+    gen_tokens = int(getattr(out, "generation_tokens", 0) or 0)
     return _GenOutput(
         text=text,
         prompt_tokens=int(getattr(out, "prompt_tokens", 0) or 0),
-        completion_tokens=int(getattr(out, "generation_tokens", 0) or 0),
+        completion_tokens=gen_tokens,
         cached_tokens=int(getattr(out, "cached_tokens", 0) or 0),
+        truncated=(max_tokens > 0 and gen_tokens >= max_tokens),
     )
 
 
@@ -1077,6 +1102,8 @@ def _respond(
         "prompt_tokens": prompt_tokens,
         "completion_tokens": completion_tokens,
     }
+    if gen.truncated:
+        resp["truncated"] = True
     if gen.cached_tokens > 0:
         resp["cached_tokens"] = gen.cached_tokens
     if tool_calls:

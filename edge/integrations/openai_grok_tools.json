@@ -1,0 +1,144 @@
+{
+  "schema_version": "evr-edge/1.0",
+  "compatible_platforms": ["openai_chatgpt", "xai_grok", "antigravity", "gemini_function_calling"],
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "evr_worker_capabilities",
+        "description": "Inspect the user's local EVR-EDGE compute node (installed models, available memory, active tasks, admission status, and hard security limits) before delegating a subtask.",
+        "parameters": {
+          "type": "object",
+          "properties": {},
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "evr_classify_placement",
+        "description": "Deterministically decide whether a subtask should run locally on EVR-EDGE (LOCAL) to save cloud compute or escalate to CLOUD based on operation suitability, input size, latency budget, and privacy.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "enum": [
+                "prompt_classification",
+                "json_generation",
+                "structured_extraction",
+                "summarization",
+                "embeddings",
+                "data_transformation",
+                "code_review",
+                "code_generation",
+                "agent_planning",
+                "large_context_reasoning",
+                "frontier_reasoning"
+              ]
+            },
+            "estimated_input_tokens": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Estimated token count of the subtask payload."
+            },
+            "latency_budget_ms": {
+              "type": "integer",
+              "minimum": 0,
+              "description": "Maximum acceptable latency in milliseconds (0 if unconstrained)."
+            },
+            "privacy_sensitive": {
+              "type": "boolean",
+              "description": "True if payload contains private user data that should stay on-device."
+            }
+          },
+          "required": ["operation"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "evr_offload_task",
+        "description": "Delegate a bounded, schema-validated subtask to the user's local EVR-EDGE compute gateway (POST /v1/compute/tasks) to save cloud tokens and cost. Never used for shell execution, filesystem access, model downloads, or frontier reasoning.",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "operation": {
+              "type": "string",
+              "enum": [
+                "prompt_classification",
+                "json_generation",
+                "structured_extraction",
+                "summarization",
+                "embeddings",
+                "data_transformation",
+                "code_review",
+                "code_generation",
+                "agent_planning",
+                "large_context_reasoning"
+              ]
+            },
+            "input": {
+              "type": "string",
+              "description": "Self-contained subtask prompt or data payload. Must not request shell, filesystem, or private local memory access."
+            },
+            "model": {
+              "type": "string",
+              "description": "Optional pre-installed local model identifier from evr_worker_capabilities."
+            },
+            "output_schema": {
+              "type": "object",
+              "description": "Optional JSON Schema that the local gateway verifies against the output."
+            },
+            "max_tokens": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2048,
+              "description": "Explicit output token cap enforced by the local gateway."
+            },
+            "timeout_ms": {
+              "type": "integer",
+              "minimum": 500,
+              "maximum": 30000,
+              "description": "Explicit execution timeout in milliseconds."
+            },
+            "privacy_sensitive": {
+              "type": "boolean"
+            },
+            "cloud_cost_per_1k_in_usd": {
+              "type": "number",
+              "minimum": 0
+            },
+            "cloud_cost_per_1k_out_usd": {
+              "type": "number",
+              "minimum": 0
+            }
+          },
+          "required": ["operation", "input"],
+          "additionalProperties": false
+        }
+      }
+    },
+    {
+      "type": "function",
+      "function": {
+        "name": "evr_cancel_task",
+        "description": "Immediately cancel an in-progress local EVR-EDGE compute task (POST /v1/compute/tasks/{task_id}/cancel).",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "task_id": {
+              "type": "string",
+              "description": "The task_id returned by evr_offload_task."
+            }
+          },
+          "required": ["task_id"],
+          "additionalProperties": false
+        }
+      }
+    }
+  ]
+}

@@ -1,0 +1,40 @@
+[
+  {
+    "name": "get_market_snapshot",
+    "description": "Returns real-time bid, ask, spread %, RVOL, VWAP, and float for a ticker.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "ticker": {
+          "type": "STRING"
+        }
+      },
+      "required": [
+        "ticker"
+      ]
+    }
+  },
+  {
+    "name": "check_sec_dilution",
+    "description": "Queries SEC EDGAR for active S-3, 424B5, 8-K, or warrant filings in the last 90 days.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {
+        "ticker": {
+          "type": "STRING"
+        }
+      },
+      "required": [
+        "ticker"
+      ]
+    }
+  },
+  {
+    "name": "get_account_constraints",
+    "description": "Returns settled cash, buying power, and remaining PDT day-trades.",
+    "parameters": {
+      "type": "OBJECT",
+      "properties": {}
+    }
+  }
+]

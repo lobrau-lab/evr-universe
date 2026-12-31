@@ -1,0 +1,175 @@
+openapi: 3.1.0
+info:
+  title: EVR-EDGE Local Compute Offloading Gateway
+  version: 1.0.0
+  description: >
+    Constrained local compute delegation API for Custom GPT Actions.
+    Routes eligible subtasks (classification, JSON generation, structured extraction,
+    summarization, embeddings, data transformation, bounded code/planning) to the
+    owner's authenticated EVR-EDGE node over an authenticated outbound relay or tunnel.
+    Never exposes shell execution, filesystem access, automatic model downloads, or
+    local agent private memory.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local EVR-EDGE gateway (replace with your owner-controlled authenticated HTTPS relay for remote Custom GPT Actions)
+security:
+  - BearerAuth: []
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    ComputeTaskRequest:
+      type: object
+      additionalProperties: false
+      required:
+        - operation
+        - input
+      properties:
+        task_id:
+          type: string
+        operation:
+          type: string
+          enum:
+            - prompt_classification
+            - json_generation
+            - structured_extraction
+            - summarization
+            - embeddings
+            - data_transformation
+            - code_review
+            - code_generation
+            - agent_planning
+            - large_context_reasoning
+        model:
+          type: string
+        input:
+          type: string
+        output_schema:
+          type: object
+        max_tokens:
+          type: integer
+          minimum: 1
+          maximum: 2048
+        timeout_ms:
+          type: integer
+          minimum: 500
+          maximum: 30000
+        privacy_sensitive:
+          type: boolean
+        cloud_cost_per_1k_in_usd:
+          type: number
+        cloud_cost_per_1k_out_usd:
+          type: number
+    ComputeTelemetry:
+      type: object
+      properties:
+        input_tokens:
+          type: ["integer", "null"]
+        output_tokens:
+          type: ["integer", "null"]
+        latency_ms:
+          type: ["integer", "null"]
+        peak_memory_mb:
+          type: ["integer", "null"]
+        estimated_avoided_usd:
+          type: ["number", "null"]
+        measurement_source:
+          type: string
+    ComputeTaskResponse:
+      type: object
+      properties:
+        task_id:
+          type: string
+        provider_id:
+          type: string
+        operation:
+          type: string
+        status:
+          type: string
+          enum: [queued, running, completed, cancelled, rejected, failed]
+        placement:
+          type: string
+          enum: [LOCAL, CLOUD]
+        placement_reason:
+          type: string
+        model:
+          type: string
+        output:
+          type: string
+        verified:
+          type: boolean
+        error:
+          type: string
+        telemetry:
+          $ref: "#/components/schemas/ComputeTelemetry"
+        created_at_utc:
+          type: string
+        completed_at_utc:
+          type: string
+paths:
+  /v1/compute/capabilities:
+    get:
+      operationId: getWorkerCapabilities
+      summary: Inspect local EVR-EDGE worker capabilities and admission state
+      responses:
+        "200":
+          description: Current local worker capabilities
+  /v1/compute/tasks:
+    post:
+      operationId: submitComputeTask
+      summary: Offload a bounded subtask to the local EVR-EDGE gateway
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ComputeTaskRequest"
+      responses:
+        "200":
+          description: Task executed locally
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTaskResponse"
+        "409":
+          description: Placement router escalated task to CLOUD
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTaskResponse"
+  /v1/compute/tasks/{task_id}:
+    get:
+      operationId: getComputeTask
+      summary: Check status and output of a delegated task
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Task status
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTaskResponse"
+  /v1/compute/tasks/{task_id}/cancel:
+    post:
+      operationId: cancelComputeTask
+      summary: Immediately cancel an active local compute task
+      parameters:
+        - name: task_id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Task cancelled
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ComputeTaskResponse"

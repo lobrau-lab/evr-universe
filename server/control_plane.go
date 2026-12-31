@@ -37,6 +37,8 @@ type ServerControlConfig struct {
 
 	// Performance & Scheduler
 	MaxConcurrentRequests int    `json:"max_concurrent_requests"`
+	MaxTransferStreams    int    `json:"max_transfer_streams"`
+	MaxQueue              int    `json:"max_queue"`
 	BatchSize             int    `json:"batch_size"`
 	ChunkedPrefillEnabled bool   `json:"chunked_prefill_enabled"`
 	ChunkedPrefillTokens  int    `json:"chunked_prefill_tokens"`
@@ -44,11 +46,13 @@ type ServerControlConfig struct {
 	LongPromptHandling    string `json:"long_prompt_handling"`
 
 	// Memory & Lifecycle
-	UMAMemoryGuardEnabled bool `json:"uma_memory_guard_enabled"`
-	ResidencyBudgetMB     int  `json:"residency_budget_mb"`
-	HeavyModelGuardMB     int  `json:"heavy_model_guard_mb"`
-	IdleTimeoutSeconds    int  `json:"idle_timeout_seconds"`
-	UnloadOnIdle          bool `json:"unload_on_idle"`
+	UMAMemoryGuardEnabled bool   `json:"uma_memory_guard_enabled"`
+	ResidencyBudgetMB     int    `json:"residency_budget_mb"`
+	HeavyModelGuardMB     int    `json:"heavy_model_guard_mb"`
+	MaxLoadedModels       int    `json:"max_loaded_models"`
+	KeepAlive             string `json:"keep_alive"`
+	IdleTimeoutSeconds    int    `json:"idle_timeout_seconds"`
+	UnloadOnIdle          bool   `json:"unload_on_idle"`
 
 	// Cache
 	CacheEnabled    bool   `json:"cache_enabled"`
@@ -65,6 +69,7 @@ type ServerControlConfig struct {
 	Integrations         []string `json:"integrations"`
 
 	// Logging
+	DebugMode      bool   `json:"debug_mode"`
 	LogLevel       string `json:"log_level"`
 	SaveLogsToDisk bool   `json:"save_logs_to_disk"`
 	LogDir         string `json:"log_dir"`
@@ -140,6 +145,7 @@ type WindowStatsSnapshot struct {
 	Residency             ResidencySnapshot  `json:"residency"`
 	ListenAddr            string             `json:"listen_addr"`
 	ConnectAliasIP        string             `json:"connect_alias_ip"`
+	DebugMode             bool               `json:"debug_mode"`
 	LogLevel              string             `json:"log_level"`
 	CacheEnabled          bool               `json:"cache_enabled"`
 }
@@ -174,10 +180,7 @@ type ControlPlane struct {
 
 func defaultControlConfig() ServerControlConfig {
 	home, _ := os.UserHomeDir()
-	listen := strings.TrimSpace(os.Getenv("EVR_ADDR"))
-	if listen == "" {
-		listen = "127.0.0.1:8080"
-	}
+	listen, _ := resolveListenAddrFromEnv()
 	return ServerControlConfig{
 		ListenAddr:               listen,
 		AssignedInferenceAddr:    listen,
@@ -195,6 +198,8 @@ func defaultControlConfig() ServerControlConfig {
 		ModelOverrides:           map[string]ModelTuning{},
 		PinnedModels:             []string{},
 		MaxConcurrentRequests:    2,
+		MaxTransferStreams:       0,
+		MaxQueue:                 defaultMaxQueue,
 		BatchSize:                1,
 		ChunkedPrefillEnabled:    true,
 		ChunkedPrefillTokens:     1024,
@@ -203,6 +208,8 @@ func defaultControlConfig() ServerControlConfig {
 		UMAMemoryGuardEnabled:    true,
 		ResidencyBudgetMB:        defaultResidencyBudgetMB,
 		HeavyModelGuardMB:        defaultHeavyModelMB,
+		MaxLoadedModels:          0,
+		KeepAlive:                "5m",
 		IdleTimeoutSeconds:       300,
 		UnloadOnIdle:             true,
 		CacheEnabled:             true,
@@ -214,6 +221,7 @@ func defaultControlConfig() ServerControlConfig {
 		HFCacheDir:               filepath.Join(home, ".cache", "huggingface", "hub"),
 		QuantizationBackends:     []string{"mlx-lm", "llama.cpp", "ollama", "omlx"},
 		Integrations:             []string{"nova", "nova-claw", "local-spark", "hermes", "claude-code", "opencode"},
+		DebugMode:                false,
 		LogLevel:                 "info",
 		SaveLogsToDisk:           true,
 		LogDir:                   filepath.Join(home, ".evr", "logs"),
@@ -242,8 +250,56 @@ func NewControlPlaneFromEnv() *ControlPlane {
 			}
 		}
 	}
+	cp.applyEnvOverridesLocked()
 	cp.AddLog("info", "server", "EVR control plane initialized (listen="+cp.config.ListenAddr+", cache="+cp.config.CacheLocation+")")
 	return cp
+}
+
+// applyEnvOverridesLocked ensures explicit EVR_* environment variables always
+// take precedence over persisted control_config.json values.
+func (cp *ControlPlane) applyEnvOverridesLocked() {
+	if addr, set := resolveListenAddrFromEnv(); set {
+		cp.config.ListenAddr = addr
+		cp.config.AssignedInferenceAddr = addr
+	}
+	if enabled, level, set := debugModeFromEnv(); set {
+		cp.config.DebugMode = enabled
+		if enabled && level != "" {
+			cp.config.LogLevel = level
+		} else if !enabled && (cp.config.LogLevel == "debug" || cp.config.LogLevel == "trace") {
+			cp.config.LogLevel = "info"
+		}
+	}
+	if ctxLen, set, err := parseContextLengthEnv(); set && err == nil && ctxLen > 0 {
+		cp.config.DefaultContextWindow = ctxLen
+	}
+	if unload, secs, canon, set, err := parseKeepAliveEnv(); set && err == nil {
+		cp.config.UnloadOnIdle = unload
+		cp.config.IdleTimeoutSeconds = secs
+		cp.config.KeepAlive = canon
+	}
+	if maxModels, set, err := parseMaxLoadedModelsEnv(); set && err == nil {
+		cp.config.MaxLoadedModels = maxModels
+	}
+	if maxStreams, set, err := parseMaxTransferStreamsEnv(); set && err == nil {
+		cp.config.MaxTransferStreams = maxStreams
+	}
+	if maxQ, set, err := parseMaxQueueEnv(); set && err == nil {
+		cp.config.MaxQueue = maxQ
+	}
+	if maxConc, set, err := parseMaxConcurrentRequestsEnv(); set && err == nil && maxConc > 0 {
+		cp.config.MaxConcurrentRequests = maxConc
+	}
+	if raw := strings.TrimSpace(os.Getenv("EVR_RESIDENCY_BUDGET_MB")); raw != "" {
+		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
+			cp.config.ResidencyBudgetMB = mb
+		}
+	}
+	if raw := strings.TrimSpace(os.Getenv("EVR_HEAVY_MODEL_MB")); raw != "" {
+		if mb, err := strconv.Atoi(raw); err == nil && mb > 0 {
+			cp.config.HeavyModelGuardMB = mb
+		}
+	}
 }
 
 func (cp *ControlPlane) mergeLoadedLocked(loaded ServerControlConfig) {
@@ -291,6 +347,12 @@ func (cp *ControlPlane) mergeLoadedLocked(loaded ServerControlConfig) {
 	if loaded.MaxConcurrentRequests > 0 {
 		cp.config.MaxConcurrentRequests = loaded.MaxConcurrentRequests
 	}
+	if loaded.MaxTransferStreams > 0 {
+		cp.config.MaxTransferStreams = loaded.MaxTransferStreams
+	}
+	if loaded.MaxQueue > 0 {
+		cp.config.MaxQueue = loaded.MaxQueue
+	}
 	if loaded.BatchSize > 0 {
 		cp.config.BatchSize = loaded.BatchSize
 	}
@@ -311,10 +373,21 @@ func (cp *ControlPlane) mergeLoadedLocked(loaded ServerControlConfig) {
 	if loaded.HeavyModelGuardMB > 0 {
 		cp.config.HeavyModelGuardMB = loaded.HeavyModelGuardMB
 	}
-	if loaded.IdleTimeoutSeconds > 0 {
-		cp.config.IdleTimeoutSeconds = loaded.IdleTimeoutSeconds
+	if loaded.MaxLoadedModels > 0 {
+		cp.config.MaxLoadedModels = loaded.MaxLoadedModels
 	}
-	cp.config.UnloadOnIdle = loaded.UnloadOnIdle
+	if loaded.KeepAlive != "" {
+		if unload, secs, canon, err := parseKeepAlive(loaded.KeepAlive); err == nil {
+			cp.config.UnloadOnIdle = unload
+			cp.config.IdleTimeoutSeconds = secs
+			cp.config.KeepAlive = canon
+		}
+	} else {
+		if loaded.IdleTimeoutSeconds > 0 {
+			cp.config.IdleTimeoutSeconds = loaded.IdleTimeoutSeconds
+		}
+		cp.config.UnloadOnIdle = loaded.UnloadOnIdle
+	}
 	cp.config.CacheEnabled = loaded.CacheEnabled
 	cp.config.HotCacheEnabled = loaded.HotCacheEnabled
 	if loaded.CacheSizeMB > 0 {
@@ -333,6 +406,7 @@ func (cp *ControlPlane) mergeLoadedLocked(loaded ServerControlConfig) {
 	if loaded.HFToken != "" {
 		cp.config.HFToken = loaded.HFToken
 	}
+	cp.config.DebugMode = loaded.DebugMode
 	if loaded.LogLevel != "" {
 		cp.config.LogLevel = loaded.LogLevel
 	}
@@ -378,6 +452,95 @@ func (cp *ControlPlane) MaxConcurrentRequests() int {
 	limit := cp.config.MaxConcurrentRequests
 	cp.mu.RUnlock()
 	return limit
+}
+
+func (cp *ControlPlane) DebugMode() bool {
+	if cp == nil {
+		return isDebugEnvEnabled()
+	}
+	cp.mu.RLock()
+	v := cp.config.DebugMode || strings.EqualFold(cp.config.LogLevel, "debug") || strings.EqualFold(cp.config.LogLevel, "trace")
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) DefaultContextWindow() int {
+	if cp == nil {
+		return 16384
+	}
+	cp.mu.RLock()
+	v := cp.config.DefaultContextWindow
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) ContextWindowForModel(modelID string) int {
+	if cp == nil {
+		return 16384
+	}
+	cp.mu.RLock()
+	defer cp.mu.RUnlock()
+	if ov, ok := cp.config.ModelOverrides[modelID]; ok && ov.ContextWindow != nil && *ov.ContextWindow > 0 {
+		return *ov.ContextWindow
+	}
+	return cp.config.DefaultContextWindow
+}
+
+func (cp *ControlPlane) MaxLoadedModels() int {
+	if cp == nil {
+		return 0
+	}
+	cp.mu.RLock()
+	v := cp.config.MaxLoadedModels
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) MaxTransferStreams() int {
+	if cp == nil {
+		return 0
+	}
+	cp.mu.RLock()
+	v := cp.config.MaxTransferStreams
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) MaxQueue() int {
+	if cp == nil {
+		return defaultMaxQueue
+	}
+	cp.mu.RLock()
+	v := cp.config.MaxQueue
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) KeepAliveString() string {
+	if cp == nil {
+		return "5m"
+	}
+	cp.mu.RLock()
+	v := cp.config.KeepAlive
+	if v == "" {
+		if !cp.config.UnloadOnIdle {
+			v = "-1"
+		} else {
+			v = (time.Duration(cp.config.IdleTimeoutSeconds) * time.Second).String()
+		}
+	}
+	cp.mu.RUnlock()
+	return v
+}
+
+func (cp *ControlPlane) SetListenAddr(addr string) {
+	if cp == nil || strings.TrimSpace(addr) == "" {
+		return
+	}
+	cp.mu.Lock()
+	cp.config.ListenAddr = addr
+	cp.config.AssignedInferenceAddr = addr
+	cp.mu.Unlock()
 }
 
 func logSeverityRank(level string) int {
@@ -524,6 +687,7 @@ func (cp *ControlPlane) WindowStats(windowSec int, residency ResidencySnapshot) 
 		Residency:      residency,
 		ListenAddr:     cfg.ListenAddr,
 		ConnectAliasIP: cfg.ConnectAliasIP,
+		DebugMode:      cfg.DebugMode,
 		LogLevel:       cfg.LogLevel,
 		CacheEnabled:   cfg.CacheEnabled,
 	}
@@ -779,6 +943,24 @@ func (r *Router) controlConfig(w http.ResponseWriter, req *http.Request) {
 			writeError(w, http.StatusBadRequest, "invalid config fields: "+err.Error(), "invalid_request_error")
 			return
 		}
+		if _, hasKA := patch["keep_alive"]; hasKA {
+			unload, secs, canon, err := parseKeepAlive(nextCfg.KeepAlive)
+			if err != nil {
+				r.control.mu.Unlock()
+				writeError(w, http.StatusBadRequest, err.Error(), "invalid_request_error")
+				return
+			}
+			nextCfg.UnloadOnIdle = unload
+			nextCfg.IdleTimeoutSeconds = secs
+			nextCfg.KeepAlive = canon
+		}
+		if _, hasDebug := patch["debug_mode"]; hasDebug {
+			if nextCfg.DebugMode && (nextCfg.LogLevel == "" || nextCfg.LogLevel == "info") {
+				nextCfg.LogLevel = "debug"
+			} else if !nextCfg.DebugMode && (nextCfg.LogLevel == "debug" || nextCfg.LogLevel == "trace") {
+				nextCfg.LogLevel = "info"
+			}
+		}
 		r.control.config = nextCfg
 		// Apply live toggles to cache and residency immediately.
 		if r.cache != nil {
@@ -789,6 +971,9 @@ func (r *Router) controlConfig(w http.ResponseWriter, req *http.Request) {
 		}
 		if r.registry != nil && nextCfg.HeavyModelGuardMB >= 1024 {
 			r.registry.SetHeavyThresholdMB(nextCfg.HeavyModelGuardMB)
+		}
+		if r.registry != nil && nextCfg.MaxLoadedModels >= 0 {
+			r.registry.SetMaxLoadedModels(nextCfg.MaxLoadedModels)
 		}
 		cfgPath := r.control.configPath
 		r.control.mu.Unlock()

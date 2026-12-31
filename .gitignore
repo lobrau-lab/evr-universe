@@ -68,3 +68,4 @@ emergency_library/*.db
 emergency_library/*.db-wal
 emergency_library/*.db-shm
 SOUL.md
+artifacts/

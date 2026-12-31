@@ -27,6 +27,8 @@ const maxTextBytes = 512 << 10
 const snapshotLimit = 32
 const maxAllowedTokens = 16384
 
+var ErrQueueFull = errors.New("request queue is full (EVR_MAX_QUEUE limit reached)")
+
 type concurrencyLimiter struct {
 	mu      sync.Mutex
 	active  int
@@ -34,6 +36,13 @@ type concurrencyLimiter struct {
 }
 
 func (l *concurrencyLimiter) Acquire(ctx context.Context, limit int) (func(), error) {
+	return l.AcquireWithQueue(ctx, limit, -1)
+}
+
+// AcquireWithQueue enforces a concurrency cap (limit) and an optional bounded
+// waiter queue (maxQueue >= 0; negative means unbounded). When maxQueue is
+// reached, AcquireWithQueue returns ErrQueueFull immediately.
+func (l *concurrencyLimiter) AcquireWithQueue(ctx context.Context, limit, maxQueue int) (func(), error) {
 	if limit <= 0 {
 		return func() {}, nil
 	}
@@ -43,6 +52,10 @@ func (l *concurrencyLimiter) Acquire(ctx context.Context, limit int) (func(), er
 		l.mu.Unlock()
 		var once sync.Once
 		return func() { once.Do(l.release) }, nil
+	}
+	if maxQueue >= 0 && len(l.waiters) >= maxQueue {
+		l.mu.Unlock()
+		return nil, ErrQueueFull
 	}
 	ch := make(chan struct{})
 	l.waiters = append(l.waiters, ch)
@@ -70,6 +83,12 @@ func (l *concurrencyLimiter) Acquire(ctx context.Context, limit int) (func(), er
 	}
 }
 
+func (l *concurrencyLimiter) Stats() (active, queued int) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active, len(l.waiters)
+}
+
 func (l *concurrencyLimiter) release() {
 	l.mu.Lock()
 	if len(l.waiters) > 0 {
@@ -93,6 +112,7 @@ type Router struct {
 	modelLocksMu  sync.Mutex
 	modelSlots    map[string]chan struct{}
 	globalLimiter concurrencyLimiter
+	streamLimiter concurrencyLimiter
 	snapshots     map[string][]byte
 	order         []string
 	executor      *ActionExecutor
@@ -289,14 +309,44 @@ func (r *Router) acquireModelSlot(ctx context.Context, id string) (func(), error
 	}
 }
 
-// acquireGlobalSlot enforces control.MaxConcurrentRequests() with context
-// cancellation so queued clients never pile up unboundedly.
+// acquireGlobalSlot enforces control.MaxConcurrentRequests() and
+// control.MaxQueue() with context cancellation so queued clients never pile up
+// unboundedly.
 func (r *Router) acquireGlobalSlot(ctx context.Context) (func(), error) {
 	limit := 0
+	maxQueue := -1
 	if r.control != nil {
 		limit = r.control.MaxConcurrentRequests()
+		maxQueue = r.control.MaxQueue()
 	}
-	return r.globalLimiter.Acquire(ctx, limit)
+	return r.globalLimiter.AcquireWithQueue(ctx, limit, maxQueue)
+}
+
+// acquireStreamSlot enforces control.MaxTransferStreams() and
+// control.MaxQueue() across concurrent SSE / NDJSON inference streams.
+func (r *Router) acquireStreamSlot(ctx context.Context) (func(), error) {
+	limit := 0
+	maxQueue := -1
+	if r.control != nil {
+		limit = r.control.MaxTransferStreams()
+		maxQueue = r.control.MaxQueue()
+	}
+	return r.streamLimiter.AcquireWithQueue(ctx, limit, maxQueue)
+}
+
+func (r *Router) writeSlotError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrQueueFull) {
+		w.Header().Set("Retry-After", "1")
+		writeError(w, http.StatusTooManyRequests, err.Error(), "queue_full")
+		return
+	}
+	writeError(w, http.StatusServiceUnavailable, err.Error(), "server_error")
+}
+
+func (r *Router) logDebug(format string, args ...any) {
+	if (r != nil && r.control != nil && r.control.DebugMode()) || isDebugEnvEnabled() {
+		log.Printf("[DEBUG] "+format, args...)
+	}
 }
 
 // lockModel acquires the per-model slot without context cancellation (for
@@ -362,6 +412,23 @@ func (r *Router) models(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
+	globalActive, globalQueued := r.globalLimiter.Stats()
+	streamActive, streamQueued := r.streamLimiter.Stats()
+	limits := map[string]any{
+		"active_requests": globalActive,
+		"queued_requests": globalQueued,
+		"active_streams":  streamActive,
+		"queued_streams":  streamQueued,
+	}
+	if r.control != nil {
+		limits["debug_mode"] = r.control.DebugMode()
+		limits["default_context_window"] = r.control.DefaultContextWindow()
+		limits["keep_alive"] = r.control.KeepAliveString()
+		limits["max_loaded_models"] = r.control.MaxLoadedModels()
+		limits["max_transfer_streams"] = r.control.MaxTransferStreams()
+		limits["max_queue"] = r.control.MaxQueue()
+		limits["max_concurrent_requests"] = r.control.MaxConcurrentRequests()
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cache":        r.cache.Stats(),
 		"telemetry":    r.telemetry.Stats(),
@@ -369,6 +436,7 @@ func (r *Router) stats(w http.ResponseWriter, _ *http.Request) {
 		"tool_pruning": r.toolPruner.Stats(),
 		"residency":    r.registry.ResidencyStats(),
 		"events":       r.events.Summary(),
+		"limits":       limits,
 	})
 }
 
@@ -528,6 +596,9 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		TopK:              40,
 		TopP:              0.95,
 		RepetitionPenalty: 1.1,
+	}
+	if r.control != nil {
+		opts.ContextLength = r.control.ContextWindowForModel(limitModel)
 	}
 	if input.MaxTokens != nil {
 		if *input.MaxTokens <= 0 || *input.MaxTokens > tokenLimit {
@@ -718,12 +789,19 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 				writeError(w, http.StatusInternalServerError, "could not create response ID", "server_error")
 				return
 			}
+			releaseStream, streamLimitErr := r.acquireStreamSlot(callCtx)
+			if streamLimitErr != nil {
+				r.writeSlotError(w, streamLimitErr)
+				return
+			}
+			defer releaseStream()
 			releaseGlobal, globalErr := r.acquireGlobalSlot(callCtx)
 			if globalErr != nil {
-				writeError(w, http.StatusServiceUnavailable, globalErr.Error(), "server_error")
+				r.writeSlotError(w, globalErr)
 				return
 			}
 			defer releaseGlobal()
+			r.logDebug("stream acquired model=%s ctx_len=%d", modelID, opts.ContextLength)
 			releaseGuard, guardErr := r.registry.AcquireMemoryGuard(callCtx, modelID)
 			if guardErr != nil {
 				writeError(w, http.StatusServiceUnavailable, guardErr.Error(), "server_error")
@@ -898,7 +976,10 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 		r.recordInferenceEvent(req, modelID, result, elapsed, status, map[string]any{
 			"error": err.Error(),
 		})
-		if IsUMAPressureError(err) {
+		if errors.Is(err, ErrQueueFull) {
+			w.Header().Set("Retry-After", "1")
+			writeError(w, http.StatusTooManyRequests, err.Error(), "queue_full")
+		} else if IsUMAPressureError(err) {
 			writeError(w, http.StatusServiceUnavailable, err.Error(), "uma_memory_pressure")
 		} else {
 			writeError(w, http.StatusInternalServerError, err.Error(), "server_error")
@@ -1390,7 +1471,7 @@ func writeError(w http.ResponseWriter, status int, message, code string) {
 }
 
 func logActivity(format string, args ...any) {
-	if os.Getenv("EVR_LOG_ACTIVITY") == "1" {
+	if os.Getenv("EVR_LOG_ACTIVITY") == "1" || isDebugEnvEnabled() {
 		log.Printf(format, args...)
 	}
 }
