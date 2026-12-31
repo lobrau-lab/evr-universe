@@ -1,0 +1,151 @@
+{
+  "graph_version": "GEX/1.0",
+  "graph_id": "psycho.control.master.v1",
+  "revision": 1,
+  "seed_id": "seed-003-flash-inference",
+  "mission": {
+    "name": "PSYCHO CONTROL Master Build",
+    "objective": "Integrate AEGIS assurance closure, OpenRouter metered adapter, 3-node Tailscale registry, P0-P3 cost-aware FLASH routing, and PSYCHO CONTROL observability under the $250/month ceiling."
+  },
+  "policy": {
+    "execution_mode": "local_only",
+    "max_parallel_tasks": 3,
+    "max_graph_runtime_ms": 3600000,
+    "max_total_attempts": 24,
+    "fail_closed": true,
+    "external_side_effects": "require_approval",
+    "require_evidence": true,
+    "require_acceptance": true
+  },
+  "nodes": [
+    {
+      "id": "aegis_assurance_closure",
+      "type": "verify",
+      "agent": "aegis_security_engineer",
+      "depends_on": [],
+      "exclusive_resources": ["aegis_watchdog_sock"],
+      "acceptance": [
+        {
+          "id": "aegis_sigkill",
+          "assertion": "external_process_sigkill_watchdog_rollback_passes"
+        },
+        {
+          "id": "aegis_seatbelt",
+          "assertion": "live_macos_seatbelt_confinement_blocks_network_and_outside_writes"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "subscription_and_budget_ledger",
+      "type": "task",
+      "agent": "evr_control_plane_engineer",
+      "depends_on": ["aegis_assurance_closure"],
+      "exclusive_resources": ["evr_numops_schema"],
+      "acceptance": [
+        {
+          "id": "budget_separation",
+          "assertion": "subscriptions_tracked_separately_from_metered_api_spend"
+        },
+        {
+          "id": "null_honesty",
+          "assertion": "unmeasured_cost_and_hardware_metrics_serialize_as_null"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "openrouter_provider_adapter",
+      "type": "task",
+      "agent": "evr_provider_engineer",
+      "depends_on": ["aegis_assurance_closure"],
+      "exclusive_resources": ["evr_providers_go"],
+      "acceptance": [
+        {
+          "id": "openrouter_auth_redaction",
+          "assertion": "openrouter_api_key_never_exposed_in_models_or_config_endpoints"
+        },
+        {
+          "id": "budget_circuit_breaker",
+          "assertion": "monthly_usd_cap_enforced_fail_closed_before_cloud_dispatch"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 180000
+    },
+    {
+      "id": "tailscale_three_node_registry",
+      "type": "task",
+      "agent": "infra_network_engineer",
+      "depends_on": ["aegis_assurance_closure"],
+      "exclusive_resources": ["evr_node_registry"],
+      "acceptance": [
+        {
+          "id": "non_pooled_admission",
+          "assertion": "m5_32gb_uma_and_rtx5070_12gb_vram_and_hp_slim_tracked_independently"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 120000
+    },
+    {
+      "id": "flash_tiered_cost_router",
+      "type": "task",
+      "agent": "flash_inference_engineer",
+      "depends_on": [
+        "subscription_and_budget_ledger",
+        "openrouter_provider_adapter",
+        "tailscale_three_node_registry"
+      ],
+      "exclusive_resources": ["evr_router_go"],
+      "acceptance": [
+        {
+          "id": "p0_to_p3_routing",
+          "assertion": "deterministic_p0_local_p1_frontier_p2_independent_verifier_p3_verified"
+        },
+        {
+          "id": "retry_adjusted_cost",
+          "assertion": "objective_j_accounts_for_cost_latency_error_risk_and_residency"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 240000
+    },
+    {
+      "id": "psycho_control_snapshot_and_hud",
+      "type": "task",
+      "agent": "nova_cockpit_engineer",
+      "depends_on": ["flash_tiered_cost_router"],
+      "acceptance": [
+        {
+          "id": "unified_snapshot",
+          "assertion": "evrd_psycho_snapshot_and_nova_cli_render_live_telemetry_without_fabrication"
+        }
+      ],
+      "retry": { "max_attempts": 2 },
+      "timeout_ms": 180000
+    },
+    {
+      "id": "independent_verifier_gate",
+      "type": "gate",
+      "agent": "independent_verifier",
+      "depends_on": ["psycho_control_snapshot_and_hud"],
+      "acceptance": [
+        {
+          "id": "race_and_provenance",
+          "assertion": "all_go_and_swift_race_suites_pass_with_engineering_provenance_manifest"
+        }
+      ],
+      "retry": { "max_attempts": 1 },
+      "timeout_ms": 180000
+    }
+  ],
+  "outputs": [
+    "psycho_control_master_spec",
+    "openrouter_adapter_and_budget_guard",
+    "flash_tiered_router_report",
+    "psycho_control_provenance_manifest"
+  ]
+}

@@ -1,0 +1,74 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-003-flash-inference",
+  "level": "L1",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "domain": "flash_inference",
+  "revision": 1,
+  "status": "proposed",
+  "objective": "Integrate P0-P3 inference cascade, hard eligibility filtering, UMA/VRAM residency admission control, and cooperative mid-generation cancellation across EVR and NOVA.",
+  "scope": {
+    "includes": [
+      "Deterministic P0 fast path before model dispatch",
+      "Hard eligibility filter on model health, context, and memory headroom",
+      "Foreground priority lock and non-evicting background 503 admission",
+      "Cooperative cancellation contract with NOVA Swift/MLX runtime"
+    ],
+    "excludes": [
+      "Automatic external cloud routing for local_only tasks",
+      "Unmeasured latency claims"
+    ]
+  },
+  "requirements": [
+    "Measure M5 Air UMA via active + cache memory before model admission",
+    "Honor local_only constraint unconditionally",
+    "Record TTFT, ITL, and routing decision provenance in PEP/EVR telemetry"
+  ],
+  "invariants": [
+    "ROUTE-006: Local-only tasks never route externally",
+    "ROUTE-008: Missing resource telemetry remains null, never zero"
+  ],
+  "dependencies": [
+    "seed-001-data-pep"
+  ],
+  "interfaces": [
+    "evr-universe/server/router.go",
+    "evr-universe/server/providers.go",
+    "evr-universe/server/cancel.go"
+  ],
+  "permissions": [
+    "inference.route",
+    "telemetry.write"
+  ],
+  "failure_modes": [
+    "Background inference slows foreground TTFT by >=5%",
+    "UMA pressure triggers silent weight eviction",
+    "Selected model backend disconnects mid-stream"
+  ],
+  "recovery_rules": [
+    "Return HTTP 503 UMAPressureError for background tasks without evicting foreground weights",
+    "Cancel obsolete inference requests cooperatively and record failure trace"
+  ],
+  "acceptance_criteria": [
+    "AT-3 routing acceptance suite passes",
+    "20-turn foreground+background benchmark passes <5% median TTFT delta gate"
+  ],
+  "verification_plan": [
+    "go test -race ./server/... && python3 scripts/bench_bg_hygiene_gate.py"
+  ],
+  "deliverables": [
+    "evr-universe/server/router.go updates",
+    "NOVA cooperative cancellation lifecycle contract"
+  ],
+  "expansion": {
+    "max_child_seeds": 4,
+    "max_depth": 4,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": null
+  }
+}

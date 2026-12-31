@@ -1,0 +1,80 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-002a-antigravity-build-governance",
+  "level": "L2",
+  "parent_seed_id": "seed-002-gex-scheduler",
+  "parent_hash": "sha256:a9472837db6b0c15688bac63d5ac62a54f2173f43989e830bde822759579e8f7",
+  "domain": "build_governance",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Govern how external Antigravity development agents participate in Genesis builds through workspace isolation, non-overlapping file ownership, tool authority, lead-owned integration, and independent adversarial verification.",
+  "scope": {
+    "includes": [
+      "Phase 0 read-only repository reconnaissance before any agent writes code",
+      "Strict 10-control Antigravity workspace, worktree, permission, and secret governance",
+      "3-worker + 1-lead + 1-verifier initial pilot ceiling calibrated to 32 GB UMA M5 Air",
+      "8-phase execution sequencing (/teamwork, /swarm, /boost) with lead-owned merges",
+      "Reproducible evidence ledger preserving exact commands, outputs, and commit hashes"
+    ],
+    "excludes": [
+      "Authorizing implementation beyond parent seed-002-gex-scheduler scope",
+      "Treating Antigravity as a proven GEX runtime worker before an adapter is tested",
+      "Direct worker merges into main or overwriting uncommitted owner changes"
+    ]
+  },
+  "requirements": [
+    "Establish and freeze shared contracts before parallelizing worker implementation",
+    "Isolate every coding agent in a dedicated git worktree with non-overlapping file ownership",
+    "Keep network access disabled by default and never expose credentials or auth tokens to workers",
+    "Require an independent verifier agent to execute and verify tests directly rather than trusting worker claims",
+    "Preserve exact commands, outputs, commit hashes, and rejected patches as reproducible evidence"
+  ],
+  "invariants": [
+    "GOV-001: Subordinate L2 seed cannot expand parent authority or scope",
+    "GOV-002: No worker directly merges into main or mutates uncommitted owner changes",
+    "GOV-003: Antigravity is a build accelerator, not a proven GEX worker until an adapter passes acceptance",
+    "GOV-004: Worktrees provide branch isolation, not a host security sandbox"
+  ],
+  "dependencies": [
+    "seed-002-gex-scheduler"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/ANTIGRAVITY_BUILD_GOVERNANCE.md",
+    "evr-universe/genesis/schemas/GENESIS_SCHEMA.json"
+  ],
+  "permissions": [
+    "repo.worktree.isolated",
+    "verification.test.run"
+  ],
+  "failure_modes": [
+    "Overlapping file edits causing merge conflicts across parallel workers",
+    "Unverified worker claims masking broken CGO or macOS SQLite builds",
+    "Worker over-concurrency exhausting 32 GB unified memory or model quotas"
+  ],
+  "recovery_rules": [
+    "Reject unintegrated worker patches, preserve patch evidence, and re-run against clean base commit",
+    "Throttle active worker count to <= 3 and run /boost for tightly coupled race bugs"
+  ],
+  "acceptance_criteria": [
+    "Seed validates cleanly against parent seed-002-gex-scheduler under GENESIS-000 lineage checks",
+    "Phase 0 reconnaissance snapshot and 10 governance controls are documented in ANTIGRAVITY_BUILD_GOVERNANCE.md",
+    "No worker branch merges without lead integration build and independent verifier test execution"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/... -run TestCommittedSeedsLineage"
+  ],
+  "deliverables": [
+    "evr-universe/genesis/seeds/seed_002a_antigravity_build_governance.json",
+    "evr-universe/genesis/ANTIGRAVITY_BUILD_GOVERNANCE.md"
+  ],
+  "expansion": {
+    "max_child_seeds": 2,
+    "max_depth": 3,
+    "max_revisions": 3
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

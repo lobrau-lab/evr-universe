@@ -1,0 +1,83 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-002b-gex-recovery-and-projection-integrity",
+  "level": "L2",
+  "parent_seed_id": "seed-002-gex-scheduler",
+  "parent_hash": "sha256:a9472837db6b0c15688bac63d5ac62a54f2173f43989e830bde822759579e8f7",
+  "domain": "recovery_and_integrity",
+  "revision": 1,
+  "status": "proposed",
+  "objective": "Harden GEX/1.0 with 10-scalar/8-category fencing on FailAttempt, deterministic PEP projection reconstruction, versioned SQLite migrations, immutable result manifests, and retention-safe CAS garbage collection.",
+  "scope": {
+    "includes": [
+      "GEX-6A: Full 10-scalar/8-category fencing on FailAttempt, failure taxonomy, and monotonic/wall-clock lease discipline",
+      "GEX-6B: Deterministic RebuildProjectionsFromPEP reducer, fail-closed event version checks, checkpoint tracking, and consistency verification",
+      "GEX-6C: Versioned atomic SQLite schema migrations with interrupted-migration rollback recovery",
+      "GEX-6D: Immutable CAS result manifests, orphan detection, and retention-safe CAS garbage collection"
+    ],
+    "excludes": [
+      "Verification-gate authority rules (deferred to seed-004-aegis-authority)",
+      "Local LLM inference routing (deferred to seed-003-flash-inference)",
+      "Expanding authority beyond parent seed-002-gex-scheduler"
+    ]
+  },
+  "requirements": [
+    "Reconstruct GEX projections deterministically from an empty or deliberately corrupted projection database",
+    "Detect missing, duplicated, reordered, or incompatible-version PEP events and fail closed",
+    "Apply identical 10-scalar/8-category fencing validation to both CompleteAttempt and FailAttempt",
+    "Prevent wall-clock backward jumps from silently extending active leases",
+    "Verify projection consistency against authoritative PEP events and protect referenced CAS artifacts during GC"
+  ],
+  "invariants": [
+    "REC-001: PEP events remain the sole authoritative journal; scheduler tables are reconstructible projections",
+    "REC-002: Uninterpretable or unsupported event versions halt reconstruction rather than silently skipping",
+    "REC-003: CAS GC never deletes any digest referenced by committed tasks, manifests, or PEP events",
+    "REC-004: Subordinate L2 seed cannot expand parent authority or authorize itself"
+  ],
+  "dependencies": [
+    "seed-002-gex-scheduler",
+    "seed-002a-antigravity-build-governance"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/recovery.go",
+    "evr-universe/genesis/migrations.go",
+    "evr-universe/genesis/scheduler.go"
+  ],
+  "permissions": [
+    "storage.sqlite.rw",
+    "storage.cas.write"
+  ],
+  "failure_modes": [
+    "Corrupted or diverged scheduler projection tables",
+    "Unsupported event_version encountered during projection rebuild",
+    "Interrupted SQLite schema migration mid-upgrade",
+    "Orphaned CAS artifacts after worker crash"
+  ],
+  "recovery_rules": [
+    "Rebuild projections atomically from verified PEP chain inside BEGIN IMMEDIATE transaction",
+    "Roll back failed or interrupted migrations cleanly and halt on incompatible event schema versions"
+  ],
+  "acceptance_criteria": [
+    "Reconstruction passes from empty and deliberately corrupted projection tables",
+    "Incompatible event versions, tampered hashes, and stale FailAttempt calls fail closed",
+    "Interrupted migration recovery and retention-safe CAS orphan GC pass under go test -race"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/... -run TestGEX6"
+  ],
+  "deliverables": [
+    "evr-universe/genesis/migrations.go",
+    "evr-universe/genesis/recovery.go",
+    "evr-universe/genesis/recovery_test.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 2,
+    "max_depth": 3,
+    "max_revisions": 3
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": null
+  }
+}

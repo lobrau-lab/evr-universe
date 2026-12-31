@@ -58,3 +58,13 @@ ane/evr-ane-router/evr-ane-router
 .build/
 *.gpr
 *.rep/
+
+# Vendored fastText compiled binary
+third_party/fastText/fasttext
+
+# Large binary Emergency Library .ikm modules & local SQLite overlay
+emergency_library/modules/*.ikm
+emergency_library/*.db
+emergency_library/*.db-wal
+emergency_library/*.db-shm
+SOUL.md

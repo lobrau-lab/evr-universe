@@ -1,0 +1,90 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-002e-gex-recovery-and-cas-closure",
+  "level": "L2",
+  "parent_seed_id": "seed-002-gex-scheduler",
+  "parent_hash": "sha256:a9472837db6b0c15688bac63d5ac62a54f2173f43989e830bde822759579e8f7",
+  "domain": "recovery_and_artifact_integrity",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Close the four foundational GEX recovery and CAS artifact-integrity findings so fresh PEP reconstruction reproduces full scheduler state and CAS garbage collection never deletes reachable or pinned artifacts.",
+  "scope": {
+    "includes": [
+      "WP-1: Verify ev.Sequence == seq and ev.Integrity.EventHash == persisted SQL event_hash on every row in reducePEPEventsLocked",
+      "WP-2: Persist authoritative PEP events for result manifests and attempt metadata so RebuildProjectionsFromPEP deterministically reconstructs gex_graphs, gex_tasks, gex_attempts, gex_leases, gex_fencing_seq, gex_result_manifests, and gex_attempt_meta without loss",
+      "WP-3: Extend verifyProjectionConsistencyLocked to validate gex_attempts, gex_leases, gex_fencing_seq, gex_result_manifests, and gex_attempt_meta alongside gex_graphs and gex_tasks",
+      "WP-4: Complete CAS GC mark roots across gex_tasks.result_artifact_ref, gex_attempts.artifact_ref, gex_result_manifests, pep_events.artifact_refs, and durable gex_cas_pins retention roots, and eliminate the ListDigests/os.Remove TOCTOU race window",
+      "WP-5: Adversarial recovery, SQL-hash corruption-injection, concurrent CAS publication-vs-GC, and full-state equivalence acceptance tests (TestGEX6E_*)"
+    ],
+    "excludes": [
+      "Any implementation or routing work for seed-003-flash-inference (FLASH)",
+      "Any implementation of seed-005-heartbeat-dreamer (DREAMER)",
+      "Retroactive authorization of seed-002b-gex-recovery-and-projection-integrity",
+      "External Go module dependencies or distributed multi-coordinator scheduling"
+    ]
+  },
+  "requirements": [
+    "reducePEPEventsLocked must fail closed on any SQL sequence/body mismatch or persisted event_hash column tamper including on the final chain row",
+    "Fresh database reconstruction via RebuildProjectionsFromPEP must reproduce equivalent gex_graphs, gex_tasks, gex_attempts, gex_leases, gex_fencing_seq, gex_result_manifests, and gex_attempt_meta",
+    "verifyProjectionConsistencyLocked must verify every authoritative scheduler projection table before committing rebuild",
+    "CAS GC mark phase must include gex_attempts.artifact_ref, gex_tasks.result_artifact_ref, gex_result_manifests, pep_events.artifact_refs, and durable gex_cas_pins",
+    "Zero-retention CAS GC must serialize or coordinate with concurrent artifact publication and reference commits so live artifacts are never deleted"
+  ],
+  "invariants": [
+    "GEX6E-001: No artifact reachable from any task, attempt, manifest, PEP event, or durable pin may ever be deleted by GC",
+    "GEX6E-002: Projection rebuild is lossless and deterministic across all scheduler tables",
+    "GEX6E-003: Persisted SQL event_hash and sequence columns must match verified canonical JSON on every event",
+    "GEX6E-004: Subordinate corrective seed cannot expand into FLASH or authorize itself"
+  ],
+  "dependencies": [
+    "seed-001-data-pep",
+    "seed-002-gex-scheduler",
+    "seed-002a-antigravity-build-governance"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/recovery.go",
+    "evr-universe/genesis/migrations.go",
+    "evr-universe/genesis/scheduler.go",
+    "evr-universe/genesis/cas.go"
+  ],
+  "permissions": [
+    "storage.sqlite.rw",
+    "storage.cas.write"
+  ],
+  "failure_modes": [
+    "RebuildProjectionsFromPEP silently erases gex_result_manifests or gex_attempt_meta",
+    "Tampered SQL event_hash column on final pep_events row bypasses reducer validation",
+    "CAS GC deletes an attempt-level artifact_ref or races with concurrent Put/Commit at minAge=0",
+    "Rebuilt gex_attempts, gex_leases, or gex_fencing_seq diverge silently from PEP history"
+  ],
+  "recovery_rules": [
+    "Fail closed and roll back SQLite transaction on any hash, sequence, or projection consistency mismatch",
+    "Abort CAS deletion if a digest is marked by any authoritative table or durable pin"
+  ],
+  "acceptance_criteria": [
+    "Fresh DB reconstructed from PEP history matches original DB across graphs, tasks, attempts, leases, fencing_seq, manifests, and attempt_meta",
+    "Injected final-row SQL event_hash tamper and sequence mismatch fail closed during RebuildProjectionsFromPEP",
+    "Concurrent CAS Put + reference commit vs minAge=0 GC under go test -race deletes 0 reachable or pinned artifacts",
+    "Attempt-only artifact_ref not promoted to task result_artifact_ref survives CAS GC"
+  ],
+  "verification_plan": [
+    "go test -race -count=1 -v ./genesis/... -run TestGEX6E",
+    "go test -race -count=1 -v ./genesis/..."
+  ],
+  "deliverables": [
+    "evr-universe/genesis/migrations.go",
+    "evr-universe/genesis/recovery.go",
+    "evr-universe/genesis/scheduler.go",
+    "evr-universe/genesis/recovery_test.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 0,
+    "max_depth": 2,
+    "max_revisions": 3
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

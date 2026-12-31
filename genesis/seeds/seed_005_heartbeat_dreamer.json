@@ -1,0 +1,76 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-005-heartbeat-dreamer",
+  "level": "L1",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "domain": "psycho_heartbeat_dreamer",
+  "revision": 1,
+  "status": "proposed",
+  "objective": "Implement the interruptible PSYCHO Heartbeat Dreamer idle cognitive loop producing structured HYPOTHESIZED Dream Reports and proposed opportunity seeds without execution authority.",
+  "scope": {
+    "includes": [
+      "3-5 minute heartbeat awareness check with zero-work idle short-circuit",
+      "5-dimension Dream Engine emitting COGNITION_SCHEMA Dream Reports",
+      "Cooperative foreground preemption and bounded token budgets",
+      "Memory dreaming proposals tagged HYPOTHESIZED only"
+    ],
+    "excludes": [
+      "Direct dispatch of L5 execution tasks",
+      "Self-promotion of hypotheses to VERIFIED knowledge",
+      "Shared-GPU execution before seed-003 cooperative cancellation passes"
+    ]
+  },
+  "requirements": [
+    "Yield immediately to foreground owner instructions",
+    "Emit all Dream Reports as PEP/1.0 events with epistemic_state HYPOTHESIZED",
+    "Keep background dreaming disabled by default until seed-003 benchmark gate passes"
+  ],
+  "invariants": [
+    "Dreamer cannot emit VERIFIED epistemic_state or execution.* events",
+    "Dreamer cannot approve its own generated child seeds"
+  ],
+  "dependencies": [
+    "seed-001-data-pep",
+    "seed-003-flash-inference",
+    "seed-004-aegis-authority"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/schemas/EVENT_ENVELOPE.schema.json",
+    "Nova-Claw/core/bg_hygiene.py"
+  ],
+  "permissions": [
+    "cognition.hypothesize",
+    "memory.read"
+  ],
+  "failure_modes": [
+    "Dreamer interferes with foreground TTFT",
+    "Recursive self-examination loops without diminishing-return cutoff",
+    "Speculative hypothesis leaks into verified knowledge"
+  ],
+  "recovery_rules": [
+    "Enforce hard recursion depth and token cap per dream cycle",
+    "Reject any Dreamer event violating epistemic_state or event_type guard"
+  ],
+  "acceptance_criteria": [
+    "All Dreamer PEP events pass ValidateEventEnvelope with HYPOTHESIZED state",
+    "Foreground preemption benchmark passes <5% median TTFT regression gate"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/... && foreground preemption soak benchmark"
+  ],
+  "deliverables": [
+    "Nova-Claw/core/heartbeat_dreamer.py",
+    "Nova-Claw/tests/test_heartbeat_dreamer.py"
+  ],
+  "expansion": {
+    "max_child_seeds": 4,
+    "max_depth": 4,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": null
+  }
+}

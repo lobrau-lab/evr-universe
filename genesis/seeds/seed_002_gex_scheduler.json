@@ -1,0 +1,75 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-002-gex-scheduler",
+  "level": "L1",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "domain": "flash_orchestration",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Implement the deterministic GEX/1.0 DAG scheduler, task-vs-attempt state machine, worker leases, fencing tokens, and single-worker Flash Sprint 001 execution loop.",
+  "scope": {
+    "includes": [
+      "Committed execution frontier over validated GEX/1.0 DAGs",
+      "Separate logical task state and attempt state in SQLite",
+      "Leases, fencing tokens, bounded retries, and cancellation propagation",
+      "Single-coordinator, single-worker end-to-end execution proof"
+    ],
+    "excludes": [
+      "Multi-node distributed consensus",
+      "77 simultaneous LLM worker processes"
+    ]
+  },
+  "requirements": [
+    "Only validated GEX/1.0 graph revisions may enter the ready queue",
+    "Stale worker attempts with expired fencing tokens are rejected",
+    "Failed prerequisites block dependent nodes deterministically"
+  ],
+  "invariants": [
+    "GEX-001: No unvalidated graph executes",
+    "GEX-004: Every attempt has a unique execution identity",
+    "GEX-012: Graph revisions cannot mutate an active execution"
+  ],
+  "dependencies": [
+    "seed-001-data-pep"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/schemas/GEX_GRAPH.schema.json",
+    "evr-universe/genesis/validator.go"
+  ],
+  "permissions": [
+    "scheduler.dispatch",
+    "storage.sqlite.rw"
+  ],
+  "failure_modes": [
+    "Worker crash mid-task",
+    "Stale worker submitting late result",
+    "Duplicate task dispatch"
+  ],
+  "recovery_rules": [
+    "Expire lease and create new attempt with incremented fencing token",
+    "Reject any commit carrying a superseded fencing token"
+  ],
+  "acceptance_criteria": [
+    "AT-4 graph scheduling and cycle rejection tests pass",
+    "Killed worker task recovers cleanly via lease expiry without duplicate commit"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/... -run TestGEX"
+  ],
+  "deliverables": [
+    "evr-universe/genesis/scheduler.go",
+    "evr-universe/genesis/leases.go",
+    "evr-universe/genesis/scheduler_test.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 4,
+    "max_depth": 4,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

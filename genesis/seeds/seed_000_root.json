@@ -1,0 +1,84 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "genesis-000",
+  "level": "L0",
+  "parent_seed_id": null,
+  "parent_hash": null,
+  "domain": "root_charter",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Establish the local-first, evidence-governed GENESIS EVR-FLASH root architecture integrating PSYCHO Heartbeat Dreamer, PEP/1.0, GEX/1.0, and AEGIS across the 4-repo sovereign stack.",
+  "scope": {
+    "includes": [
+      "GENESIS_SCHEMA.json universal seed contract",
+      "EVENT_ENVELOPE.schema.json PEP/1.0 protocol",
+      "GEX_GRAPH.schema.json declarative DAG contract",
+      "Deterministic Go stdlib validator and acceptance tests"
+    ],
+    "excludes": [
+      "Unbounded recursive agent loops",
+      "Self-authorizing child seeds",
+      "Greenfield 15-crate replacement of evr-universe",
+      "Autonomous real-money transactions"
+    ]
+  },
+  "requirements": [
+    "Enforce Four Laws of Reliable Intelligence across all descendants",
+    "Separate SQLite WAL authority from derived JSONL and immutable CAS artifacts",
+    "Enforce Knowledge vs Cognition epistemic boundary for Heartbeat Dreamer",
+    "Gate background GPU workloads on measured cooperative cancellation (<5% TTFT impact)"
+  ],
+  "invariants": [
+    "DS-004: Unknown telemetry remains null, never zero",
+    "GEX-001: No unvalidated task graph executes",
+    "PEP-005: Historical events are immutable and hash-chained",
+    "AUTH-001: No agent or seed may authorize itself"
+  ],
+  "dependencies": [],
+  "interfaces": [
+    "evr-universe/genesis/schemas/GENESIS_SCHEMA.json",
+    "evr-universe/genesis/schemas/EVENT_ENVELOPE.schema.json",
+    "evr-universe/genesis/schemas/GEX_GRAPH.schema.json",
+    "evr-universe/genesis/validator.go"
+  ],
+  "permissions": [
+    "owner.authorize",
+    "genesis.validate"
+  ],
+  "failure_modes": [
+    "Malformed or self-authorized child seed",
+    "Tampered PEP event hash chain",
+    "Cyclic or incomplete GEX task graph",
+    "Background dreamer degrading foreground TTFT"
+  ],
+  "recovery_rules": [
+    "Fail closed on any schema, lineage, or DAG validation error",
+    "Preserve rejected proposals in audit history without mutating committed state"
+  ],
+  "acceptance_criteria": [
+    "AT-0 schema and null-honesty tests pass",
+    "AT-1 self-authorization and dreamer promotion attacks rejected",
+    "AT-2 PEP hash chain and tamper detection verified",
+    "AT-4 GEX DAG cycle and missing-dependency rejection verified"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/..."
+  ],
+  "deliverables": [
+    "GENESIS PSYCHO EVR-FLASH MASTER 33.md",
+    "evr-universe/genesis/GENESIS_000.md",
+    "evr-universe/genesis/schemas/*.json",
+    "evr-universe/genesis/validator.go",
+    "evr-universe/genesis/validator_test.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 8,
+    "max_depth": 6,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

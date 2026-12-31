@@ -1,0 +1,74 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-004-aegis-authority",
+  "level": "L1",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "domain": "aegis_authority",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Implement AEGIS deterministic state watch, R0-R5 risk classification, Spark sandboxed capability enforcement, and an independent watchdog binary for staged rollback.",
+  "scope": {
+    "includes": [
+      "Desired vs Observed vs Verified state store",
+      "Continuity dependency graph preventing self-disconnection",
+      "R0-R5 action risk gate and checkpoint/stage/rollback lifecycle",
+      "Standalone aegis-watchdog Go binary for timed rollback"
+    ],
+    "excludes": [
+      "LLM-evaluated policy enforcement",
+      "Unbounded OS replacement"
+    ]
+  },
+  "requirements": [
+    "Classify every tool/system mutation by actual dependency blast radius (R0-R5)",
+    "Stage R3+ changes with independent watchdog dead-man rollback timer",
+    "Delegate local filesystem and process execution to local-spark-agent Seatbelt sandbox"
+  ],
+  "invariants": [
+    "No single agent action can eliminate the only continuity or recovery path",
+    "Recovery watchdog runs outside the failure domain of the supervised agent"
+  ],
+  "dependencies": [
+    "seed-001-data-pep"
+  ],
+  "interfaces": [
+    "~/.evr/aegis.sock",
+    "local-spark-agent/src/sandbox"
+  ],
+  "permissions": [
+    "aegis.inspect",
+    "aegis.checkpoint",
+    "aegis.rollback"
+  ],
+  "failure_modes": [
+    "Firewall rule blocks agent or supervisor management port",
+    "Agent attempts capability escalation or contract rewrite",
+    "Watchdog unreachable during pre-stage check"
+  ],
+  "recovery_rules": [
+    "Abort R3+ staging if aegis-watchdog health check fails",
+    "Automatically restore checkpointed configuration if commit ACK misses deadline"
+  ],
+  "acceptance_criteria": [
+    "AT-1 authority tests and AT-5 execution sandbox tests pass",
+    "Simulated firewall self-disconnection triggers verified automatic watchdog rollback"
+  ],
+  "verification_plan": [
+    "go test -race -v ./aegis/... && isolated firewall fault-injection test"
+  ],
+  "deliverables": [
+    "evr-universe/aegis/guard.go",
+    "evr-universe/cmd/aegis-watchdog/main.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 4,
+    "max_depth": 4,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

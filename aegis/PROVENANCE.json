@@ -1,0 +1,76 @@
+{
+  "provenance_version": "1.0",
+  "seed_id": "seed-004-aegis-authority",
+  "seed_level": "L1",
+  "seed_status": "authorized",
+  "approved_by": "owner:tk",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "seed_file_sha256": "sha256:44a1cfb22056471f4afe72aae42c21e504dffed747cb1cef93bac6585ca29c97",
+  "authorized_scope": [
+    "Identity authentication with constant-time token verification and revocation",
+    "Explicit least-privilege Capability engine (default deny)",
+    "Policy engine with R0-R5 blast-radius classification and ContinuityGraph self-disconnection guard",
+    "Bound Approval engine with execution-boundary TOCTOU re-verification",
+    "Desired vs Observed vs Verified state store with checkpoint/stage/commit/rollback",
+    "Spark Seatbelt sandbox path confinement and /usr/bin/sandbox-exec profile contract",
+    "Standalone out-of-band aegis-watchdog Go binary over Unix domain socket (~/.evr/aegis.sock)",
+    "Atomic PEP/1.0 audit trail in PEPStore"
+  ],
+  "git_base_commit": "5c345545a35a8d366fdf9328b9b5348d9a86c49d",
+  "go_module_external_dependencies": 0,
+  "changed_files": [
+    {
+      "path": "genesis/seeds/seed_004_aegis_authority.json",
+      "sha256": "sha256:44a1cfb22056471f4afe72aae42c21e504dffed747cb1cef93bac6585ca29c97"
+    },
+    {
+      "path": "aegis/guard.go",
+      "sha256": "sha256:b8fbb32e35d7f70be45c58270db315ad53e80edd241198a3435435080077fb3f"
+    },
+    {
+      "path": "aegis/watchdog.go",
+      "sha256": "sha256:da2bf014aaff433f2e21c84e00a31e30a6e263dd87d89379a1fe435699c36e5b"
+    },
+    {
+      "path": "aegis/guard_test.go",
+      "sha256": "sha256:be57754c074c68bb671a21cd77b959b4f6d261adb12acffcc8ef5645e980d8b3"
+    },
+    {
+      "path": "cmd/aegis-watchdog/main.go",
+      "sha256": "sha256:c9380c72d2da60e8dac4367fc2d71d2b3dad55985f7be837a1f445e34e9fcd2d"
+    }
+  ],
+  "build_and_test_evidence": {
+    "aegis_race_suite": {
+      "command": "go test -race -count=1 -v ./aegis/...",
+      "passed": 6,
+      "failed": 0,
+      "duration_sec": 1.335
+    },
+    "genesis_race_suite": {
+      "command": "go test -race -count=1 -v ./genesis/...",
+      "passed": 24,
+      "failed": 0,
+      "duration_sec": 1.555
+    },
+    "watchdog_binary_build": {
+      "command": "go build -o /tmp/aegis-watchdog ./cmd/aegis-watchdog",
+      "status": "pass",
+      "binary_size_bytes": null
+    }
+  },
+  "preserved_unretroactive_seeds": [
+    {
+      "seed_id": "seed-002b-gex-recovery-and-projection-integrity",
+      "status": "proposed",
+      "note": "Preserved as proposed without retroactive authorization per Owner instruction."
+    }
+  ],
+  "outstanding_assurance_work": [
+    "External OS SIGKILL process-kill test on separate coordinator and watchdog processes",
+    "Hardware power-loss / filesystem fsync durability testing on target macOS APFS volume",
+    "Pre-Stage-7 audit findings on genesis/recovery.go (gex_result_manifests/gex_attempt_meta rebuild lossiness, gex_attempts.artifact_ref CAS mark root, and ListDigests/os.Remove TOCTOU window)"
+  ],
+  "acceptance_decision": "stage_7_implemented_and_race_verified_pending_owner_review"
+}

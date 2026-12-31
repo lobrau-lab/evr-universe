@@ -1,0 +1,77 @@
+{
+  "genesis_version": "1.0",
+  "seed_id": "seed-001-data-pep",
+  "level": "L1",
+  "parent_seed_id": "genesis-000",
+  "parent_hash": "sha256:ffd321179933a0f749f7b1f222821583bfc75cccce9e84ec3ca35ad717635032",
+  "domain": "data_and_pep",
+  "revision": 1,
+  "status": "authorized",
+  "objective": "Implement the single-authority PEP/1.0 event journal, SQLite WAL state store, transactional outbox, derived JSONL exporter, and SHA-256 CAS artifact store.",
+  "scope": {
+    "includes": [
+      "SQLite WAL authoritative event journal and sequence generator",
+      "Transactional outbox table for derived JSONL export",
+      "SHA-256 content-addressed artifact store",
+      "Hash-chain verification and side-effect-safe replay engine"
+    ],
+    "excludes": [
+      "Distributed brokers such as Kafka or NATS",
+      "Multi-master write replication"
+    ]
+  },
+  "requirements": [
+    "SQLite WAL is the sole authoritative writer for PEP/1.0 events and task state",
+    "JSONL streams are strictly derived from committed outbox entries",
+    "Missing telemetry remains null across storage and export",
+    "Replay defaults to simulation mode blocking external side effects"
+  ],
+  "invariants": [
+    "PEP-005: Historical events are immutable",
+    "PEP-012: Replay cannot silently repeat side effects",
+    "DS-004: Unknown telemetry remains null"
+  ],
+  "dependencies": [
+    "genesis-000"
+  ],
+  "interfaces": [
+    "evr-universe/genesis/schemas/EVENT_ENVELOPE.schema.json",
+    "~/.evr/telemetry/evr.db"
+  ],
+  "permissions": [
+    "storage.sqlite.rw",
+    "storage.cas.write"
+  ],
+  "failure_modes": [
+    "Disk exhaustion during event commit",
+    "Corrupted or truncated hash chain",
+    "Duplicate event delivery"
+  ],
+  "recovery_rules": [
+    "Abort commit and refuse durable acknowledgment when SQLite write fails",
+    "Deduplicate consumers by event_id and resume from durable checkpoint"
+  ],
+  "acceptance_criteria": [
+    "AT-0 and AT-2 test suites pass",
+    "Tampered event hash triggers deterministic integrity failure",
+    "Replay reconstructs state without re-executing external side effects"
+  ],
+  "verification_plan": [
+    "go test -race -v ./genesis/..."
+  ],
+  "deliverables": [
+    "evr-universe/genesis/pep_store.go",
+    "evr-universe/genesis/pep_replay.go",
+    "evr-universe/genesis/pep_test.go"
+  ],
+  "expansion": {
+    "max_child_seeds": 4,
+    "max_depth": 4,
+    "max_revisions": 5
+  },
+  "provenance": {
+    "generator": "genesis-architect",
+    "validator": "evr-universe/genesis",
+    "approved_by": "owner:tk"
+  }
+}

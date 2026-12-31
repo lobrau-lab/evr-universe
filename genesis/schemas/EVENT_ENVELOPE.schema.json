@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://evr-universe.local/schemas/genesis/EVENT_ENVELOPE.schema.json",
+  "title": "PEP/1.0 Universal Event Envelope",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "protocol",
+    "event_id",
+    "event_type",
+    "event_version",
+    "sequence",
+    "timestamp",
+    "identity",
+    "routing",
+    "causality",
+    "authorization",
+    "epistemic_state",
+    "payload",
+    "artifact_refs",
+    "integrity"
+  ],
+  "properties": {
+    "protocol": {
+      "type": "string",
+      "const": "PEP/1.0"
+    },
+    "event_id": {
+      "type": "string",
+      "minLength": 8
+    },
+    "event_type": {
+      "type": "string",
+      "pattern": "^(system|agent|task|execution|model|tool|authority|observation|cognition|knowledge|experiment|telemetry|security|evolution|communication)\\.[a-z0-9_.-]+$"
+    },
+    "event_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+    },
+    "sequence": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "timestamp": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["occurred_at", "recorded_at", "monotonic_ns"],
+      "properties": {
+        "occurred_at": { "type": "string", "minLength": 20 },
+        "recorded_at": { "type": "string", "minLength": 20 },
+        "monotonic_ns": { "type": ["integer", "null"], "minimum": 0 }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["producer_id", "producer_type", "runtime_id"],
+      "properties": {
+        "producer_id": { "type": "string", "minLength": 2 },
+        "producer_type": {
+          "type": "string",
+          "enum": ["owner", "supervisor", "verifier", "agent", "heartbeat_dreamer", "tool", "model", "watchdog"]
+        },
+        "runtime_id": { "type": "string", "minLength": 2 }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "destination", "channel"],
+      "properties": {
+        "source": { "type": "string", "minLength": 2 },
+        "destination": { "type": "string", "minLength": 2 },
+        "channel": { "type": "string", "minLength": 2 }
+      }
+    },
+    "causality": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["trace_id", "span_id", "parent_span_id", "causation_event_id", "correlation_id"],
+      "properties": {
+        "trace_id": { "type": "string", "minLength": 8 },
+        "span_id": { "type": "string", "minLength": 4 },
+        "parent_span_id": { "type": ["string", "null"] },
+        "causation_event_id": { "type": ["string", "null"] },
+        "correlation_id": { "type": "string", "minLength": 2 }
+      }
+    },
+    "authorization": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["policy_id", "decision_id", "capability"],
+      "properties": {
+        "policy_id": { "type": "string", "minLength": 2 },
+        "decision_id": { "type": "string", "minLength": 2 },
+        "capability": { "type": "string", "minLength": 2 }
+      }
+    },
+    "epistemic_state": {
+      "type": "string",
+      "enum": ["HYPOTHESIZED", "OBSERVED", "VERIFIED", "REJECTED", "SUPERSEDED"]
+    },
+    "payload": {
+      "type": "object"
+    },
+    "artifact_refs": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^sha256:[0-9a-f]{64}$"
+      }
+    },
+    "integrity": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["hash_algorithm", "previous_hash", "event_hash"],
+      "properties": {
+        "hash_algorithm": { "type": "string", "const": "sha256" },
+        "previous_hash": {
+          "type": ["string", "null"],
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        },
+        "event_hash": {
+          "type": "string",
+          "pattern": "^sha256:[0-9a-f]{64}$"
+        }
+      }
+    }
+  }
+}
