@@ -70,15 +70,15 @@ Baseline audited at `main` / `origin/main` commit `23c207c` (`docs(evr): add SPA
 - **Acceptance criteria:** Malformed `EVR_MODEL_REGISTRY` exits non-zero; oversized model cannot bypass residency budget.
 
 ### EVR-P0-4 · Unified Metal lease coordination
-- **Status:** Implemented (uncommitted; Gate `G3` verified via `-race` unit tests; Unix socket supervisor test skipped in sandbox due to `bind: operation not permitted`)
+- **Status:** Verified & Closed (Gate `G3` verified via `-race` unit tests including live Unix socket supervisor test on Apple M5)
 - **Affected files:** `server/metal_lease.go`, `server/metal_lease_test.go`, `server/providers.go`
 - **Requirements:** Acquire existing leases in fixed order (`~/.deepclaw/supervisor.sock` if present, then `syscall.Flock` on `/tmp/deepclaw-locks/metal_compute.lock`); release deterministically in reverse order via `sync.Once` on finish, error, panic, or cancel. Bounded waiting with explicit failure behavior.
 - **Dependencies / Blockers:** `EVR-P0-1`.
-- **Regression tests:** `TestMetalLeaseFlockMutualExclusionAndRelease` (PASS), `TestMetalLeaseCancelWhileWaiting` (PASS), `TestMetalLeaseDisabledIsNoOp` (PASS), `TestMetalLeaseSupervisorAndFlockOrder` (SKIP — sandbox `listen unix ... bind: operation not permitted`; shortened to `/tmp/evr-ml-*` for macOS 104-byte `sun_path` compatibility).
+- **Regression tests:** `TestMetalLeaseFlockMutualExclusionAndRelease` (PASS), `TestMetalLeaseCancelWhileWaiting` (PASS), `TestMetalLeaseDisabledIsNoOp` (PASS), `TestMetalLeaseSupervisorAndFlockOrder` (PASS, `0.03s` with `-race` on unrestricted host).
 - **Acceptance criteria:** Concurrent holder causes wait/backpressure or timeout error; lock always released.
 
 ### EVR-P0-5 · Cooperative cancellation end-to-end
-- **Status:** Implemented (uncommitted; Gate `G5` verified via `-race` unit tests)
+- **Status:** Verified & Closed (Gate `G5` verified via `-race` unit tests)
 - **Affected files:** `server/cancel.go`, `server/cancel_test.go`, `server/router.go`
 - **Requirements:** Implement `POST /v1/cancel/{request_id}` (mapped via `request_id` or `X-EVR-Trace`) and propagate HTTP client disconnects via `context.WithCancel` to stop backend generation and free the model slot and Metal lease. Race-safe and idempotent.
 - **Dependencies / Blockers:** `EVR-P0-4`. Client impact: `NOVA-SWIFT`, `local-spark-agent`.
@@ -86,12 +86,16 @@ Baseline audited at `main` / `origin/main` commit `23c207c` (`docs(evr): add SPA
 - **Acceptance criteria:** Cancelling an in-flight generation stops the backend worker, releases slot/lease, and allows subsequent requests to succeed.
 
 ### EVR-P0-6 · UMA active + cache memory guard
-- **Status:** Implemented (unit tests & `-race` passed; live M5 Metal hardware validation blocked in headless sandbox — pending unrestricted Terminal run before P1)
+- **Status:** Verified & Closed on Apple M5 (`2026-12-31` unrestricted hardware validation passed — P0 complete, ready for P1)
 - **Affected files:** `server/adapters/mlx_provider.py`, `server/adapters/test_uma_guard.py`, `server/adapters/test_mlx_provider.py`, `server/providers.go`, `server/router.go`, `server/uma_guard_test.go`
 - **Requirements:** Gate residency strictly with `mx.get_active_memory() + mx.get_cache_memory()` (never `mx.get_peak_memory()`) against configured budget (default `24,576 MB`); check before/after model load and generation; evict idle LRU KV slots before rejecting; never evict active generation slots; return explicit HTTP `503` (`code: "uma_memory_pressure"`, `NonFallbackError`) when memory cannot be reclaimed; capture `iogpu.wired_limit_mb` (`null` when unavailable, `0` flagged `iogpu_wired_limit_reliable: false`).
-- **Dependencies / Blockers:** `EVR-P0-3`. Live M5 Metal check blocked in sandbox: `/opt/homebrew/bin/python3` has `mlx` installed but raises `ImportError: [metal::load_device] No Metal device available.` On this M5 Mac, `sysctl -n iogpu.wired_limit_mb` currently reads `0`.
-- **Regression tests:** `test_uma_guard.py` (6/6 PASS), `test_mlx_provider.py` (6/6 PASS), `TestParseIOGPUWiredLimitMB` / `TestResidencySnapshotIncludesWiredLimitField` / `TestRouterReturns503OnUMAPressure` / `TestUMAGuardActiveSlotProtectionAndEvictionCycles` (4/4 PASS with `-race` in `1.304s`). Full `go test ./...` and `go test -race ./...`: zero races/regressions; only the 2 preserved sandbox-blocked loopback listener failures (`TestOSCMessageIsSentOnlyToConfiguredLoopback`, `TestOpenAIHTTPBackendNormalizesChatAndEmbeddings`) plus `TestMetalLeaseSupervisorAndFlockOrder` skip (`bind: operation not permitted`).
-- **Acceptance criteria:** Simulated overrun evicts idle LRU slots or returns explicit `503` without fallback; active slots protected; `iogpu_wired_limit_mb` preserves `null` and treats `0` as unreliable. Do not proceed to `P1` until unrestricted M5 hardware validation passes.
+- **Live M5 Hardware Readings (`2026-12-31`):**
+  - Device: `Apple M5` (`architecture: applegpu_g17g`, `Device(gpu, 0)`, `metal_available: true`)
+  - Physical UMA memory: `34,359,738,368` bytes (`32,768 MB`); `max_recommended_working_set_size`: `26,800,603,136` bytes (`25,559 MB`, confirming `24,576 MB` default budget stays below Metal recommended working set)
+  - `sysctl -n iogpu.wired_limit_mb`: `0` (confirmed `iogpu_wired_limit_reliable: false` guard is required on this host)
+  - Live `2048x2048` float16 matmul probe: `active` `0` → `16,777,218` bytes (`16.0 MB`), `cache` `0` bytes
+- **Regression tests:** `test_uma_guard.py` (6/6 PASS), `test_mlx_provider.py` (6/6 PASS), `TestParseIOGPUWiredLimitMB` / `TestResidencySnapshotIncludesWiredLimitField` / `TestRouterReturns503OnUMAPressure` / `TestUMAGuardActiveSlotProtectionAndEvictionCycles` (4/4 PASS with `-race`). All 3 previously sandbox-blocked Go `-race` tests verified PASS on unrestricted host (`TestOSCMessageIsSentOnlyToConfiguredLoopback` 0.00s, `TestMetalLeaseSupervisorAndFlockOrder` 0.03s, `TestOpenAIHTTPBackendNormalizesChatAndEmbeddings` 0.00s; `ok evr-universe/server 1.471s`).
+- **Acceptance criteria:** Simulated overrun evicts idle LRU slots or returns explicit `503` without fallback; active slots protected; `iogpu_wired_limit_mb` preserves `null` and treats `0` as unreliable. Unrestricted M5 hardware validation passed.
 
 ## P1 — Inference Reliability
 
