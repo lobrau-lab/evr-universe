@@ -27,6 +27,8 @@ const maxTextBytes = 512 << 10
 const snapshotLimit = 32
 const maxAllowedTokens = 16384
 
+const defaultMaxModelQueue = 8
+
 var ErrQueueFull = errors.New("request queue is full (EVR_MAX_QUEUE limit reached)")
 
 type concurrencyLimiter struct {
@@ -110,7 +112,8 @@ type Router struct {
 	origins       map[string]bool
 	mu            sync.Mutex // guards snapshots/order only; never held during generation
 	modelLocksMu  sync.Mutex
-	modelSlots    map[string]chan struct{}
+	modelSlots    map[string]*concurrencyLimiter
+	maxModelQueue int // 0 => use control.MaxQueue() or defaultMaxModelQueue; >0 => explicit bound; -1 => zero queue (immediate 429 when busy)
 	globalLimiter concurrencyLimiter
 	streamLimiter concurrencyLimiter
 	snapshots     map[string][]byte
@@ -172,7 +175,7 @@ func NewRouterWithControlPlane(registry *ProviderRegistry, token string, allowed
 		registry:   registry,
 		token:      token,
 		origins:    make(map[string]bool, len(allowedOrigins)),
-		modelSlots: make(map[string]chan struct{}),
+		modelSlots: make(map[string]*concurrencyLimiter),
 		snapshots:  make(map[string][]byte),
 		executor:   executor,
 		cache:      cache,
@@ -284,29 +287,70 @@ func recoverPanics(next http.Handler) http.Handler {
 	})
 }
 
-// acquireModelSlot serializes requests per model ID using a channel semaphore
-// so queued requests abort immediately when ctx is cancelled.
+// SetMaxModelQueue overrides the per-model bounded queue depth (G2).
+// Use 0 for zero-waiter strict rejection when busy, or >0 for bounded FIFO queueing.
+func (r *Router) SetMaxModelQueue(n int) {
+	r.modelLocksMu.Lock()
+	defer r.modelLocksMu.Unlock()
+	if n == 0 {
+		r.maxModelQueue = -1 // sentinel for explicit zero-depth queue
+	} else {
+		r.maxModelQueue = n
+	}
+}
+
+func (r *Router) effectiveMaxModelQueue() int {
+	r.modelLocksMu.Lock()
+	override := r.maxModelQueue
+	r.modelLocksMu.Unlock()
+	if override == -1 {
+		return 0
+	}
+	if override > 0 {
+		return override
+	}
+	if r.control != nil && r.control.MaxQueue() >= 0 {
+		return r.control.MaxQueue()
+	}
+	return defaultMaxModelQueue
+}
+
+// acquireModelSlot enforces EVR-P1-1 (G2): strictly one active generation per
+// resident model with a FIFO bounded waiter queue and immediate context
+// cancellation (integrates cleanly with InflightTracker before MetalLease).
 func (r *Router) acquireModelSlot(ctx context.Context, id string) (func(), error) {
 	if id == "" {
 		id = r.registry.DefaultID()
 	}
 	r.modelLocksMu.Lock()
 	if r.modelSlots == nil {
-		r.modelSlots = make(map[string]chan struct{})
+		r.modelSlots = make(map[string]*concurrencyLimiter)
 	}
-	slot, ok := r.modelSlots[id]
+	lim, ok := r.modelSlots[id]
 	if !ok {
-		slot = make(chan struct{}, 1)
-		r.modelSlots[id] = slot
+		lim = &concurrencyLimiter{}
+		r.modelSlots[id] = lim
 	}
 	r.modelLocksMu.Unlock()
-	select {
-	case slot <- struct{}{}:
-		var once sync.Once
-		return func() { once.Do(func() { <-slot }) }, nil
-	case <-ctx.Done():
-		return nil, ctx.Err()
+	return lim.AcquireWithQueue(ctx, 1, r.effectiveMaxModelQueue())
+}
+
+// modelSlotStats returns per-model active and queued counts for observability.
+func (r *Router) modelSlotStats() map[string]map[string]int {
+	r.modelLocksMu.Lock()
+	snapshot := make(map[string]*concurrencyLimiter, len(r.modelSlots))
+	for k, v := range r.modelSlots {
+		snapshot[k] = v
 	}
+	r.modelLocksMu.Unlock()
+	out := make(map[string]map[string]int, len(snapshot))
+	for id, lim := range snapshot {
+		a, q := lim.Stats()
+		if a > 0 || q > 0 {
+			out[id] = map[string]int{"active": a, "queued": q}
+		}
+	}
+	return out
 }
 
 // acquireGlobalSlot enforces control.MaxConcurrentRequests() and
@@ -802,18 +846,20 @@ func (r *Router) chatCompletions(w http.ResponseWriter, req *http.Request) {
 			}
 			defer releaseGlobal()
 			r.logDebug("stream acquired model=%s ctx_len=%d", modelID, opts.ContextLength)
+			// Acquire per-model single-slot + bounded queue BEFORE MetalLease so queued
+			// requests never hold the cross-process GPU lease while waiting.
+			unlockModel, slotErr := r.acquireModelSlot(callCtx, modelID)
+			if slotErr != nil {
+				r.writeSlotError(w, slotErr)
+				return
+			}
+			defer unlockModel()
 			releaseGuard, guardErr := r.registry.AcquireMemoryGuard(callCtx, modelID)
 			if guardErr != nil {
 				writeError(w, http.StatusServiceUnavailable, guardErr.Error(), "server_error")
 				return
 			}
 			defer releaseGuard()
-			unlockModel, slotErr := r.acquireModelSlot(callCtx, modelID)
-			if slotErr != nil {
-				writeError(w, http.StatusServiceUnavailable, slotErr.Error(), "server_error")
-				return
-			}
-			defer unlockModel()
 
 			headersSent := false
 			flush, _ := w.(http.Flusher)
@@ -1058,17 +1104,19 @@ func (r *Router) invokeBackend(ctx context.Context, modelID string, backend Back
 	}
 	defer releaseGlobal()
 
-	releaseGuard, err := r.registry.AcquireMemoryGuard(ctx, modelID)
-	if err != nil {
-		return ChatResult{}, err
-	}
-	defer releaseGuard()
-
+	// Acquire per-model single-slot + bounded queue BEFORE MetalLease so queued
+	// requests never hold the cross-process GPU lease while waiting.
 	unlockModel, err := r.acquireModelSlot(ctx, modelID)
 	if err != nil {
 		return ChatResult{}, err
 	}
 	defer unlockModel()
+
+	releaseGuard, err := r.registry.AcquireMemoryGuard(ctx, modelID)
+	if err != nil {
+		return ChatResult{}, err
+	}
+	defer releaseGuard()
 
 	if tb, ok := backend.(ToolBackend); ok {
 		return tb.GenerateChat(ctx, applyInputPolicy(enriched), opts, tools)

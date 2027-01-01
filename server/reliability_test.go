@@ -256,7 +256,7 @@ func TestAcquireModelSlotAndGlobalLimiterAbortOnCancel(t *testing.T) {
 
 	r := &Router{
 		registry:   NewProviderRegistry("m1", &fakeStreamingBackend{chunks: []string{"ok"}}),
-		modelSlots: make(map[string]chan struct{}),
+		modelSlots: make(map[string]*concurrencyLimiter),
 		control:    control,
 	}
 

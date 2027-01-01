@@ -99,7 +99,7 @@ Baseline audited at `main` / `origin/main` commit `23c207c` (`docs(evr): add SPA
 
 ## P1 — Inference Reliability
 
-- **EVR-P1-1 (`G2`):** Single-slot scheduling & bounded queue (`server/router.go`, `server/providers.go`).
+- **EVR-P1-1 (`G2`):** **Verified & Implemented** — Single-slot scheduling (`limit=1`) + FIFO bounded per-model waiter queue (`defaultMaxModelQueue=8` or `control.MaxQueue()`) integrated directly with `InflightTracker` cancellation and acquired *before* `MetalLease` (zero second GPU lock); returns `HTTP 429` (`queue_full`) on overflow (`server/router.go`, `server/scheduler_p1_test.go`: `TestP1SingleSlotAndBoundedModelQueueReturns429` PASS, `TestP1QueuedRequestCancellationFreesSlotImmediately` PASS with `-race`).
 - **EVR-P1-2 (`G4`):** Forward `max_tokens`, `temperature`, `top_p`, and `repetition_penalty` into streaming and non-streaming adapters (`server/providers.go`, `server/adapters/mlx_provider.py`, `server/adapters/gguf_provider.py`).
 - **EVR-P1-3 (`G6`):** Explicit fallback behavior (`X-EVR-Fallback-From`/`X-EVR-Fallback-To`), no silent downgrade to incompatible micro-models, internal stream fallback in `router.go`.
 - **EVR-P1-4 (`G4`, `G6`):** Remove silent `except Exception:` swallowing in `mlx_provider.py`.
