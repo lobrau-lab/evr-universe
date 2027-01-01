@@ -1,6 +1,7 @@
 #ifndef EVR_GAME_ABI_H
 #define EVR_GAME_ABI_H
 
+#include "evr_engine/action_schedule.h"
 #include "evr_engine/engine.h"
 #include "evr_engine/perception.h"
 #include "evr_engine/temporal.h"
@@ -146,6 +147,28 @@ evr_abi_status_t evr_game_engine_perceive(
     uint32_t observer_id,
     const evr_sensor_profile_t *profile,
     evr_observation_t *out_obs
+);
+
+/* ---- Stage 9: Additive Action Scheduling, Policy Gate & Evidence Ledger ABI ---- */
+
+evr_abi_status_t evr_game_engine_set_action_policy(
+    evr_game_engine_t *engine,
+    const evr_action_policy_t *policy
+);
+
+evr_abi_status_t evr_game_engine_submit_proposal(
+    evr_game_engine_t *engine,
+    const evr_action_proposal_t *proposal,
+    uint64_t *out_proposal_id,
+    evr_action_outcome_t *out_submit_outcome
+);
+
+evr_abi_status_t evr_game_engine_get_action_ledger(
+    const evr_game_engine_t *engine,
+    evr_action_record_t *out_records,
+    uint32_t max_records,
+    uint32_t *out_count,
+    uint64_t *out_ledger_hash
 );
 
 #ifdef __cplusplus

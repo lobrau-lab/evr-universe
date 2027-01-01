@@ -9,6 +9,7 @@ struct evr_game_engine {
     evr_sim_world_t world;
     evr_game_config_t config;
     evr_temporal_bank_t temporal;
+    evr_action_scheduler_t actions;
     uint64_t commands_accepted;
     uint64_t commands_rejected;
 };
@@ -60,6 +61,7 @@ evr_game_engine_t *evr_game_engine_create(const evr_game_config_t *config) {
     int64_t step_us = (int64_t)llround(config->fixed_dt_sec * 1000000.0);
     if (step_us > 0) tcfg.fixed_step_us = step_us;
     evr_temporal_init(&engine->temporal, &tcfg);
+    evr_action_scheduler_init(&engine->actions, NULL);
     return engine;
 }
 
@@ -301,6 +303,24 @@ evr_abi_status_t evr_game_engine_set_subsystem_paused(
         : EVR_ABI_ERR_INVALID_COMMAND;
 }
 
+static int32_t abi_exec_proposal(void *ctx, const evr_action_proposal_t *p) {
+    evr_game_engine_t *engine = (evr_game_engine_t *)ctx;
+    evr_game_command_t cmd;
+    memset(&cmd, 0, sizeof(cmd));
+    cmd.type = (evr_game_command_type_t)p->command_type;
+    cmd.entity_id = p->target_entity_id;
+    cmd.vec_a = p->vec_a;
+    cmd.vec_b = p->vec_b;
+    cmd.half_extents = p->half_extents;
+    memcpy(cmd.tag, p->tag, sizeof(cmd.tag));
+    return (int32_t)evr_game_engine_execute(engine, &cmd, NULL);
+}
+
+static uint64_t abi_world_hash(const void *ctx) {
+    const evr_game_engine_t *engine = (const evr_game_engine_t *)ctx;
+    return evr_sim_state_hash(&engine->world);
+}
+
 evr_abi_status_t evr_game_engine_advance_temporal(
     evr_game_engine_t *engine,
     int64_t wall_dt_us,
@@ -324,6 +344,15 @@ evr_abi_status_t evr_game_engine_advance_temporal(
         evr_temporal_step_master_tick(&engine->temporal, fired);
         engine->temporal.pending_budget_us -= engine->temporal.fixed_step_us;
         steps++;
+
+        /* Stage 9: Resolve scheduled action proposals deterministically before physics */
+        evr_action_scheduler_resolve_tick(
+            &engine->actions,
+            engine->temporal.master_tick,
+            engine,
+            abi_exec_proposal,
+            abi_world_hash
+        );
 
         if (fired[EVR_CLOCK_PHYSICS]) {
             step_physics_once(engine);
@@ -374,6 +403,54 @@ evr_abi_status_t evr_game_engine_perceive(
     if (!engine || !profile || !out_obs) return EVR_ABI_ERR_NULL_ARG;
     if (!evr_perceive_world(&engine->world, observer_id, profile, out_obs)) {
         return EVR_ABI_ERR_ENTITY_NOT_FOUND;
+    }
+    return EVR_ABI_OK;
+}
+
+/* ---- Stage 9: Additive Action Scheduling, Policy Gate & Evidence Ledger ABI ---- */
+
+evr_abi_status_t evr_game_engine_set_action_policy(
+    evr_game_engine_t *engine,
+    const evr_action_policy_t *policy
+) {
+    if (!engine || !policy) return EVR_ABI_ERR_NULL_ARG;
+    evr_action_scheduler_set_policy(&engine->actions, policy);
+    return EVR_ABI_OK;
+}
+
+evr_abi_status_t evr_game_engine_submit_proposal(
+    evr_game_engine_t *engine,
+    const evr_action_proposal_t *proposal,
+    uint64_t *out_proposal_id,
+    evr_action_outcome_t *out_submit_outcome
+) {
+    if (!engine || !proposal) return EVR_ABI_ERR_NULL_ARG;
+    uint64_t h = evr_sim_state_hash(&engine->world);
+    evr_action_outcome_t outcome = evr_action_scheduler_submit(
+        &engine->actions,
+        proposal,
+        engine->temporal.master_tick,
+        h,
+        out_proposal_id
+    );
+    if (out_submit_outcome) *out_submit_outcome = outcome;
+    return EVR_ABI_OK;
+}
+
+evr_abi_status_t evr_game_engine_get_action_ledger(
+    const evr_game_engine_t *engine,
+    evr_action_record_t *out_records,
+    uint32_t max_records,
+    uint32_t *out_count,
+    uint64_t *out_ledger_hash
+) {
+    if (!engine) return EVR_ABI_ERR_NULL_ARG;
+    uint32_t total = engine->actions.ledger_count;
+    if (out_count) *out_count = total;
+    if (out_ledger_hash) *out_ledger_hash = evr_action_ledger_hash(&engine->actions);
+    if (out_records && max_records > 0) {
+        uint32_t copy_n = total < max_records ? total : max_records;
+        memcpy(out_records, engine->actions.ledger, copy_n * sizeof(evr_action_record_t));
     }
     return EVR_ABI_OK;
 }

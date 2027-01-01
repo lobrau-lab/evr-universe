@@ -259,11 +259,89 @@ static void test_stage8_temporal_and_perception_abi(void) {
     evr_game_engine_destroy(eng);
 }
 
+static void test_stage9_action_proposal_policy_and_ledger_abi(void) {
+    evr_game_config_t cfg = {
+        .seed = 909,
+        .fixed_dt_sec = 0.01,
+        .enforce_bounds = true,
+        .world_min_x = 0.0,
+        .world_min_y = 0.0,
+        .world_max_x = 20.0,
+        .world_max_y = 20.0,
+        .max_speed = 3.0
+    };
+    evr_game_engine_t *eng = evr_game_engine_create(&cfg);
+    assert(eng != NULL);
+
+    evr_game_command_t s1 = {
+        .type = EVR_CMD_SPAWN_ENTITY,
+        .entity_id = 1,
+        .vec_a = {2.0, 2.0, 0.0},
+        .vec_b = {0.0, 0.0, 0.0},
+        .half_extents = {0.5, 0.5, 0.5},
+        .tag = "actor"
+    };
+    assert(evr_game_engine_execute(eng, &s1, NULL) == EVR_ABI_OK);
+
+    evr_action_policy_t pol = evr_action_default_policy();
+    pol.allowed_command_mask = (1u << EVR_CMD_SET_VELOCITY) | (1u << EVR_CMD_STOP_ENTITY);
+    pol.min_ticks_between_actions = 3;
+    pol.require_actor_match = true;
+    assert(evr_game_engine_set_action_policy(eng, &pol) == EVR_ABI_OK);
+
+    /* Proposal 1 (tick 1): valid SET_VELOCITY */
+    evr_action_proposal_t p1 = {
+        .actor_id = 1,
+        .scheduled_master_tick = 1,
+        .command_type = EVR_CMD_SET_VELOCITY,
+        .target_entity_id = 1,
+        .vec_a = {2.0, 0.0, 0.0},
+        .planner_tag = "nova",
+        .rationale_hash = 0x1111
+    };
+    /* Proposal 2 (tick 2): rate-limited */
+    evr_action_proposal_t p2 = p1;
+    p2.scheduled_master_tick = 2;
+    p2.rationale_hash = 0x2222;
+    /* Proposal 3 (tick 4): exceeds speed limit (10.0 > 3.0) -> DENIED_VALIDATION */
+    evr_action_proposal_t p3 = p1;
+    p3.scheduled_master_tick = 4;
+    p3.vec_a.x = 10.0;
+    p3.rationale_hash = 0x3333;
+
+    uint64_t id1 = 0, id2 = 0, id3 = 0;
+    assert(evr_game_engine_submit_proposal(eng, &p1, &id1, NULL) == EVR_ABI_OK);
+    assert(evr_game_engine_submit_proposal(eng, &p2, &id2, NULL) == EVR_ABI_OK);
+    assert(evr_game_engine_submit_proposal(eng, &p3, &id3, NULL) == EVR_ABI_OK);
+    assert(id1 == 1 && id2 == 2 && id3 == 3);
+
+    evr_temporal_step_report_t rep;
+    assert(evr_game_engine_advance_temporal(eng, 40000, &rep) == EVR_ABI_OK);
+    assert(rep.master_ticks_executed == 4);
+
+    evr_action_record_t recs[8];
+    uint32_t count = 0;
+    uint64_t ledger_hash = 0;
+    assert(evr_game_engine_get_action_ledger(eng, recs, 8, &count, &ledger_hash) == EVR_ABI_OK);
+    assert(count == 3);
+    assert(ledger_hash != 0);
+    assert(recs[0].outcome == EVR_ACTION_ACCEPTED);
+    assert(recs[0].pre_state_hash != recs[0].post_state_hash);
+    assert(recs[1].outcome == EVR_ACTION_DENIED_RATE_LIMIT);
+    assert(recs[1].pre_state_hash == recs[1].post_state_hash);
+    assert(recs[2].outcome == EVR_ACTION_DENIED_VALIDATION);
+    assert(recs[2].validation_status == EVR_ABI_ERR_SPEED_LIMIT);
+    assert(recs[2].pre_state_hash == recs[2].post_state_hash);
+
+    evr_game_engine_destroy(eng);
+}
+
 int main(void) {
     test_lifecycle_and_invalid_configs();
     test_regression_fixture_840640afb6fcf1f1();
     test_command_validation_and_authoritative_bounds();
     test_stage8_temporal_and_perception_abi();
+    test_stage9_action_proposal_policy_and_ledger_abi();
     printf("EVR_GAME_ABI_C17_TESTS: ALL PASSED (BASELINE_FIXTURE=840640afb6fcf1f1)\n");
     return 0;
 }
