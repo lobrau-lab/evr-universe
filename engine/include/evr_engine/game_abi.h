@@ -2,6 +2,8 @@
 #define EVR_GAME_ABI_H
 
 #include "evr_engine/engine.h"
+#include "evr_engine/perception.h"
+#include "evr_engine/temporal.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -106,6 +108,45 @@ evr_abi_status_t evr_game_engine_emit_trace_json(
 );
 
 void evr_game_engine_destroy(evr_game_engine_t *engine);
+
+/* ---- Stage 8: Additive Multi-Rate Temporal & Band-Limited Perception ABI ---- */
+
+evr_abi_status_t evr_game_engine_configure_temporal(
+    evr_game_engine_t *engine,
+    const evr_temporal_config_t *config
+);
+
+evr_abi_status_t evr_game_engine_set_time_scale_ppm(
+    evr_game_engine_t *engine,
+    uint32_t new_scale_ppm
+);
+
+evr_abi_status_t evr_game_engine_set_subsystem_paused(
+    evr_game_engine_t *engine,
+    evr_clock_id_t clock_id,
+    bool paused
+);
+
+/* Advances the integer master clock by wall_dt_us (scaled by time_scale_ppm).
+ * Steps authoritative physics on each master tick where EVR_CLOCK_PHYSICS fires. */
+evr_abi_status_t evr_game_engine_advance_temporal(
+    evr_game_engine_t *engine,
+    int64_t wall_dt_us,
+    evr_temporal_step_report_t *out_report
+);
+
+evr_abi_status_t evr_game_engine_get_temporal(
+    const evr_game_engine_t *engine,
+    evr_temporal_bank_t *out_bank
+);
+
+/* Read-only band-limited perception query; never mutates authoritative world state. */
+evr_abi_status_t evr_game_engine_perceive(
+    const evr_game_engine_t *engine,
+    uint32_t observer_id,
+    const evr_sensor_profile_t *profile,
+    evr_observation_t *out_obs
+);
 
 #ifdef __cplusplus
 }

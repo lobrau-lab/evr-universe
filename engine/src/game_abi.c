@@ -8,6 +8,7 @@
 struct evr_game_engine {
     evr_sim_world_t world;
     evr_game_config_t config;
+    evr_temporal_bank_t temporal;
     uint64_t commands_accepted;
     uint64_t commands_rejected;
 };
@@ -55,6 +56,10 @@ evr_game_engine_t *evr_game_engine_create(const evr_game_config_t *config) {
     if (!engine) return NULL;
     engine->config = *config;
     evr_sim_init(&engine->world, config->seed, config->fixed_dt_sec);
+    evr_temporal_config_t tcfg = evr_temporal_default_config();
+    int64_t step_us = (int64_t)llround(config->fixed_dt_sec * 1000000.0);
+    if (step_us > 0) tcfg.fixed_step_us = step_us;
+    evr_temporal_init(&engine->temporal, &tcfg);
     return engine;
 }
 
@@ -170,33 +175,37 @@ evr_abi_status_t evr_game_engine_execute(
     }
 }
 
+static void step_physics_once(evr_game_engine_t *engine) {
+    evr_sim_step(&engine->world);
+    if (engine->config.enforce_bounds) {
+        for (uint32_t i = 0; i < engine->world.count; i++) {
+            evr_entity_t *e = &engine->world.entities[i];
+            if (!e->active) continue;
+            if (e->pos.x < engine->config.world_min_x) {
+                e->pos.x = engine->config.world_min_x;
+                if (e->vel.x < 0.0) e->vel.x = 0.0;
+            } else if (e->pos.x > engine->config.world_max_x) {
+                e->pos.x = engine->config.world_max_x;
+                if (e->vel.x > 0.0) e->vel.x = 0.0;
+            }
+            if (e->pos.y < engine->config.world_min_y) {
+                e->pos.y = engine->config.world_min_y;
+                if (e->vel.y < 0.0) e->vel.y = 0.0;
+            } else if (e->pos.y > engine->config.world_max_y) {
+                e->pos.y = engine->config.world_max_y;
+                if (e->vel.y > 0.0) e->vel.y = 0.0;
+            }
+        }
+    }
+}
+
 evr_abi_status_t evr_game_engine_step(
     evr_game_engine_t *engine,
     uint32_t ticks
 ) {
     if (!engine) return EVR_ABI_ERR_NULL_ARG;
     for (uint32_t t = 0; t < ticks; t++) {
-        evr_sim_step(&engine->world);
-        if (engine->config.enforce_bounds) {
-            for (uint32_t i = 0; i < engine->world.count; i++) {
-                evr_entity_t *e = &engine->world.entities[i];
-                if (!e->active) continue;
-                if (e->pos.x < engine->config.world_min_x) {
-                    e->pos.x = engine->config.world_min_x;
-                    if (e->vel.x < 0.0) e->vel.x = 0.0;
-                } else if (e->pos.x > engine->config.world_max_x) {
-                    e->pos.x = engine->config.world_max_x;
-                    if (e->vel.x > 0.0) e->vel.x = 0.0;
-                }
-                if (e->pos.y < engine->config.world_min_y) {
-                    e->pos.y = engine->config.world_min_y;
-                    if (e->vel.y < 0.0) e->vel.y = 0.0;
-                } else if (e->pos.y > engine->config.world_max_y) {
-                    e->pos.y = engine->config.world_max_y;
-                    if (e->vel.y > 0.0) e->vel.y = 0.0;
-                }
-            }
-        }
+        step_physics_once(engine);
     }
     return EVR_ABI_OK;
 }
@@ -256,4 +265,115 @@ evr_abi_status_t evr_game_engine_emit_trace_json(
 
 void evr_game_engine_destroy(evr_game_engine_t *engine) {
     free(engine);
+}
+
+/* ---- Stage 8: Additive Multi-Rate Temporal & Band-Limited Perception ABI ---- */
+
+evr_abi_status_t evr_game_engine_configure_temporal(
+    evr_game_engine_t *engine,
+    const evr_temporal_config_t *config
+) {
+    if (!engine || !config) return EVR_ABI_ERR_NULL_ARG;
+    if (!evr_temporal_init(&engine->temporal, config)) {
+        return EVR_ABI_ERR_INVALID_CONFIG;
+    }
+    return EVR_ABI_OK;
+}
+
+evr_abi_status_t evr_game_engine_set_time_scale_ppm(
+    evr_game_engine_t *engine,
+    uint32_t new_scale_ppm
+) {
+    if (!engine) return EVR_ABI_ERR_NULL_ARG;
+    return evr_temporal_set_time_scale_ppm(&engine->temporal, new_scale_ppm)
+        ? EVR_ABI_OK
+        : EVR_ABI_ERR_INVALID_CONFIG;
+}
+
+evr_abi_status_t evr_game_engine_set_subsystem_paused(
+    evr_game_engine_t *engine,
+    evr_clock_id_t clock_id,
+    bool paused
+) {
+    if (!engine) return EVR_ABI_ERR_NULL_ARG;
+    return evr_temporal_set_paused(&engine->temporal, clock_id, paused)
+        ? EVR_ABI_OK
+        : EVR_ABI_ERR_INVALID_COMMAND;
+}
+
+evr_abi_status_t evr_game_engine_advance_temporal(
+    evr_game_engine_t *engine,
+    int64_t wall_dt_us,
+    evr_temporal_step_report_t *out_report
+) {
+    if (!engine) return EVR_ABI_ERR_NULL_ARG;
+    if (wall_dt_us < 0) return EVR_ABI_ERR_INVALID_COMMAND;
+
+    evr_temporal_step_report_t rep;
+    memset(&rep, 0, sizeof(rep));
+
+    __int128 prod = (__int128)wall_dt_us * (__int128)engine->temporal.time_scale_ppm;
+    int64_t scaled_us = (int64_t)(prod / (__int128)EVR_TIME_SCALE_ONE_PPM);
+    rep.scaled_input_us = scaled_us;
+    engine->temporal.pending_budget_us += scaled_us;
+
+    uint32_t steps = 0;
+    while (engine->temporal.pending_budget_us >= engine->temporal.fixed_step_us &&
+           steps < engine->temporal.max_steps_per_call) {
+        bool fired[EVR_CLOCK_COUNT];
+        evr_temporal_step_master_tick(&engine->temporal, fired);
+        engine->temporal.pending_budget_us -= engine->temporal.fixed_step_us;
+        steps++;
+
+        if (fired[EVR_CLOCK_PHYSICS]) {
+            step_physics_once(engine);
+        }
+
+        for (int i = 0; i < EVR_CLOCK_COUNT; i++) {
+            if (fired[i]) {
+                rep.subsystem_ticks[i]++;
+            } else if ((engine->temporal.master_tick % engine->temporal.clocks[i].tick_divisor) == 0 &&
+                       engine->temporal.clocks[i].paused) {
+                rep.subsystem_skipped[i]++;
+            }
+        }
+    }
+    rep.master_ticks_executed = steps;
+
+    if (engine->temporal.pending_budget_us >= engine->temporal.fixed_step_us) {
+        if (engine->temporal.overflow_policy == EVR_OVERFLOW_DEFER) {
+            rep.deferred_budget_us = engine->temporal.pending_budget_us;
+        } else {
+            int64_t remainder = engine->temporal.pending_budget_us % engine->temporal.fixed_step_us;
+            int64_t clamped = engine->temporal.pending_budget_us - remainder;
+            engine->temporal.pending_budget_us = remainder;
+            engine->temporal.total_clamped_us += clamped;
+            rep.clamped_budget_us = clamped;
+        }
+    }
+
+    if (out_report) *out_report = rep;
+    return EVR_ABI_OK;
+}
+
+evr_abi_status_t evr_game_engine_get_temporal(
+    const evr_game_engine_t *engine,
+    evr_temporal_bank_t *out_bank
+) {
+    if (!engine || !out_bank) return EVR_ABI_ERR_NULL_ARG;
+    *out_bank = engine->temporal;
+    return EVR_ABI_OK;
+}
+
+evr_abi_status_t evr_game_engine_perceive(
+    const evr_game_engine_t *engine,
+    uint32_t observer_id,
+    const evr_sensor_profile_t *profile,
+    evr_observation_t *out_obs
+) {
+    if (!engine || !profile || !out_obs) return EVR_ABI_ERR_NULL_ARG;
+    if (!evr_perceive_world(&engine->world, observer_id, profile, out_obs)) {
+        return EVR_ABI_ERR_ENTITY_NOT_FOUND;
+    }
+    return EVR_ABI_OK;
 }

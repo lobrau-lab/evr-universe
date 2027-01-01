@@ -190,10 +190,80 @@ static void test_command_validation_and_authoritative_bounds(void) {
     evr_game_engine_destroy(eng);
 }
 
+static void test_stage8_temporal_and_perception_abi(void) {
+    evr_game_config_t cfg = {
+        .seed = 808,
+        .fixed_dt_sec = 0.01, /* 10 ms clean step */
+        .enforce_bounds = false,
+        .max_speed = 10.0
+    };
+    evr_game_engine_t *eng = evr_game_engine_create(&cfg);
+    assert(eng != NULL);
+
+    evr_game_command_t s1 = {
+        .type = EVR_CMD_SPAWN_ENTITY,
+        .entity_id = 1,
+        .vec_a = {0.0, 0.0, 0.0},
+        .vec_b = {1.0, 0.0, 0.0},
+        .half_extents = {0.5, 0.5, 0.5},
+        .tag = "obs"
+    };
+    evr_game_command_t s2 = {
+        .type = EVR_CMD_SPAWN_ENTITY,
+        .entity_id = 2,
+        .vec_a = {4.0, 0.0, 0.0},
+        .vec_b = {0.0, 0.0, 0.0},
+        .half_extents = {0.5, 0.5, 0.5},
+        .tag = "near"
+    };
+    evr_game_command_t s3 = {
+        .type = EVR_CMD_SPAWN_ENTITY,
+        .entity_id = 3,
+        .vec_a = {50.0, 0.0, 0.0},
+        .vec_b = {0.0, 0.0, 0.0},
+        .half_extents = {0.5, 0.5, 0.5},
+        .tag = "far"
+    };
+    assert(evr_game_engine_execute(eng, &s1, NULL) == EVR_ABI_OK);
+    assert(evr_game_engine_execute(eng, &s2, NULL) == EVR_ABI_OK);
+    assert(evr_game_engine_execute(eng, &s3, NULL) == EVR_ABI_OK);
+
+    /* Advance 60 ms -> 6 master ticks: Physics=6, Perception=3, AI=1 */
+    evr_temporal_step_report_t rep;
+    assert(evr_game_engine_advance_temporal(eng, 60000, &rep) == EVR_ABI_OK);
+    assert(rep.master_ticks_executed == 6);
+    assert(rep.subsystem_ticks[EVR_CLOCK_PHYSICS] == 6);
+    assert(rep.subsystem_ticks[EVR_CLOCK_PERCEPTION] == 3);
+    assert(rep.subsystem_ticks[EVR_CLOCK_AI] == 1);
+
+    /* Pause physics only -> master clock advances, world tick does NOT */
+    assert(evr_game_engine_set_subsystem_paused(eng, EVR_CLOCK_PHYSICS, true) == EVR_ABI_OK);
+    assert(evr_game_engine_advance_temporal(eng, 20000, &rep) == EVR_ABI_OK);
+    assert(rep.master_ticks_executed == 2);
+    assert(rep.subsystem_ticks[EVR_CLOCK_PHYSICS] == 0);
+    assert(rep.subsystem_skipped[EVR_CLOCK_PHYSICS] == 2);
+    assert(rep.subsystem_ticks[EVR_CLOCK_PERCEPTION] == 1);
+
+    evr_game_state_t st;
+    assert(evr_game_engine_get_state(eng, &st) == EVR_ABI_OK);
+    assert(st.tick == 6); /* physics stayed paused at tick 6 */
+
+    /* Read-only perception sees near(2) but NOT far(3) */
+    evr_sensor_profile_t prof = evr_sensor_default_profile();
+    prof.max_range = 10.0;
+    evr_observation_t obs;
+    assert(evr_game_engine_perceive(eng, 1, &prof, &obs) == EVR_ABI_OK);
+    assert(obs.count == 1);
+    assert(obs.entities[0].id == 2);
+
+    evr_game_engine_destroy(eng);
+}
+
 int main(void) {
     test_lifecycle_and_invalid_configs();
     test_regression_fixture_840640afb6fcf1f1();
     test_command_validation_and_authoritative_bounds();
+    test_stage8_temporal_and_perception_abi();
     printf("EVR_GAME_ABI_C17_TESTS: ALL PASSED (BASELINE_FIXTURE=840640afb6fcf1f1)\n");
     return 0;
 }

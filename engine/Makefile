@@ -25,7 +25,7 @@ $(BUILD_DIR)/temporal.o: src/temporal.c include/evr_engine/temporal.h | $(BUILD_
 $(BUILD_DIR)/perception.o: src/perception.c include/evr_engine/perception.h include/evr_engine/engine.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c src/perception.c -o $@
 
-$(BUILD_DIR)/game_abi.o: src/game_abi.c include/evr_engine/game_abi.h include/evr_engine/engine.h | $(BUILD_DIR)
+$(BUILD_DIR)/game_abi.o: src/game_abi.c include/evr_engine/game_abi.h include/evr_engine/engine.h include/evr_engine/temporal.h include/evr_engine/perception.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c src/game_abi.c -o $@
 
 $(LIB): $(BUILD_DIR)/engine.o $(BUILD_DIR)/temporal.o $(BUILD_DIR)/perception.o $(BUILD_DIR)/game_abi.o
