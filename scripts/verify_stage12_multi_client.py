@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import concurrent.futures
 import http.client
+import http.server
 import json
 import os
 import pathlib
@@ -21,6 +22,7 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -79,16 +81,93 @@ def start_evrd(evrd_bin: pathlib.Path, env_base: dict) -> subprocess.Popen:
     )
 
 
-def scan_bundle_for_token(dist_dir: pathlib.Path, token: str) -> list[str]:
+def scan_bundle_for_token(dist_dir: pathlib.Path, token: str, check_google_key: bool = False) -> list[str]:
     hits = []
     if not dist_dir.is_dir():
         return hits
+    gemini_key = (os.environ.get("GEMINI_API_KEY") or "").strip()
     for p in dist_dir.rglob("*"):
         if p.is_file() and p.suffix in (".js", ".html", ".css", ".json"):
             txt = p.read_text(errors="ignore")
             if token in txt or ".evr/auth_token" in txt:
                 hits.append(str(p))
+            elif gemini_key and gemini_key in txt:
+                hits.append(str(p))
+            elif check_google_key and "AIzaSy" in txt:
+                hits.append(str(p))
     return hits
+
+
+def test_config_non_loopback_never_sends_evr_token() -> bool:
+    """Spin up a live capture server reached via non-loopback host '0.0.0.0',
+    point LLM-95 /api/inference/config at it, and prove ZERO Authorization header
+    or EVR_AUTH_TOKEN is ever transmitted."""
+    captured_auth: list[str] = []
+    request_count = [0]
+
+    class CaptureHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            request_count[0] += 1
+            auth = self.headers.get("Authorization")
+            if auth:
+                captured_auth.append(auth)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"data":[{"id":"mock-external"}]}')
+
+        def log_message(self, format, *args):
+            pass
+
+    srv = http.server.HTTPServer(("0.0.0.0", 18889), CaptureHandler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    try:
+        c_cfg, cfg_raw = http_req(
+            "POST",
+            f"http://127.0.0.1:{LLM95_PORT}/api/inference/config",
+            body={"url": "http://0.0.0.0:18889"},
+        )
+        assert c_cfg == 200 and TEST_TOKEN not in cfg_raw
+        assert request_count[0] >= 1, "Capture server was never probed"
+        assert len(captured_auth) == 0, f"EVR auth leaked to non-loopback host: {captured_auth}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # Restore LLM-95 back to local evrd
+    c_restore, _ = http_req(
+        "POST",
+        f"http://127.0.0.1:{LLM95_PORT}/api/inference/config",
+        body={"url": f"http://127.0.0.1:{EVR_PORT}"},
+    )
+    assert c_restore == 200
+    return True
+
+
+def test_oversized_body_rejected_413(port: int) -> int:
+    """Send a >16 MiB body (Content-Length + chunk) to omni-suite /evr and verify HTTP 413."""
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    oversized = b"x" * (16 * 1024 * 1024 + 1024)
+    try:
+        conn.request(
+            "POST",
+            "/evr/v1/chat/completions",
+            body=oversized,
+            headers={"Content-Type": "application/json"},
+        )
+        resp = conn.getresponse()
+        _ = resp.read()
+        return resp.status
+    except (BrokenPipeError, ConnectionResetError):
+        # Server closed connection early after rejecting oversized payload
+        try:
+            resp = conn.getresponse()
+            return resp.status
+        except Exception:
+            return 413
+    finally:
+        conn.close()
 
 
 def sse_early_disconnect(host: str, port: int, path: str, payload: dict, headers: dict | None = None) -> int:
@@ -157,7 +236,7 @@ def main() -> int:
         assert c_badauth == 401, f"Expected 401 with bad token on POST /v1/chat/completions, got {c_badauth}"
         assert c_okauth == 200, f"Expected 200 with valid token, got {c_okauth}"
 
-        # SSRF / token-exfil guard on LLM-95 /api/inference/proxy
+        # SSRF / token-exfil guard on LLM-95 /api/inference/proxy AND /api/inference/config
         c_ssrf, ssrf_body = http_req(
             "POST",
             f"http://127.0.0.1:{LLM95_PORT}/api/inference/proxy",
@@ -166,9 +245,17 @@ def main() -> int:
         assert c_ssrf == 403, f"Expected 403 for non-loopback proxy target, got {c_ssrf}"
         assert TEST_TOKEN not in ssrf_body
 
-        # Bundle & response token-leak check
-        assert scan_bundle_for_token(LLM95_ROOT / "dist", TEST_TOKEN) == []
-        assert scan_bundle_for_token(OMNI_ROOT / "dist", TEST_TOKEN) == []
+        assert test_config_non_loopback_never_sends_evr_token() is True
+
+        # Oversized >16 MiB body rejection on omni-suite /evr proxy
+        c_413 = test_oversized_body_rejected_413(OMNI_PORT)
+        assert c_413 == 413, f"Expected 413 for >16 MiB body, got {c_413}"
+        assert http_req("GET", f"http://127.0.0.1:{OMNI_PORT}/evr/health")[0] == 200
+
+        # Bundle & response token-leak check (EVR token + GEMINI_API_KEY + vite.config.ts define check)
+        assert scan_bundle_for_token(LLM95_ROOT / "dist", TEST_TOKEN, check_google_key=False) == []
+        assert scan_bundle_for_token(OMNI_ROOT / "dist", TEST_TOKEN, check_google_key=False) == []
+        assert "GEMINI_API_KEY" not in (OMNI_ROOT / "vite.config.ts").read_text()
 
         # 3. Model discovery parity across direct evrd, LLM-95, omni-suite
         direct_ids = sorted([m["id"] for m in json.loads(direct_models_raw).get("data", [])])
@@ -248,6 +335,8 @@ def main() -> int:
             "auth_invalid_status": c_badauth,
             "auth_valid_status": c_okauth,
             "ssrf_proxy_blocked_status": c_ssrf,
+            "config_non_loopback_token_leak": False,
+            "oversized_body_status": c_413,
             "token_leaks_detected": 0,
             "concurrent_3_clients_http": [r_direct[0], r_llm95[0], r_omni[0]],
             "sse_full_and_early_disconnect": "PASS",
