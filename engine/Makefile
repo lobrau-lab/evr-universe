@@ -6,10 +6,11 @@ BUILD_DIR = build
 LIB = $(BUILD_DIR)/libevr_engine.a
 TEST_BIN = $(BUILD_DIR)/test_engine
 TEST_ABI_BIN = $(BUILD_DIR)/test_game_abi
+TEST_TEMPORAL_BIN = $(BUILD_DIR)/test_temporal
 
 .PHONY: all test clean
 
-all: $(LIB) $(TEST_BIN) $(TEST_ABI_BIN)
+all: $(LIB) $(TEST_BIN) $(TEST_ABI_BIN) $(TEST_TEMPORAL_BIN)
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -17,10 +18,13 @@ $(BUILD_DIR):
 $(BUILD_DIR)/engine.o: src/engine.c include/evr_engine/engine.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c src/engine.c -o $@
 
+$(BUILD_DIR)/temporal.o: src/temporal.c include/evr_engine/temporal.h | $(BUILD_DIR)
+	$(CC) $(CFLAGS) -c src/temporal.c -o $@
+
 $(BUILD_DIR)/game_abi.o: src/game_abi.c include/evr_engine/game_abi.h include/evr_engine/engine.h | $(BUILD_DIR)
 	$(CC) $(CFLAGS) -c src/game_abi.c -o $@
 
-$(LIB): $(BUILD_DIR)/engine.o $(BUILD_DIR)/game_abi.o
+$(LIB): $(BUILD_DIR)/engine.o $(BUILD_DIR)/temporal.o $(BUILD_DIR)/game_abi.o
 	ar rcs $@ $^
 
 $(TEST_BIN): tests/test_engine.c $(LIB) | $(BUILD_DIR)
@@ -29,9 +33,13 @@ $(TEST_BIN): tests/test_engine.c $(LIB) | $(BUILD_DIR)
 $(TEST_ABI_BIN): tests/test_game_abi.c $(LIB) | $(BUILD_DIR)
 	$(CC) $(CFLAGS) tests/test_game_abi.c $(LIB) $(LDFLAGS) -o $@
 
-test: $(TEST_BIN) $(TEST_ABI_BIN)
+$(TEST_TEMPORAL_BIN): tests/test_temporal.c $(LIB) | $(BUILD_DIR)
+	$(CC) $(CFLAGS) tests/test_temporal.c $(LIB) $(LDFLAGS) -o $@
+
+test: $(TEST_BIN) $(TEST_ABI_BIN) $(TEST_TEMPORAL_BIN)
 	./$(TEST_BIN)
 	./$(TEST_ABI_BIN)
+	./$(TEST_TEMPORAL_BIN)
 
 clean:
 	rm -rf $(BUILD_DIR)
