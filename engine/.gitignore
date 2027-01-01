@@ -1,0 +1,4 @@
+build/
+*.o
+*.a
+sdl2_demo/arena_shooter

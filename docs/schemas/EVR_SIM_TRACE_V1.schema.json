@@ -1,0 +1,63 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://evr-universe.local/schemas/evr_sim_trace_v1.schema.json",
+  "title": "EVR Simulation Trace v1 (evr_sim_trace/v1)",
+  "description": "Canonical cross-language interchange contract between NOVA GameIntelligence (Swift 6) and EVR-Universe Engine (C17). Authority invariant: NOVA proposes decisions; EVR executes deterministic simulation. Missing telemetry remains null, never zero.",
+  "x-canonical-hash-spec": {
+    "algorithm": "FNV-1a-64",
+    "offset_basis_hex": "cbf29ce484222325",
+    "prime_hex": "00000100000001b3",
+    "entity_ordering": "Strictly ascending uint32 entity id",
+    "float_canonicalization": "Quantize IEEE-754 double to signed int64 micro-units via llround(v * 1000000.0); normalize -0.0 and NaN/Inf rejected (0 for -0.0)",
+    "byte_stream_little_endian": [
+      "seed: uint64_le",
+      "tick: uint64_le",
+      "entity_count: uint32_le",
+      "for each entity sorted by id ascending: id:uint32_le, px:int64_le, py:int64_le, pz:int64_le, vx:int64_le, vy:int64_le, vz:int64_le"
+    ],
+    "output_encoding": "16 lowercase hex chars"
+  },
+  "type": "object",
+  "required": ["schema_version", "seed", "tick", "fixed_dt_sec", "entities", "decisions", "telemetry"],
+  "properties": {
+    "schema_version": { "const": "evr_sim_trace/v1" },
+    "seed": { "type": "integer", "minimum": 0 },
+    "tick": { "type": "integer", "minimum": 0 },
+    "fixed_dt_sec": { "type": "number", "exclusiveMinimum": 0 },
+    "entities": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["id", "pos", "vel"],
+        "properties": {
+          "id": { "type": "integer", "minimum": 0 },
+          "pos": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "vel": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3 },
+          "tag": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "decisions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["entity_id", "planner", "action"],
+        "properties": {
+          "entity_id": { "type": "integer", "minimum": 0 },
+          "planner": { "type": "string", "enum": ["fsm", "bt", "utility", "goap", "astar", "dijkstra", "bfs", "dfs"] },
+          "action": { "type": "string" },
+          "score": { "type": ["number", "null"] }
+        }
+      }
+    },
+    "telemetry": {
+      "type": "object",
+      "required": ["step_us", "memory_used_bytes", "state_hash"],
+      "properties": {
+        "step_us": { "type": ["number", "null"] },
+        "memory_used_bytes": { "type": ["integer", "null"] },
+        "state_hash": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+      }
+    }
+  }
+}
