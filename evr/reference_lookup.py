@@ -84,9 +84,54 @@ class _CFRange(Structure):
 def _strip_html(raw: str) -> str:
     text = re.sub(r"<style[^>]*>.*?</style>", " ", raw, flags=re.S | re.I)
     text = re.sub(r"<script[^>]*>.*?</script>", " ", text, flags=re.S | re.I)
+    # Preserve real dictionary POS headers (se1) vs numbered senses (msDict/se2/subEntryBlock).
+    text = re.sub(r"<span[^>]+class=\"[^\"]*\bse1\b[^\"]*\"[^>]*>", "\n§POS§ ", text, flags=re.I)
+    text = re.sub(r"<span[^>]+class=\"[^\"]*(?:se2|msDict|subEntryBlock)[^\"]*\"[^>]*>", "\n§SENSE§ ", text, flags=re.I)
     text = re.sub(r"<[^>]+>", " ", text)
     text = html.unescape(text)
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"[ \t\r\f\v]+", " ", text)
+    return text.strip()
+
+
+def format_numbered_definitions(raw_text: str) -> str:
+    """Split a macOS DictionaryServices definition blob into clean POS headers + numbered definitions (1. 2. 3. ...)."""
+    raw = (raw_text or "").strip()
+    if not raw:
+        return ""
+
+    if "§SENSE§" in raw or "§POS§" in raw:
+        tokens = re.split(r"(§POS§|§SENSE§)", raw)
+        lines: List[str] = []
+        sense_num = 1
+        mode = "HEAD"
+        for tok in tokens:
+            if tok == "§POS§":
+                mode = "POS"
+                continue
+            if tok == "§SENSE§":
+                mode = "SENSE"
+                continue
+            c = re.sub(r"\s+", " ", tok).strip()
+            if not c or re.fullmatch(r"[\d•]+", c):
+                continue
+            if mode == "HEAD":
+                lines.append(c)
+            elif mode == "POS":
+                c = re.sub(r"^(?:•|\d+)\s+", "", c).strip()
+                if c:
+                    lines.append(f"— {c} —")
+            else:
+                c = re.sub(r"^(?:•|\d+)\s+", "", c).strip()
+                if c:
+                    lines.append(f"{sense_num}. {c}")
+                    sense_num += 1
+        return "\n".join(lines) if lines else raw
+
+    text = re.sub(r"\s+", " ", raw).strip()
+    parts = [p.strip() for p in re.split(r"\s+•\s+", text) if p.strip()]
+    if len(parts) <= 1:
+        return f"1. {text}"
+    return "\n".join(f"{i}. {p}" for i, p in enumerate(parts, start=1))
 
 
 def _damerau_levenshtein(a: str, b: str, max_dist: int = 2) -> int:
@@ -345,8 +390,8 @@ class ReferenceLookup:
             names.append("Webster's 1913 Unabridged (Offline)")
         return names
 
-    def _query_specific_dict(self, term: str, name_substr: str, max_chars: int = 900) -> Optional[Tuple[str, str]]:
-        """Query a specific macOS dictionary whose name contains `name_substr`."""
+    def _query_specific_dict(self, term: str, name_substr: str, max_chars: int = 8000) -> Optional[Tuple[str, str]]:
+        """Query a specific macOS dictionary whose name contains `name_substr`, collecting ALL matching records."""
         if not self._ready or not self._cf or not self._cs:
             return None
         # CoreFoundation Get-rule: dset is unowned (do NOT CFRelease).
@@ -373,23 +418,28 @@ class ReferenceLookup:
                     rcount = self._cf.CFArrayGetCount(recs)
                     if rcount <= 0:
                         continue
-                    rec0 = self._cf.CFArrayGetValueAtIndex(recs, 0)
-                    data_ref = self._cs.DCSRecordCopyData(rec0)
-                    if not data_ref:
-                        continue
-                    try:
-                        text = _strip_html(self._cf_to_str(data_ref))
-                        if text:
-                            return d_name, text[:max_chars]
-                    finally:
-                        self._cf.CFRelease(data_ref)
+                    collected: List[str] = []
+                    for r_idx in range(min(rcount, 12)):
+                        rec = self._cf.CFArrayGetValueAtIndex(recs, r_idx)
+                        data_ref = self._cs.DCSRecordCopyData(rec)
+                        if not data_ref:
+                            continue
+                        try:
+                            text = _strip_html(self._cf_to_str(data_ref))
+                            if text and text not in collected:
+                                collected.append(text)
+                        finally:
+                            self._cf.CFRelease(data_ref)
+                    if collected:
+                        combined = "\n".join(collected)
+                        return d_name, format_numbered_definitions(combined)[:max_chars]
                 finally:
                     self._cf.CFRelease(recs)
         finally:
             self._cf.CFRelease(cf_term)
         return None
 
-    def define(self, term: str, *, dict_name: Optional[str] = None, max_chars: int = 900) -> Dict[str, Any]:
+    def define(self, term: str, *, dict_name: Optional[str] = None, max_chars: int = 8000) -> Dict[str, Any]:
         clean = (term or "").strip()
         if not clean:
             return {"found": False, "term": "", "source": None, "text": None, "suggestions": []}
@@ -408,6 +458,12 @@ class ReferenceLookup:
                 "suggestions": self.predictor.suggest(clean, limit=6),
             }
 
+        # Prefer querying all records from the primary English dictionary so every sense is returned numbered.
+        for preferred in ("new oxford american", "oxford dictionary of english", "apple dictionary"):
+            hit = self._query_specific_dict(clean, preferred, max_chars=max_chars)
+            if hit:
+                return {"found": True, "term": clean, "source": hit[0], "text": hit[1], "suggestions": []}
+
         if self._ready and self._cf and self._cs:
             cf_w = self._cf.CFStringCreateWithCString(None, clean.encode("utf-8"), _K_CF_STRING_ENCODING_UTF8)
             if cf_w:
@@ -422,7 +478,7 @@ class ReferenceLookup:
                                     "found": True,
                                     "term": clean,
                                     "source": "macOS Dictionary.app",
-                                    "text": text[:max_chars],
+                                    "text": format_numbered_definitions(text)[:max_chars],
                                     "suggestions": [],
                                 }
                         finally:
